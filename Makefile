@@ -1,0 +1,95 @@
+CC := gcc
+LD := ld
+PYTHON ?= python3
+GRUB_MKRESCUE ?= grub-mkrescue
+GRUB_FILE ?= grub-file
+QEMU ?= qemu-system-x86_64
+CFLAGS := -std=gnu11 -ffreestanding -fno-pie -fno-pic -fno-stack-protector -fno-asynchronous-unwind-tables -mno-sse -mno-mmx -msoft-float -O2 -Wall -Wextra -Werror -Isrc -Isrc/compat
+ARCH32 := -m32 -march=i386
+ARCH64 := -m64 -mno-red-zone
+SRC := kernel ui package exec rng virtio-rng-linux net xz/xz_crc32 xz/xz_crc64 xz/xz_dec_lzma2 xz/xz_dec_stream
+OBJ32 := $(addprefix build/32/,$(addsuffix .o,$(SRC))) build/32/boot.o
+OBJ64 := $(addprefix build/64/,$(addsuffix .o,$(SRC))) build/64/boot.o
+RESOURCES := small.glyph mono.glyph title.glyph coast.rgb
+BOOT := orux32.elf orux64.elf hello32.deb hello64.deb hello32.exe hello64.exe start.html orxan.html
+
+.PHONY: all kernels verify iso run run32 clean
+all: iso
+kernels: build/boot/orux32.elf build/boot/orux64.elf
+iso: build/OrxanOS.iso
+
+build/32 build/64 build/boot build/res:
+	mkdir -p $@
+
+build/res/stamp: tools/assets.py $(wildcard assets/coast.jpg) | build/res
+	$(PYTHON) tools/assets.py build/res
+	touch $@
+
+build/32/assets.o: build/res/stamp | build/32
+	cd build/res && $(LD) -r -m elf_i386 -b binary $(RESOURCES) -o ../32/assets.o
+
+build/64/assets.o: build/res/stamp | build/64
+	cd build/res && $(LD) -r -m elf_x86_64 -b binary $(RESOURCES) -o ../64/assets.o
+
+build/32/%.o: src/%.c | build/32
+	mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(ARCH32) -MMD -MP -c $< -o $@
+
+build/64/%.o: src/%.c | build/64
+	mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(ARCH64) -MMD -MP -c $< -o $@
+
+build/32/boot.o: src/boot.S | build/32
+	$(CC) $(ARCH32) -c $< -o $@
+
+build/64/boot.o: src/boot.S | build/64
+	$(CC) $(ARCH64) -c $< -o $@
+
+build/boot/orux32.elf: $(OBJ32) build/32/assets.o src/kernel.ld | build/boot
+	$(LD) -z noexecstack -m elf_i386 -T src/kernel.ld $(filter %.o,$^) -o $@
+
+build/boot/orux64.elf: $(OBJ64) build/64/assets.o src/kernel.ld | build/boot
+	$(LD) -z noexecstack -m elf_x86_64 -T src/kernel.ld $(filter %.o,$^) -o $@
+
+build/32/hello: tools/hello.S | build/32
+	$(CC) $(ARCH32) -c $< -o build/32/hello.o
+	$(LD) -m elf_i386 build/32/hello.o -o $@
+
+build/64/hello: tools/hello.S | build/64
+	$(CC) $(ARCH64) -c $< -o build/64/hello.o
+	$(LD) -m elf_x86_64 build/64/hello.o -o $@
+
+build/boot/hello%.deb: build/%/hello Makefile | build/boot
+	mkdir -p build/$*/package/DEBIAN build/$*/package/usr/bin
+	chmod 755 build/$*/package/DEBIAN
+	cp $< build/$*/package/usr/bin/hello
+	arch=$(if $(filter 32,$*),i386,amd64); \
+	printf 'Package: hello\nVersion: 1.0\nArchitecture: %s\nMaintainer: Orux contributors\nDescription: OrxanOS ELF compatibility demonstration\n' "$$arch" > build/$*/package/DEBIAN/control
+	dpkg-deb -Zxz --root-owner-group --build build/$*/package $@
+
+build/boot/hello%.exe: tools/sample_pe.py | build/boot
+	$(PYTHON) $< $* $@
+
+build/boot/%.html: assets/%.html | build/boot
+	cp $< $@
+
+verify: kernels
+	$(GRUB_FILE) --is-x86-multiboot2 build/boot/orux32.elf
+	$(GRUB_FILE) --is-x86-multiboot2 build/boot/orux64.elf
+
+build/OrxanOS.iso: $(addprefix build/boot/,$(BOOT)) assets/grub.cfg
+	mkdir -p build/iso/boot/grub
+	cp $(addprefix build/boot/,$(BOOT)) build/iso/boot/
+	cp assets/grub.cfg build/iso/boot/grub/
+	$(GRUB_MKRESCUE) -o $@ build/iso
+
+run: iso
+	$(QEMU) -m 64 -cdrom build/OrxanOS.iso -serial stdio -nic user,model=rtl8139 -device virtio-rng-pci,disable-modern=on
+
+run32: iso
+	qemu-system-i386 -cpu pentium3 -m 64 -cdrom build/OrxanOS.iso -serial stdio -nic user,model=rtl8139 -device virtio-rng-pci,disable-modern=on
+
+clean:
+	rm -rf build
+
+-include $(OBJ32:.o=.d) $(OBJ64:.o=.d)

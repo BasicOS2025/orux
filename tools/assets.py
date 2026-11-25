@@ -1,0 +1,33 @@
+#!/usr/bin/env python3
+import array
+import struct
+import sys
+from pathlib import Path
+
+from PIL import Image, ImageDraw, ImageFont, ImageOps
+
+output = Path(sys.argv[1])
+for name, path, size, width, height, baseline in (
+    ("small", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 13, 16, 17, 13),
+    ("mono", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", 14, 9, 19, 14),
+    ("title", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 29, 34, 38, 31),
+):
+    font = ImageFont.truetype(path, size)
+    with (output / (name + ".glyph")).open("wb") as f:
+        for code in range(32, 127):
+            glyph = Image.new("L", (width, height))
+            char = chr(code)
+            advance = width if name == "mono" else max(1, round(font.getlength(char)))
+            ImageDraw.Draw(glyph).text((0, baseline), char, font=font, fill=255, anchor="ls")
+            f.write(bytes([advance]))
+            f.write(glyph.tobytes())
+
+source = Path("assets/coast.jpg")
+if source.exists():
+    image = ImageOps.fit(Image.open(source).convert("RGB"), (1024, 768), Image.Resampling.LANCZOS)
+    pixels = array.array("H", ((r >> 3) << 11 | (g >> 2) << 5 | b >> 3 for r, g, b in (image.get_flattened_data() if hasattr(image, "get_flattened_data") else image.getdata())))
+    if sys.byteorder != "little":
+        pixels.byteswap()
+    (output / "coast.rgb").write_bytes(pixels.tobytes())
+else:
+    (output / "coast.rgb").write_bytes(struct.pack("<H", 0))
