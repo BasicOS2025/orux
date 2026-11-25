@@ -3,6 +3,21 @@
 
 enum { WIDTH=1024, HEIGHT=768, ROWS=22, COLUMNS=82 };
 enum { INK=0xe5f1f3, MUTED=0xa7c0c7, ACCENT=0x9ee3cf, DARK=0x1c343e, SECONDARY=0x4d656d };
+enum preference { DARK_WINDOWS=1, PLAIN_WALLPAPER=2, SHOW_CALENDAR=4, SHOW_MEMORY=8, CLOCK_24H=16 };
+enum { DEFAULT_PREFERENCES=SHOW_CALENDAR|SHOW_MEMORY|CLOCK_24H };
+static unsigned preferences=DEFAULT_PREFERENCES;
+struct window_colors {
+    uint32_t body, bar, rule, ink, subtle, hover, control, input, knob;
+};
+static const struct window_colors *theme(void) {
+    static const struct window_colors light={
+        0xf3f5f4,0xe4eaeb,0xc8d4d6,DARK,SECONDARY,0xd3dfe1,0xffffff,0xffffff,0x668489
+    };
+    static const struct window_colors dark={
+        0x1c313b,0x233e48,0x3d5962,INK,MUTED,0x385761,0x41616a,0x172b34,0xe5f1f3
+    };
+    return preferences&DARK_WINDOWS?&dark:&light;
+}
 struct font { const uint8_t *data; int width,height; };
 extern const uint8_t _binary_small_glyph_start[], _binary_mono_glyph_start[], _binary_title_glyph_start[];
 extern const uint8_t _binary_coast_rgb_start[], _binary_coast_rgb_end[];
@@ -76,6 +91,10 @@ static void integer(char *out, unsigned value) {
     out[length]=0;
 }
 static void wallpaper(void) {
+    if (preferences&PLAIN_WALLPAPER) {
+        box(0,0,WIDTH,HEIGHT,0x214651,255);
+        return;
+    }
     const uint8_t *image=_binary_coast_rgb_start;
     bool has_image=(uintptr_t)_binary_coast_rgb_end-(uintptr_t)image==WIDTH*HEIGHT*2;
     for (int y=0;y<HEIGHT;++y) for (int x=0;x<WIDTH;++x) {
@@ -95,7 +114,7 @@ static void wallpaper(void) {
 }
 static const char *const sample_files[]={"hello.deb","hello32.exe","hello64.exe","orxan.html"};
 static const char *const file_types[]={"Debian paketi","Windows · 32 bit","Windows · 64 bit","HTML belgesi"};
-static const char *const names[]={"Masaüstü","Terminal","Orxan Web","Dosyalar","Sistem"};
+static const char *const names[]={"Masaüstü","Terminal","Orxan Web","Dosyalar","Ayarlar"};
 
 enum { BAR_H=30, DOCK_X=344, DOCK_Y=682, DOCK_W=336, DOCK_H=68, DOCK_STEP=74,
        FILE_TOP=125, FILE_STEP=54 };
@@ -216,37 +235,48 @@ static void menu_bar(void) {
     if (menu_open||hovered(launcher)) rounded(launcher,6,0x506c76,175);
     paint_text(157,7,"Uygulamalar",small,INK);
     if (current!=DESKTOP) paint_text(270,7,names[current],small,MUTED);
-    char time[]="--:--";
+    char time[9]="--:--";
     if (clock.day) {
-        two_digits(time,clock.hour);
+        unsigned hour=clock.hour;
+        if (!(preferences&CLOCK_24H)) {
+            strcopy(time+5,hour<12?" AM":" PM",4);
+            hour=(hour+11)%12+1;
+        }
+        two_digits(time,hour);
         two_digits(time+3,clock.minute);
     }
-    paint_text(860,7,arch_name(),small,MUTED);
-    box(930,9,1,13,0xbfcdd1,110);
-    paint_text(950,7,time,mono,INK);
+    int start=WIDTH-28-text_width(time,mono);
+    paint_text(start-20-text_width(arch_name(),small),7,arch_name(),small,MUTED);
+    box(start-10,9,1,13,0xbfcdd1,110);
+    paint_text(start,7,time,mono,INK);
 }
 static void widgets(void) {
     static const char *const months[]={"Ocak","Şubat","Mart","Nisan","Mayıs","Haziran",
                                       "Temmuz","Ağustos","Eylül","Ekim","Kasım","Aralık"};
-    struct area date={36,62,154,132}, system={204,62,202,132};
-    surface(date,16,0x182e3a,232);
-    surface(system,16,0x182e3a,232);
-    paint_text(date.x+15,date.y+14,"TAKVİM",small,ACCENT);
     char value[12];
-    integer(value,clock.day);
-    paint_text(date.x+14,date.y+39,clock.day?value:"--",title,INK);
-    if (clock.month) paint_text(date.x+15,date.y+86,months[clock.month-1],small,INK);
-    integer(value,clock.year);
-    paint_text(date.x+15,date.y+105,clock.year?value:"----",small,MUTED);
-    paint_text(system.x+15,system.y+14,"BELLEK",small,ACCENT);
-    integer(value,available_mib());
-    paint_text(system.x+14,system.y+39,value,title,INK);
-    paint_text(system.x+20+text_width(value,title),system.y+58,"MiB",small,INK);
-    paint_text(system.x+15,system.y+86,"Kullanılabilir RAM",small,INK);
-    paint_text(system.x+15,system.y+105,"Çekirdek",small,MUTED);
-    integer(value,resident_kib()/1024);
-    paint_text(system.x+75,system.y+105,value,small,MUTED);
-    paint_text(system.x+79+text_width(value,small),system.y+105,"MiB",small,MUTED);
+    if (preferences&SHOW_CALENDAR) {
+        struct area date={36,62,154,132};
+        surface(date,16,0x182e3a,232);
+        paint_text(date.x+15,date.y+14,"TAKVİM",small,ACCENT);
+        integer(value,clock.day);
+        paint_text(date.x+14,date.y+39,clock.day?value:"--",title,INK);
+        if (clock.month) paint_text(date.x+15,date.y+86,months[clock.month-1],small,INK);
+        integer(value,clock.year);
+        paint_text(date.x+15,date.y+105,clock.year?value:"----",small,MUTED);
+    }
+    if (preferences&SHOW_MEMORY) {
+        struct area system={preferences&SHOW_CALENDAR?204:36,62,202,132};
+        surface(system,16,0x182e3a,232);
+        paint_text(system.x+15,system.y+14,"BELLEK",small,ACCENT);
+        integer(value,available_mib());
+        paint_text(system.x+14,system.y+39,value,title,INK);
+        paint_text(system.x+20+text_width(value,title),system.y+58,"MiB",small,INK);
+        paint_text(system.x+15,system.y+86,"Kullanılabilir RAM",small,INK);
+        integer(value,resident_kib()/1024);
+        paint_text(system.x+15,system.y+105,"Çekirdek",small,MUTED);
+        paint_text(system.x+75,system.y+105,value,small,MUTED);
+        paint_text(system.x+79+text_width(value,small),system.y+105,"MiB",small,MUTED);
+    }
 }
 static void dock(void) {
     static const uint32_t colors[]={0,0x344754,0x347984,0x557c93,0x775840};
@@ -279,22 +309,23 @@ static void app_menu(void) {
     }
 }
 static void chrome(struct area window) {
+    const struct window_colors *colors=theme();
     rounded((struct area){window.x+3,window.y+6,window.w,window.h},17,0x080f15,116);
-    surface(window,17,0xf3f5f4,255);
-    rounded((struct area){window.x+1,window.y+1,window.w-2,48},16,0xe4eaeb,255);
-    box(window.x+1,window.y+31,window.w-2,18,0xe4eaeb,255);
-    box(window.x+1,window.y+48,window.w-2,1,0xc8d4d6,255);
+    surface(window,17,colors->body,255);
+    rounded((struct area){window.x+1,window.y+1,window.w-2,48},16,colors->bar,255);
+    box(window.x+1,window.y+31,window.w-2,18,colors->bar,255);
+    box(window.x+1,window.y+48,window.w-2,1,colors->rule,255);
     if (current==TERMINAL) {
         rounded((struct area){window.x+1,window.y+42,window.w-2,window.h-43},15,0x142833,255);
         box(window.x+1,window.y+49,window.w-2,16,0x142833,255);
-        box(window.x+1,window.y+42,window.w-2,6,0xe4eaeb,255);
+        box(window.x+1,window.y+42,window.w-2,6,colors->bar,255);
     }
-    centered(window,window.y+15,names[current],small,DARK);
+    centered(window,window.y+15,names[current],small,colors->ink);
     for (int i=0;i<3;++i) {
         struct area r=control(window,i);
         bool over=hovered(r);
-        uint32_t ink=i==2&&over?0x8b342b:DARK;
-        if (over) rounded(r,7,i==2?0xf2d9d4:0xd3dfe1,255);
+        uint32_t ink=i==2&&over?0x8b342b:colors->ink;
+        if (over) rounded(r,7,i==2?0xf2d9d4:colors->hover,255);
         int x=r.x+13, y=r.y+10;
         if (i==0) box(x,y+5,10,1,ink,255);
         else if (i==1) {
@@ -329,16 +360,17 @@ static const char *browser_row(const char *start,char *out,int width) {
     return *end=='\n'?end+1:end;
 }
 static void web_view(struct area window) {
+    const struct window_colors *colors=theme();
     struct area home=browser_action(window,0), url=browser_action(window,1), go=browser_action(window,2);
-    rounded(home,7,hovered(home)?0xd9e5e6:0xe8eeee,255);
-    centered(home,home.y+7,"Başlangıç",small,DARK);
-    rounded(url,7,0xd9e1e1,255);
-    rounded((struct area){url.x+1,url.y+1,url.w-2,url.h-2},6,0xffffff,255);
+    rounded(home,7,hovered(home)?colors->hover:colors->bar,255);
+    centered(home,home.y+7,"Başlangıç",small,colors->ink);
+    rounded(url,7,colors->rule,255);
+    rounded((struct area){url.x+1,url.y+1,url.w-2,url.h-2},6,colors->input,255);
     size_t address_len=strlen(address), columns=(unsigned)(url.w-24)/9;
-    paint_text(url.x+12,url.y+7,address+(address_len>columns?address_len-columns:0),mono,DARK);
+    paint_text(url.x+12,url.y+7,address+(address_len>columns?address_len-columns:0),mono,colors->ink);
     rounded(go,7,hovered(go)?0x396c78:0x275461,255);
     centered(go,go.y+7,"Git",small,INK);
-    box(window.x+20,window.y+108,window.w-40,1,0xd0dadc,255);
+    box(window.x+20,window.y+108,window.w-40,1,colors->rule,255);
     unsigned row=0, shown=0;
     int y=window.y+129;
     char line[WEB_ROW_BYTES];
@@ -346,36 +378,195 @@ static void web_view(struct area window) {
         rest=browser_row(rest,line,window.w-68);
         if (row<web_line) continue;
         bool heading=page_heading&&row==0&&text_width(line,title)<window.w-68;
-        paint_text(window.x+34,y,line,heading?title:small,DARK);
+        paint_text(window.x+34,y,line,heading?title:small,colors->ink);
         y+=heading?48:20;
         ++shown;
     }
 }
 static void file_view(struct area window) {
-    paint_text(window.x+28,window.y+68,"Canlı CD",title,DARK);
-    paint_text(window.x+47,window.y+102,"Dosya adı",small,SECONDARY);
-    paint_text(window.x+window.w-205,window.y+102,"Tür",small,SECONDARY);
+    const struct window_colors *colors=theme();
+    paint_text(window.x+28,window.y+68,"Canlı CD",title,colors->ink);
+    paint_text(window.x+47,window.y+102,"Dosya adı",small,colors->subtle);
+    paint_text(window.x+window.w-205,window.y+102,"Tür",small,colors->subtle);
     for (unsigned i=0;i<sizeof(sample_files)/sizeof(*sample_files);++i) {
         struct area row=file_row(window,i);
-        if (hovered(row)) rounded(row,7,0xe4ecec,255);
-        box(row.x,row.y,row.w,1,0xd3dddd,255);
-        paint_text(row.x+22,row.y+17,sample_files[i],mono,DARK);
-        paint_text(window.x+window.w-205,row.y+17,file_types[i],small,SECONDARY);
+        if (hovered(row)) rounded(row,7,colors->hover,255);
+        box(row.x,row.y,row.w,1,colors->rule,255);
+        paint_text(row.x+22,row.y+17,sample_files[i],mono,colors->ink);
+        paint_text(window.x+window.w-205,row.y+17,file_types[i],small,colors->subtle);
     }
 }
-static void system_view(struct area window) {
-    static const char *const labels[]={"Çekirdek","Mimari","Kullanılabilir RAM (MiB)","Çekirdek ve modüller (KiB)"};
-    char ram[12], footprint[12];
-    integer(ram,available_mib()); integer(footprint,resident_kib());
-    const char *const values[]={"Orux",arch_name(),ram,footprint};
-    paint_text(window.x+28,window.y+70,"OrxanOS 0.1",title,DARK);
-    for (int i=0;i<4;++i) {
-        int y=window.y+138+i*47;
-        box(window.x+29,y,window.w-58,1,0xd3dddd,255);
-        paint_text(window.x+31,y+12,labels[i],small,SECONDARY);
-        paint_text(window.x+window.w-32-text_width(values[i],mono),y+12,values[i],mono,DARK);
+enum settings_section { APPEARANCE, DESKTOP_OPTIONS, ABOUT, SECTION_COUNT };
+static enum settings_section settings_section;
+static unsigned settings_focus;
+static bool settings_keyboard;
+
+struct setting {
+    const char *label, *description;
+    unsigned flag;
+    const char *off_label, *on_label;
+};
+static const struct setting appearance_settings[]={
+    {"Pencere teması","Ayarlar, Orxan Web, Dosyalar ve Terminal başlık çubuğu.",DARK_WINDOWS,"Açık","Koyu"},
+    {"Duvar kâğıdı","Masaüstünün arka planı.",PLAIN_WALLPAPER,"Kıyı","Düz renk"}
+};
+static const struct setting desktop_settings[]={
+    {"Takvim","Masaüstünde tarih kartını göster.",SHOW_CALENDAR,NULL,NULL},
+    {"Bellek","Masaüstünde kullanılabilir RAM kartını göster.",SHOW_MEMORY,NULL,NULL},
+    {"24 saat biçimi","Üst çubukta saati 16:30 veya 04:30 PM biçiminde göster.",CLOCK_24H,NULL,NULL}
+};
+static const char *const section_names[]={"Görünüm","Masaüstü","Hakkında"};
+
+static const struct setting *settings_rows(unsigned *count) {
+    if (settings_section==APPEARANCE) {
+        *count=sizeof(appearance_settings)/sizeof(*appearance_settings);
+        return appearance_settings;
     }
-    paint_text(window.x+30,window.y+347,"Oturum geçici bellekte çalışır.",small,SECONDARY);
+    if (settings_section==DESKTOP_OPTIONS) {
+        *count=sizeof(desktop_settings)/sizeof(*desktop_settings);
+        return desktop_settings;
+    }
+    *count=0;
+    return NULL;
+}
+static struct area settings_tab(struct area window,unsigned item) {
+    return (struct area){window.x+15,window.y+110+(int)item*42,160,36};
+}
+static struct area settings_row(struct area window,unsigned item) {
+    return (struct area){window.x+218,window.y+133+(int)item*76,window.w-246,76};
+}
+static struct area settings_choice(struct area row) {
+    return (struct area){row.x+row.w-162,row.y+22,158,32};
+}
+static struct area settings_reset(struct area window) {
+    return (struct area){window.x+window.w-168,window.y+window.h-54,140,32};
+}
+static void focus_edge(struct area area) {
+    uint32_t accent=preferences&DARK_WINDOWS?ACCENT:0x347984;
+    box(area.x,area.y+3,2,area.h-6,accent,255);
+}
+static void settings_about(struct area window,const struct window_colors *colors) {
+    const char *const labels[]={"Çekirdek","Mimari","Kullanılabilir RAM (MiB)","Çekirdek ve modüller (KiB)"};
+    char ram[12], footprint[12];
+    integer(ram,available_mib());
+    integer(footprint,resident_kib());
+    const char *const values[]={"Orux",arch_name(),ram,footprint};
+    for (unsigned i=0;i<sizeof(labels)/sizeof(*labels);++i) {
+        struct area row=settings_row(window,i);
+        row.y-=(int)i*21;
+        box(row.x,row.y,row.w,1,colors->rule,255);
+        paint_text(row.x,row.y+19,labels[i],small,colors->ink);
+        int end=row.x+row.w-text_width(values[i],mono);
+        paint_text(end,row.y+19,values[i],mono,colors->subtle);
+    }
+}
+static void settings_view(struct area window) {
+    const struct window_colors *colors=theme();
+    int top=window.y+49, seam=window.x+190;
+    rounded((struct area){window.x+1,top,189,window.h-50},15,colors->bar,255);
+    box(window.x+1,top,189,25,colors->bar,255);
+    box(seam-18,top,18,window.h-50,colors->bar,255);
+    box(seam,top,1,window.h-50,colors->rule,255);
+    paint_text(window.x+27,window.y+71,"OrxanOS",small,colors->ink);
+    for (unsigned i=0;i<SECTION_COUNT;++i) {
+        struct area tab=settings_tab(window,i);
+        bool active=i==(unsigned)settings_section;
+        bool focus=settings_keyboard&&settings_focus==i;
+        if (active||hovered(tab)||focus) rounded(tab,7,colors->hover,255);
+        if (active) {
+            uint32_t accent=preferences&DARK_WINDOWS?ACCENT:0x347984;
+            box(tab.x+10,tab.y+10,3,16,accent,255);
+        }
+        if (focus) focus_edge(tab);
+        paint_text(tab.x+24,tab.y+9,section_names[i],small,colors->ink);
+    }
+
+    paint_text(window.x+215,window.y+69,settings_section==ABOUT?"OrxanOS 0.1":section_names[settings_section],
+               title,colors->ink);
+    unsigned count;
+    const struct setting *settings=settings_rows(&count);
+    for (unsigned i=0;i<count;++i) {
+        const struct setting *setting=&settings[i];
+        struct area row=settings_row(window,i);
+        struct area choice=settings_choice(row);
+        bool on=preferences&setting->flag;
+        bool focus=settings_keyboard&&settings_focus==SECTION_COUNT+i;
+        box(row.x,row.y,row.w,1,colors->rule,255);
+        if (focus) focus_edge((struct area){row.x-9,row.y+11,4,row.h-22});
+        paint_text(row.x,row.y+14,setting->label,small,colors->ink);
+        paint_text(row.x,row.y+39,setting->description,small,colors->subtle);
+        if (setting->on_label) {
+            rounded(choice,8,colors->bar,255);
+            for (unsigned opt=0;opt<2;++opt) {
+                struct area button={choice.x+(int)opt*79+2,choice.y+2,77,28};
+                bool selected=opt==(unsigned)on;
+                if (selected||hovered(button)) rounded(button,6,selected?colors->control:colors->hover,255);
+                centered(button,button.y+5,opt?setting->on_label:setting->off_label,small,colors->ink);
+            }
+        } else {
+            struct area toggle={choice.x+choice.w-36,choice.y+6,36,20};
+            centered((struct area){toggle.x-69,toggle.y,62,20},toggle.y+1,on?"Açık":"Kapalı",small,colors->subtle);
+            rounded(toggle,10,on?0x28765f:colors->control,255);
+            rounded((struct area){toggle.x+(on?19:3),toggle.y+3,14,14},7,colors->knob,255);
+        }
+    }
+    if (settings_section==ABOUT) settings_about(window,colors);
+    struct area reset=settings_reset(window);
+    box(window.x+218,reset.y-12,window.w-246,1,colors->rule,255);
+    paint_text(window.x+218,reset.y+7,"Ayarlar yalnızca bu oturum için geçerlidir.",small,colors->subtle);
+    bool focus=settings_keyboard&&settings_focus==SECTION_COUNT+count;
+    rounded(reset,7,focus||hovered(reset)?colors->hover:colors->bar,255);
+    if (focus) focus_edge(reset);
+    centered(reset,reset.y+7,"Varsayılana dön",small,colors->ink);
+}
+static void settings_activate(void) {
+    if (settings_focus<SECTION_COUNT) settings_section=(enum settings_section)settings_focus;
+    else {
+        unsigned count;
+        const struct setting *settings=settings_rows(&count);
+        unsigned item=settings_focus-SECTION_COUNT;
+        if (item<count) preferences^=settings[item].flag;
+        else preferences=DEFAULT_PREFERENCES;
+    }
+    dirty=true;
+}
+static void settings_move(bool backwards) {
+    unsigned count;
+    (void)settings_rows(&count);
+    unsigned targets=SECTION_COUNT+count+1;
+    settings_focus=(settings_focus+(backwards?targets-1:1))%targets;
+    settings_keyboard=true;
+    dirty=true;
+}
+static void settings_click(struct area window) {
+    settings_keyboard=false;
+    for (unsigned i=0;i<SECTION_COUNT;++i) {
+        if (contains(settings_tab(window,i),mouse_x,mouse_y)) {
+            settings_focus=i;
+            settings_activate();
+            return;
+        }
+    }
+    unsigned count;
+    const struct setting *settings=settings_rows(&count);
+    for (unsigned i=0;i<count;++i) {
+        struct area row=settings_row(window,i);
+        if (!contains(row,mouse_x,mouse_y)) continue;
+        settings_focus=SECTION_COUNT+i;
+        if (!settings[i].on_label) settings_activate();
+        else {
+            struct area choice=settings_choice(row);
+            if (contains(choice,mouse_x,mouse_y)) {
+                if (mouse_x>=choice.x+choice.w/2) preferences|=settings[i].flag;
+                else preferences&=~settings[i].flag;
+            }
+        }
+        return;
+    }
+    if (contains(settings_reset(window),mouse_x,mouse_y)) {
+        settings_focus=SECTION_COUNT+count;
+        settings_activate();
+    }
 }
 void ui_draw(void) {
     if (!fb.base) return;
@@ -397,7 +588,7 @@ void ui_draw(void) {
         }
         if (current==BROWSER) web_view(window);
         if (current==FILES) file_view(window);
-        if (current==SETTINGS) system_view(window);
+        if (current==SETTINGS) settings_view(window);
     }
     menu_bar();
     dock();
@@ -518,7 +709,15 @@ bool ui_key(char ch) {
         else ui_show(DESKTOP);
         return true;
     }
-    if (current==FILES||current==SETTINGS) return true;
+    if (current==SETTINGS) {
+        if (ch=='\t') settings_move(false);
+        else if (ch=='\n'||ch==' ') {
+            settings_keyboard=true;
+            settings_activate();
+        }
+        return true;
+    }
+    if (current==FILES) return true;
     if (current!=BROWSER) return false;
     size_t len=strlen(address);
     if (ch=='\n') load_address();
@@ -529,6 +728,7 @@ bool ui_key(char ch) {
     return true;
 }
 void ui_scroll(int lines) {
+    if (current==SETTINGS&&lines) { settings_move(lines<0); return; }
     if (current!=BROWSER) return;
     int offset=(int)web_line+lines;
     unsigned max=0;
@@ -578,7 +778,8 @@ void ui_mouse(int dx,int dy,bool left) {
             if (contains(browser_action(window,0),mouse_x,mouse_y)) browser_open("orxan:start");
             else if (contains(browser_action(window,1),mouse_x,mouse_y)) address[0]=0;
             else if (contains(browser_action(window,2),mouse_x,mouse_y)) load_address();
-        } else if (current==FILES) {
+        } else if (current==SETTINGS) settings_click(window);
+        else if (current==FILES) {
             for (unsigned i=0;i<sizeof(sample_files)/sizeof(*sample_files);++i)
                 if (contains(file_row(window,i),mouse_x,mouse_y)) { open_sample(i); break; }
         }

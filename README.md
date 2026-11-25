@@ -20,7 +20,7 @@ make run
 
 | Kısayol veya komut | İşlev |
 | --- | --- |
-| F1 / F2 / F3 / F4 | Terminal, Orxan Web, Dosyalar, Sistem |
+| F1 / F2 / F3 / F4 | Terminal, Orxan Web, Dosyalar, Ayarlar |
 | Esc | Masaüstüne dön |
 | `help`, `uname`, `free`, `ls`, `pwd`, `echo`, `cat` | Yerleşik terminal komutları |
 | `apt update`, `apt list`, `apt install hello` | CD deposunu listele ve örnek paketi RAM'e kur |
@@ -30,6 +30,8 @@ make run
 | `web file:orxan.html`, `web http://10.0.2.2:8000/` | Yerel belge veya HTTP sayfası aç. İkinci adres için QEMU ana makinesinde 8000 portunda HTTP sunucusu gerekir. |
 
 Üst çubuktaki Uygulamalar menüsü ve yüzen Dock, dört yerleşik uygulamayı açar. Pencerenin sağ üstündeki düğmeler pencereyi küçültür, genişletir veya kapatır. Orxan Web'in adresini Tab ile ya da kutuya tıklayarak temizleyin ve Enter veya Git ile açın. Oklar veya Page Up/Page Down sayfayı kaydırır. GRUB seri konsolu ve terminal COM1 üzerinden kullanılabilir. Masaüstü fare ve standart QWERTY PS/2 klavye girişini destekler.
+
+Ayarlar'da pencere temasını, duvar kâğıdını, masaüstü widget'larını ve saat biçimini değiştirebilirsiniz. Sistem bilgileri Hakkında bölümünde. Tab ve ok tuşları odak değiştirir, Enter veya Boşluk seçimi uygular. Değişiklikler anında uygulanır ve oturum boyunca tutulur.
 
 ## Uyumluluk kapsamı
 
