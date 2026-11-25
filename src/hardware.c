@@ -1,0 +1,96 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#include "os.h"
+#include <cpuid.h>
+
+static bool bga, boot_display, wifi_controller, bluetooth_controller;
+uint32_t pci_find_class(uint32_t class_code,uint32_t mask) {
+    for (uint32_t slot=0;slot<65536;++slot) {
+        uint32_t device=slot<<8;
+        if ((pci_read(device,0)&65535)==65535) continue;
+        if (((pci_read(device,8)>>8)&mask)==class_code) return device;
+    }
+    return UINT32_MAX;
+}
+static uint16_t dispi_read(uint16_t reg) { outw(0x1ce,reg); return inw(0x1cf); }
+static void dispi_write(uint16_t reg,uint16_t value) { outw(0x1ce,reg); outw(0x1cf,value); }
+struct framebuffer gpu_init(struct framebuffer display) {
+    boot_display=display.base!=NULL;
+    uint32_t device=pci_find(0x1234,0x1111);
+    if (device==UINT32_MAX) return display;
+    uint32_t address=pci_read(device,0x10)&~15u;
+    if (address<0x1000000u||address>UINT32_MAX-4*1024*1024u) return display;
+    uint16_t id=dispi_read(0);
+    if (id<0xb0c2||id>0xb0c5) return display;
+    pci_write(device,4,(pci_read(device,4)&0xffff)|2);
+    unsigned width=display.base?display.width:1024, height=display.base?display.height:768;
+    if (!width||!height||width>1024||height>768) return display;
+    dispi_write(4,0);
+    dispi_write(1,(uint16_t)width); dispi_write(2,(uint16_t)height);
+    dispi_write(3,32); dispi_write(6,(uint16_t)width);
+    dispi_write(8,0); dispi_write(9,0);
+    dispi_write(4,0x41);
+    if (dispi_read(1)!=width||dispi_read(2)!=height||dispi_read(3)!=32) return display;
+    uint16_t stride=dispi_read(6);
+    if (stride<width||stride>1024) return display;
+    bga=true;
+    return (struct framebuffer){(void *)(uintptr_t)address,stride,width,height};
+}
+void hardware_scan(void) {
+    for (uint32_t slot=0;slot<65536;++slot) {
+        uint32_t dev=slot<<8;
+        if ((pci_read(dev,0)&65535)==65535) continue;
+        uint32_t cls=pci_read(dev,8)>>16;
+        if (cls==0x0280||cls==0x0d20||cls==0x0d21) wifi_controller=true;
+        if (cls==0x0d11) bluetooth_controller=true;
+    }
+}
+const char *gpu_name(void) {
+    return bga?"Bochs/QEMU BGA":boot_display?tr("GRUB görüntü belleği","GRUB framebuffer"):tr("Görüntü aygıtı yok","No display device");
+}
+const char *wifi_name(void) {
+    return wifi_controller?tr("PCI ağ denetleyicisi algılandı","PCI network controller detected"):
+                           tr("PCI kablosuz aygıtı bulunamadı","No PCI wireless device found");
+}
+const char *bluetooth_name(void) {
+    unsigned detected=usb_bluetooth_status();
+    if (detected==2) return tr("USB HCI denetleyicisi yanıt verdi","USB HCI controller responded");
+    if (detected||bluetooth_controller) return tr("Denetleyici algılandı","Controller detected");
+    return tr("Aygıt bulunamadı","No device found");
+}
+
+const char *cpu_name(void) {
+    static char name[49];
+    if (name[0]) return name;
+    unsigned a,b,c,d;
+    if (__get_cpuid_max(0x80000000,NULL)>=0x80000004) {
+        for (unsigned i=0;i<3;++i) {
+            __cpuid(0x80000002+i,a,b,c,d);
+            unsigned words[]={a,b,c,d};
+            memcpy(name+16*i,words,sizeof(words));
+        }
+        const char *start=name;
+        while (*start==' ') ++start;
+        memmove(name,start,strlen(start)+1);
+    }
+    if (!name[0]&&__get_cpuid_max(0,NULL)) {
+        __cpuid(0,a,b,c,d);
+        unsigned words[]={b,d,c};
+        memcpy(name,words,sizeof(words));
+    }
+    return name[0]?name:"x86";
+}
+
+void hardware_delay(unsigned milliseconds) {
+    uint8_t speaker=inb(0x61);
+    while (milliseconds) {
+        unsigned chunk=milliseconds>50?50:milliseconds;
+        milliseconds-=chunk;
+        uint16_t cycles=(uint16_t)(chunk*1193);
+        outb(0x61,speaker&~3u);
+        outb(0x43,0xb0);
+        outb(0x42,(uint8_t)cycles); outb(0x42,(uint8_t)(cycles>>8));
+        outb(0x61,(speaker&~2u)|1);
+        for (unsigned i=0;i<1000000&&!(inb(0x61)&0x20);++i) relax();
+    }
+    outb(0x61,speaker);
+}

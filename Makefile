@@ -1,4 +1,5 @@
 CC := gcc
+CXX := g++
 LD := ld
 PYTHON ?= python3
 GRUB_MKRESCUE ?= grub-mkrescue
@@ -9,11 +10,11 @@ QEMU ?= qemu-system-x86_64
 CFLAGS := -std=gnu11 -ffreestanding -fno-pie -fno-pic -fno-stack-protector -fno-asynchronous-unwind-tables -mno-sse -mno-mmx -msoft-float -O2 -Wall -Wextra -Werror -Isrc -Isrc/compat -Ibuild/res
 ARCH32 := -m32 -march=i386
 ARCH64 := -m64 -mno-red-zone
-SRC := kernel disk open locale ui package exec rng virtio-rng-linux net xz/xz_crc32 xz/xz_crc64 xz/xz_dec_lzma2 xz/xz_dec_stream
+SRC := kernel disk open locale ui hardware usb e1000 security package exec rng virtio-rng-linux net xz/xz_crc32 xz/xz_crc64 xz/xz_dec_lzma2 xz/xz_dec_stream
 OBJ32 := $(addprefix build/32/,$(addsuffix .o,$(SRC))) build/32/boot.o
 OBJ64 := $(addprefix build/64/,$(addsuffix .o,$(SRC))) build/64/boot.o
 RESOURCES := small.glyph bold.glyph mono.glyph title.glyph glyphs.map coast.rgb
-BOOT := orux32.elf orux64.elf hello32.deb hello64.deb hello32.exe hello64.exe start.html orxan.html start-en.html orxan-en.html
+BOOT := orux32.elf orux64.elf hello32.deb hello64.deb hello32.exe hello64.exe setup.exe cpp32.elf cpp64.elf start.html orxan.html start-en.html orxan-en.html
 
 .PHONY: all kernels verify iso run run32 run-installed clean
 all: iso
@@ -76,6 +77,17 @@ build/boot/hello%.deb: build/%/hello Makefile | build/boot
 
 build/boot/hello%.exe: tools/sample_pe.py | build/boot
 	$(PYTHON) $< $* $@
+
+build/boot/setup.exe: tools/sample_pe.py build/boot/hello32.exe | build/boot
+	$(PYTHON) $< 32 $@ setup build/boot/hello32.exe
+
+build/boot/cpp32.elf: tools/console.cc | build/boot build/32
+	$(CXX) $(ARCH32) -O2 -ffreestanding -fno-pie -fno-pic -fno-stack-protector -fno-exceptions -c $< -o build/32/cpp-demo.o
+	$(LD) -m elf_i386 build/32/cpp-demo.o -o $@
+
+build/boot/cpp64.elf: tools/console.cc | build/boot build/64
+	$(CXX) $(ARCH64) -O2 -ffreestanding -fno-pie -fno-pic -fno-stack-protector -fno-exceptions -c $< -o build/64/cpp-demo.o
+	$(LD) -m elf_x86_64 build/64/cpp-demo.o -o $@
 
 build/boot/%.html: assets/%.html | build/boot
 	cp $< $@

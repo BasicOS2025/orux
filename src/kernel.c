@@ -90,7 +90,8 @@ const char *arch_name(void) {
 uint32_t available_mib(void) { return ram_mib; }
 uint32_t resident_kib(void) { return ram_kib; }
 
-static bool installing;
+static bool installing,efi_boot;
+const char *boot_firmware(void) { return efi_boot?"UEFI":"BIOS"; }
 bool in_installer(void) { return installing; }
 const struct file *boot_file_at(unsigned i) { return i<boot_count?&boot_files[i]:NULL; }
 
@@ -126,6 +127,7 @@ static struct framebuffer boot_info(uintptr_t addr) {
                 arg=*end?end+1:end;
             }
         }
+        if (type==11||type==12||type==17) efi_boot=true;
         if (type==4 && size>=16) ram_mib=(le32(tag+12)+1024)/1024;
         if (type==6&&size>=16) {
             uint32_t entry_size=le32(tag+8);
@@ -183,15 +185,63 @@ static void entropy(void) {
     }
     print("\n");
 }
+static void print_drivers(void) {
+    print("Ethernet: "); print(net_name()); print("\n");
+    print("Wi-Fi: "); print(wifi_name()); print("\n");
+    print("Bluetooth: "); print(bluetooth_name()); print("\n");
+    print("USB: "); print(usb_name()); print(" | "); number(usb_device_count()); print("\n");
+    print("GPU: "); print(gpu_name()); print("\n");
+}
+static char sudo_command[160], sudo_input[64];
+static unsigned sudo_length;
+static bool sudo_asking;
+void shell_cancel_sudo(void) {
+    sudo_asking=false; sudo_length=0;
+    secure_clear(sudo_input,sizeof(sudo_input));
+    secure_clear(sudo_command,sizeof(sudo_command));
+}
+static void sudo_run(const char *command) {
+    if (!*command||eq(command,"sudo")||starts(command,"sudo ")) {
+        print("sudo <command>\n");
+        return;
+    }
+    strcopy(sudo_command,command,sizeof(sudo_command));
+    if (security_required(true)&&!security_authorized()) {
+        sudo_asking=true;
+        print(tr("Sudo parolası: ","Sudo password: "));
+        return;
+    }
+    shell_run(sudo_command);
+    secure_clear(sudo_command,sizeof(sudo_command));
+}
 void shell_run(char *cmd) {
     while (*cmd==' ') ++cmd;
     char *arg=cmd;
     while (*arg && *arg!=' ') ++arg;
     if (*arg) *arg++=0;
     while (*arg==' ') ++arg;
-    if (!*cmd) return;
-    if (eq(cmd,"help")) print("help  uname  free  ls  pwd  echo  cat\napt update | apt list | apt install <paket>\ndpkg -i <dosya.deb>  run <dosya>  rng\nweb <adres>  desktop  reboot\n");
+    if (!*cmd||ui_locked()) return;
+    if (eq(cmd,"sudo")) { sudo_run(arg); return; }
+    if (!security_authorized()&&(eq(cmd,"reboot")||(eq(cmd,"apt")&&starts(arg,"install "))||
+        (eq(cmd,"dpkg")&&starts(arg,"-i ")))) {
+        print(tr("Bu komut için sudo kullanın.\n","Use sudo for this command.\n"));
+        return;
+    }
+    if (eq(cmd,"help")) print("help  uname  free  ls  pwd  echo  cat\napt update | apt list | apt install <paket>\ndpkg -i <dosya.deb>  run <dosya>  rng  drivers\nweb <adres>  ping <host>  ip  sudo <komut>\ndesktop  lock  reboot\n");
     else if (eq(cmd,"uname")) { print("BasicOS "); print(arch_name()); print("\n"); }
+    else if (eq(cmd,"drivers")) print_drivers();
+    else if (eq(cmd,"lock")) ui_lock();
+    else if (eq(cmd,"ping")) {
+        if (*arg) net_ping(arg); else print("ping <host>\n");
+    } else if (eq(cmd,"ip")||eq(cmd,"ifconfig")) {
+        net_configure();
+        const char *address=net_address(false);
+        print(net_name()); print("\n");
+        if (address) {
+            print("IPv4: "); print(address);
+            print(net_address(true)?" (DHCP)\n":" (QEMU)\n");
+        } else print(tr("IPv4 bağlantısı yok.\n","No IPv4 connection.\n"));
+    }
     else if (eq(cmd,"free")) {
         print("RAM "); number(available_mib()); print(" MiB | Cekirdek + moduller ~");
         number(resident_kib()); print(" KiB\n");
@@ -216,9 +266,27 @@ void shell_run(char *cmd) {
     }
 }
 void shell_key(char ch) {
+    if (ui_locked()) return;
+    if (sudo_asking) {
+        if (ch=='\r'||ch=='\n') {
+            print("\n");
+            sudo_input[sudo_length]=0;
+            bool allowed=security_verify(true,sudo_input);
+            sudo_asking=false;
+            if (allowed) {
+                security_grant(true); shell_run(sudo_command); security_grant(false);
+            } else print(tr("Parola yanlış.\n","Incorrect password.\n"));
+            shell_cancel_sudo();
+            print("orxan$ ");
+        } else if (ch==27) { shell_cancel_sudo(); print("\norxan$ "); }
+        else if ((ch=='\b'||ch==127)&&sudo_length) --sudo_length;
+        else if ((uint8_t)ch>=32&&ch!=127&&sudo_length+1<sizeof(sudo_input))
+            sudo_input[sudo_length++]=ch;
+        return;
+    }
     if (ch=='\r'||ch=='\n') {
         print("\n"); line[line_len]=0; shell_run(line);
-        line_len=0; print("orxan$ ");
+        line_len=0; if (!sudo_asking&&!ui_locked()) print("orxan$ ");
     } else if (ch=='\b'||ch==127) {
         if (line_len) {
             do { --line_len; } while (line_len&&((uint8_t)line[line_len]&0xc0)==0x80);
@@ -258,31 +326,17 @@ static void deliver_symbol(uint16_t value) {
         deliver_key((char)(0x80|(value&63)));
     }
 }
-static void input_poll(void) {
-    static uint8_t packet[3], pos;
+void input_scan(uint8_t key) {
     static bool shift, extended, altgr, control, extended_control;
     static const char plain[]="\0\0331234567890-=\b\tqwertyuiop[]\n\0asdfghjkl;'\x60\0\\zxcvbnm,./\0*\0 ";
     static const char upper[]="\0\033!@#$%^&*()_+\b\tQWERTYUIOP{}\n\0ASDFGHJKL:\"~\0|ZXCVBNM<>?\0*\0 ";
-    uint8_t status=inb(0x64);
-    if (!(status&1)) return;
-    uint8_t key=inb(0x60);
-    if (status&0x20) {
-        if (!pos && !(key&8)) return;
-        packet[pos++]=key;
-        if (pos==3) {
-            pos=0;
-            if (!(packet[0]&0xc0))
-                ui_mouse((int)packet[1]-((packet[0]&16)?256:0),
-                         (int)packet[2]-((packet[0]&32)?256:0),packet[0]&1);
-        }
-        return;
-    }
     if (key==0xe0) { extended=true; return; }
     if (extended) {
         extended=false;
         if (key==0x38||key==0xb8) altgr=key==0x38;
         if (key==0x1d||key==0x9d) extended_control=key==0x1d;
         if (key==0x53) deliver_key(127);
+        if (key==0x5b) ui_start_toggle();
         if (key==0x49) ui_scroll(-15);
         if (key==0x51) ui_scroll(15);
         if (key==0x4b) ui_menu_horizontal(-1);
@@ -304,17 +358,41 @@ static void input_poll(void) {
     if (mapped) deliver_symbol(mapped);
     else if (key<sizeof(plain)&&plain[key]) deliver_key((shift?upper:plain)[key]);
 }
+static void input_poll(void) {
+    static uint8_t packet[3], pos;
+    uint8_t status=inb(0x64);
+    if (!(status&1)) return;
+    uint8_t key=inb(0x60);
+    if (status&0x20) {
+        if (!pos && !(key&8)) return;
+        packet[pos++]=key;
+        if (pos==3) {
+            pos=0;
+            if (!(packet[0]&0xc0))
+                ui_mouse((int)packet[1]-((packet[0]&16)?256:0),
+                         (int)packet[2]-((packet[0]&32)?256:0),packet[0]&1);
+        }
+        return;
+    }
+    input_scan(key);
+}
 void kernel_main(uintptr_t mb, uint32_t magic) {
     serial_init();
     if (magic!=0x36d76289) { print("Multiboot2 gerekli.\n"); return; }
     struct framebuffer display=boot_info(mb);
-    if (!installing) { disk_load_apps(); rng_init(); net_init(); }
+    if (!installing) { disk_load_apps(); (void)config_load(); hardware_scan(); }
+    rng_init();
+    net_init();
+    display=gpu_init(display);
     mouse_init();
+    usb_init();
     ui_init(display);
+    if (!installing&&security_required(false)) ui_lock();
     if (installing) print("BasicOS Installer: 1 Turkce / 2 English / 3 US / 4 Turkish Q, Enter to continue.\n");
     else {
         print("BasicOS 0.1 / "); print(arch_name());
-        print(tr("\nKomutlar icin help yazin.\norxan$ ","\nType help for commands.\norxan$ "));
+        if (ui_locked()) print("\nBasicOS locked.\n");
+        else print(tr("\nKomutlar icin help yazin.\norxan$ ","\nType help for commands.\norxan$ "));
     }
     ui_draw();
     bool last_cr=false;
@@ -323,11 +401,12 @@ void kernel_main(uintptr_t mb, uint32_t magic) {
             char c=inb(COM1);
             if (c!='\n'||!last_cr) {
                 if (installing) ui_key(c=='\r'?'\n':c);
-                else shell_key(c);
+                else if (!ui_locked()) shell_key(c);
             }
             last_cr=c=='\r';
         }
         input_poll();
+        usb_poll();
         ui_draw();
         relax();
     }

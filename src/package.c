@@ -101,6 +101,7 @@ void package_list(void) {
     }
 }
 void package_install(const struct file *deb) {
+    if (!security_authorized()) { print(tr("Paket kurmak için sudo gerekli.\n","Use sudo to install packages.\n")); return; }
     if (!deb) { print(tr("Paket bulunamadi.\n","Package not found.\n")); return; }
     if (eq(deb->name,"hello.deb") && installed_find("hello")) {
         print(tr("hello 1.0 zaten kurulu.\n","hello 1.0 is already installed.\n")); return;

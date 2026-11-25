@@ -4,7 +4,7 @@ set -eu
 out=$1
 tree=$out/tree
 mkdir -p "$tree/boot/grub" "$tree/EFI/BOOT" "$tree/apps"
-cp build/boot/orux*.elf build/boot/hello*.deb build/boot/hello*.exe build/boot/*.html "$tree/boot/"
+cp build/boot/orux*.elf build/boot/hello*.deb build/boot/hello*.exe build/boot/setup.exe build/boot/cpp*.elf build/boot/*.html "$tree/boot/"
 cp assets/grub-disk.cfg "$tree/boot/grub/grub.cfg"
 cp /usr/share/grub/unicode.pf2 "$tree/boot/grub/"
 printf 'BasicOS\n' > "$tree/boot/orux.id"

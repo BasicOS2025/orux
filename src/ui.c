@@ -3,8 +3,8 @@
 
 enum { WIDTH=1024, HEIGHT=768, ROWS=22, COLUMNS=82 };
 enum { INK=0xe5f1f3, MUTED=0xa7c0c7, ACCENT=0x9ee3cf, DARK=0x1c343e, SECONDARY=0x4d656d };
-enum preference { DARK_WINDOWS=1, PLAIN_WALLPAPER=2, SHOW_CALENDAR=4, SHOW_MEMORY=8, CLOCK_24H=16 };
-enum { DEFAULT_PREFERENCES=SHOW_CALENDAR|SHOW_MEMORY|CLOCK_24H };
+enum preference { DARK_WINDOWS=1, PLAIN_WALLPAPER=2, SHOW_CALENDAR=4, SHOW_MEMORY=8, CLOCK_24H=16, OPEN_COMPAT_ON_CLICK=32 };
+enum { DEFAULT_PREFERENCES=SHOW_CALENDAR|SHOW_MEMORY|CLOCK_24H|OPEN_COMPAT_ON_CLICK };
 static unsigned preferences=DEFAULT_PREFERENCES;
 struct window_colors {
     uint32_t body, bar, rule, ink, subtle, hover, control, input, knob;
@@ -153,6 +153,8 @@ static const char *type_label(enum file_kind type) {
 enum { BAR_H=30, DOCK_X=307, DOCK_Y=682, DOCK_W=410, DOCK_H=68, DOCK_STEP=74,
        FILE_TOP=221, FILE_STEP=38 };
 struct area { int x,y,w,h; };
+static const struct area bar_network={812,2,69,25};
+static void open_network_settings(void);
 enum menu { MENU_NONE, MENU_SYSTEM, MENU_APPS, MENU_VIEW, MENU_WINDOW, MENU_HELP };
 static enum menu open_menu;
 static unsigned menu_focus;
@@ -291,6 +293,8 @@ static void menu_bar(void) {
         if (menu==MENU_SYSTEM) brand(heading.x+8,7,0x245867);
         else centered(heading,6,menu_name(menu),menu==MENU_APPS?bold:small,DARK);
     }
+    if (hovered(bar_network)) rounded(bar_network,5,0xb9ced2,255);
+    centered(bar_network,6,tr("Ağ","Network"),small,DARK);
     char time[9]="--:--";
     if (clock.day) {
         unsigned hour=clock.hour;
@@ -306,14 +310,15 @@ static void menu_bar(void) {
     box(start-10,7,1,14,0x8da3a9,175);
     paint_text(start,6,time,mono,DARK);
 }
-enum menu_action { MENU_ABOUT=COMPAT+1, MENU_THEME, MENU_WALLPAPER, MENU_HIDE, MENU_RESIZE, MENU_CLOSE, MENU_GUIDE };
+enum menu_action { MENU_ABOUT=COMPAT+1, MENU_THEME, MENU_WALLPAPER, MENU_HIDE, MENU_RESIZE, MENU_CLOSE, MENU_GUIDE, MENU_LOCK };
 struct menu_item { const char *label, *hint; unsigned action; bool separator; };
 static unsigned menu_items(struct menu_item items[6]) {
     if (open_menu==MENU_SYSTEM) {
         items[0]=(struct menu_item){tr("BasicOS hakkında","About BasicOS"),NULL,MENU_ABOUT,false};
         items[1]=(struct menu_item){tr("Ayarlar","Settings"),"F4",SETTINGS,true};
         items[2]=(struct menu_item){tr("Masaüstünü göster","Show desktop"),"Esc",MENU_HIDE,false};
-        return 3;
+        items[3]=(struct menu_item){tr("Ekranı kilitle","Lock screen"),NULL,MENU_LOCK,true};
+        return 4;
     }
     if (open_menu==MENU_APPS) {
         for (enum app app=TERMINAL;app<=COMPAT;++app) {
@@ -489,7 +494,7 @@ static void web_view(struct area window) {
         ++shown;
     }
 }
-enum manager_action { FM_BACK, FM_NEW, FM_RENAME, FM_COPY, FM_PASTE, FM_DELETE, FM_ACTIONS };
+enum manager_action { FM_BACK, FM_NEW, FM_RENAME, FM_COPY, FM_PASTE, FM_DELETE, FM_OPEN, FM_ACTIONS };
 enum manager_dialog { FM_NO_DIALOG, FM_CREATE_DIALOG, FM_RENAME_DIALOG, FM_DELETE_DIALOG };
 static enum manager_dialog file_dialog;
 static int selected_file=-1;
@@ -497,13 +502,16 @@ static bool examples, replace_name;
 static char edit_name[64], file_status[112];
 
 static struct area manager_button(struct area window,unsigned action) {
-    static const int widths[]={50,116,105,81,86,53};
+    static const int widths[]={50,116,105,81,86,53,76};
     int offset=24;
     for (unsigned i=0;i<action;++i) offset+=widths[i]+6;
     return (struct area){window.x+offset,window.y+115,widths[action],34};
 }
 static struct area source_button(struct area window) {
     return (struct area){window.x+window.w-160,window.y+76,136,32};
+}
+static struct area files_network_button(struct area window) {
+    return (struct area){window.x+window.w-266,window.y+76,96,32};
 }
 static struct area file_modal(struct area window) {
     return (struct area){window.x+(window.w-450)/2,window.y+170,450,202};
@@ -512,7 +520,15 @@ static struct area file_modal_button(struct area modal,bool confirm) {
     return (struct area){modal.x+(confirm?modal.w-117:modal.w-222),modal.y+148,94,34};
 }
 static void file_message(const char *text) { strcopy(file_status,text,sizeof(file_status)); }
+static const struct file *manager_file(unsigned index) {
+    return examples?sample_file(index):disk_file_at(index);
+}
+static bool requires_explicit_open(const struct file *file) {
+    enum file_kind kind=file_kind(file->name);
+    return !(preferences&OPEN_COMPAT_ON_CLICK)&&(kind==FILE_EXE||kind==FILE_DEB);
+}
 static bool manager_can(enum manager_action action) {
+    if (action==FM_OPEN) return selected_file>=0&&manager_file((unsigned)selected_file);
     if (action==FM_BACK) return !examples&&disk_can_go_up();
     if (examples||!disk_available()) return false;
     if (action==FM_NEW) return true;
@@ -527,10 +543,11 @@ static void list_button(struct area button,const char *text,bool active,const st
 static void file_view(struct area window) {
     const struct window_colors *colors=theme();
     paint_text(window.x+24,window.y+66,tr("Dosyalar","Files"),title,colors->ink);
+    list_button(files_network_button(window),tr("Ağ","Network"),true,colors);
     struct area source=source_button(window);
     list_button(source,examples?tr("Diskteki dosyalar","Disk files"):tr("Örnekler","Samples"),true,colors);
     const char *const actions[]={tr("Geri","Up"),tr("Yeni klasör","New folder"),tr("Adlandır","Rename"),
-                                 tr("Kopyala","Copy"),tr("Yapıştır","Paste"),tr("Sil","Delete")};
+                                 tr("Kopyala","Copy"),tr("Yapıştır","Paste"),tr("Sil","Delete"),tr("Aç","Open")};
     for (unsigned i=0;i<FM_ACTIONS;++i)
         list_button(manager_button(window,i),actions[i],manager_can((enum manager_action)i),colors);
     const char *path=examples?tr("Sistem örnekleri","System samples"):disk_available()?disk_directory_name():"/apps";
@@ -539,10 +556,10 @@ static void file_view(struct area window) {
     paint_text(window.x+window.w-226,window.y+194,tr("Tür","Type"),small,colors->subtle);
     for (unsigned i=0;i<FILE_ROWS;++i) {
         unsigned index=i+files_offset;
-        const struct file *file=examples?sample_file(index):disk_file_at(index);
+        const struct file *file=manager_file(index);
         if (!file) break;
         struct area row=file_row(window,i);
-        bool selected=!examples&&selected_file==(int)index;
+        bool selected=selected_file==(int)index;
         if (hovered(row)||selected) rounded(row,7,colors->hover,255);
         box(row.x,row.y,row.w,1,colors->rule,255);
         if (!examples) {
@@ -564,8 +581,14 @@ static void file_view(struct area window) {
         paint_text(window.x+66,window.y+250,disk_available()?tr("Bu klasör boş.","This folder is empty."):
                    tr("BasicOS diski bulunamadı.","BasicOS disk not found."),small,colors->subtle);
     box(window.x+24,window.y+window.h-58,window.w-48,1,colors->rule,255);
-    const char *status=file_status[0]?file_status:examples?tr("Açmak için bir örneğe tıklayın.","Click a sample to open it."):
-        tr("Açmak için ada, seçmek için soldaki kutuya tıklayın.","Click a name to open it, or its box to select it.");
+    const char *status=file_status;
+    if (!*status) {
+        if (!(preferences&OPEN_COMPAT_ON_CLICK))
+            status=tr(".exe veya .deb dosyasını seçin, ardından Aç'a tıklayın veya Enter'a basın.",
+                      "Select an .exe or .deb, then click Open or press Enter.");
+        else if (examples) status=tr("Açmak için bir örneğe tıklayın.","Click a sample to open it.");
+        else status=tr("Açmak için ada, seçmek için soldaki kutuya tıklayın.","Click a name to open it, or its box to select it.");
+    }
     paint_text(window.x+26,window.y+window.h-43,status,small,colors->subtle);
     if (!file_dialog) return;
     struct area modal=file_modal(window);
@@ -625,6 +648,7 @@ static void manager_reset_selection(void) {
     file_status[0]=0;
     dirty=true;
 }
+static void manager_open(unsigned index);
 static void manager_action(enum manager_action action) {
     if (!manager_can(action)) return;
     file_status[0]=0;
@@ -635,6 +659,8 @@ static void manager_action(enum manager_action action) {
         if (disk_copy((unsigned)selected_file)) file_message(tr("Dosya kopyalandı.","File copied."));
     } else if (action==FM_PASTE) {
         manager_feedback(disk_paste(),tr("Dosya yapıştırıldı.","File pasted."));
+    } else if (action==FM_OPEN) {
+        manager_open((unsigned)selected_file);
     } else {
         file_dialog=action==FM_NEW?FM_CREATE_DIALOG:action==FM_RENAME?FM_RENAME_DIALOG:FM_DELETE_DIALOG;
         const char *name=action==FM_NEW?tr("Yeni klasör","New folder"):disk_file_at((unsigned)selected_file)->name;
@@ -644,6 +670,7 @@ static void manager_action(enum manager_action action) {
     dirty=true;
 }
 static void open_file(const struct file *file);
+static void compat_target(unsigned index,bool example);
 static void manager_open(unsigned index) {
     if (!examples&&disk_is_directory(index)) {
         if (disk_enter(index)) manager_reset_selection();
@@ -651,7 +678,7 @@ static void manager_open(unsigned index) {
         return;
     }
     const struct file *file=examples?sample_file(index):disk_open_file(index);
-    if (file) open_file(file);
+    if (file) { compat_target(index,examples); open_file(file); }
     else file_message(tr("Dosya açılamadı veya çok büyük.","The file could not be opened or is too large."));
 }
 static void manager_key(char key) {
@@ -681,7 +708,7 @@ static void manager_key(char key) {
     else if (key==22) manager_action(FM_PASTE);
     else if (key==127) manager_action(FM_DELETE);
     else if (key=='\b') manager_action(FM_BACK);
-    else if (key=='\n'&&selected_file>=0) manager_open((unsigned)selected_file);
+    else if (key=='\n') manager_action(FM_OPEN);
     dirty=true;
 }
 static void manager_click(struct area window) {
@@ -691,19 +718,217 @@ static void manager_click(struct area window) {
         else if (hovered(file_modal_button(modal,false))) file_dialog=FM_NO_DIALOG;
         return;
     }
+    if (hovered(files_network_button(window))) { open_network_settings(); return; }
     if (hovered(source_button(window))) { examples=!examples; manager_reset_selection(); return; }
     for (unsigned i=0;i<FM_ACTIONS;++i) {
         if (hovered(manager_button(window,i))) { manager_action((enum manager_action)i); return; }
     }
     for (unsigned i=0;i<FILE_ROWS;++i) {
         unsigned index=i+files_offset;
-        if (!(examples?sample_file(index):disk_file_at(index))) break;
+        const struct file *file=manager_file(index);
+        if (!file) break;
         struct area row=file_row(window,i);
         if (!hovered(row)) continue;
         if (!examples&&mouse_x<row.x+36) selected_file=selected_file==(int)index?-1:(int)index;
-        else manager_open(index);
+        else if (requires_explicit_open(file)) {
+            file_status[0]=0;
+            selected_file=(int)index;
+        } else manager_open(index);
         return;
     }
+}
+struct credential_form {
+    char name[32], login[64], sudo[64], current[64];
+    unsigned field;
+    bool remove_login, remove_sudo;
+    const char *message;
+};
+static struct credential_form account;
+static bool locked, lock_error, compat_asking, start_open;
+static char lock_password[64], compat_password[64];
+static unsigned compat_index;
+static bool compat_example;
+
+static void edit_text(char *text,size_t capacity,char key) {
+    size_t n=strlen(text);
+    if ((key=='\b'||key==127)&&n) {
+        do { --n; } while (n&&((uint8_t)text[n]&0xc0)==0x80);
+        text[n]=0;
+    } else if ((uint8_t)key>=32&&key!=127&&n+1<capacity) {
+        text[n]=key;
+        text[n+1]=0;
+    }
+}
+static void masked_text(char *masked,const char *secret,size_t capacity) {
+    size_t n=0;
+    while (*secret&&n+1<capacity) {
+        if (((uint8_t)*secret&0xc0)!=0x80) masked[n++]='*';
+        ++secret;
+    }
+    masked[n]=0;
+}
+static void input_box(struct area field,const char *label,const char *value,bool focused,bool mask,
+                      const struct window_colors *colors) {
+    rounded(field,7,focused?0x569ca1:colors->rule,255);
+    rounded((struct area){field.x+1,field.y+1,field.w-2,field.h-2},6,colors->input,255);
+    char hidden[64];
+    if (mask) { masked_text(hidden,value,sizeof(hidden)); value=hidden; }
+    const char *text=value;
+    while (text_width(text,small)>field.w-25) (void)get_glyph(small,&text);
+    paint_text(field.x+11,field.y+3,label,small,colors->subtle);
+    paint_text(field.x+11,field.y+21,text,bold,colors->ink);
+    if (focused) box(field.x+12+text_width(text,bold),field.y+22,1,13,colors->ink,255);
+}
+static void account_reset(void) {
+    secure_clear(&account,sizeof(account));
+    strcopy(account.name,system_config()->user,sizeof(account.name));
+}
+static void account_key(char key,unsigned fields) {
+    if (key=='\t') { account.field=(account.field+1)%fields; return; }
+    if (account.field==0) edit_text(account.name,sizeof(account.name),key);
+    else if (account.field==1) { edit_text(account.login,sizeof(account.login),key); account.remove_login=false; }
+    else if (account.field==2) { edit_text(account.sudo,sizeof(account.sudo),key); account.remove_sudo=false; }
+    else edit_text(account.current,sizeof(account.current),key);
+}
+static void account_inputs(struct area first,unsigned fields,const struct window_colors *colors) {
+    const char *const labels[]={tr("Kullanıcı adı","User name"),tr("Kullanıcı parolası","User password"),
+                                tr("Sudo parolası","Sudo password"),tr("Mevcut yönetici parolası","Current administrator password")};
+    const char *const values[]={account.name,account.login,account.sudo,account.current};
+    for (unsigned i=0;i<fields;++i) {
+        struct area field={first.x,first.y+(int)i*52,first.w,42};
+        input_box(field,labels[i],values[i],account.field==i,i!=0,colors);
+    }
+}
+static void account_click_fields(struct area first,unsigned fields) {
+    for (unsigned i=0;i<fields;++i) {
+        struct area field={first.x,first.y+(int)i*52,first.w,42};
+        if (hovered(field)) { account.field=i; return; }
+    }
+}
+static bool account_save(bool setup) {
+    if (!valid_user_name(account.name)) {
+        account.message=tr("Kullanıcı adında boşluk veya özel işaret kullanmayın.",
+                           "Use a user name without spaces or special punctuation.");
+        return false;
+    }
+    if (!setup&&!security_verify(true,account.current)) {
+        secure_clear(account.current,sizeof(account.current));
+        account.message=tr("Mevcut parola yanlış.","The current password is incorrect.");
+        return false;
+    }
+    struct system_config changed=*system_config();
+    strcopy(changed.user,account.name,sizeof(changed.user));
+    if (account.login[0]||account.remove_login) security_set_secret(&changed,false,account.remove_login?"":account.login);
+    if (account.sudo[0]||account.remove_sudo) security_set_secret(&changed,true,account.remove_sudo?"":account.sudo);
+    if (setup) { *system_config()=changed; return true; }
+    if (!config_store(&changed)) {
+        account.message=tr("Hesap diske kaydedilemedi.","The account could not be saved to disk.");
+        return false;
+    }
+    account_reset();
+    account.message=tr("Hesap kaydedildi.","Account saved.");
+    return true;
+}
+static struct area account_fields(struct area window) {
+    return (struct area){window.x+219,window.y+131,window.w-248,42};
+}
+static struct area account_control(struct area window,unsigned index) {
+    struct area first=account_fields(window);
+    if (index<2) return (struct area){first.x+(int)index*185,first.y+235,175,34};
+    if (index==2) return (struct area){first.x,window.y+window.h-55,135,34};
+    return (struct area){window.x+window.w-150,window.y+window.h-55,121,34};
+}
+static void accounts_view(struct area window,const struct window_colors *colors) {
+    struct area fields=account_fields(window);
+    account_inputs(fields,4,colors);
+    struct area login=account_control(window,0), sudo=account_control(window,1);
+    if (system_config()->flags&CONFIG_LOGIN)
+        list_button(login,account.remove_login?tr("Kullanıcı parolası kalkacak","User password will be removed"):
+                    tr("Kullanıcı parolasını kaldır","Remove user password"),true,colors);
+    if (system_config()->flags&CONFIG_SUDO)
+        list_button(sudo,account.remove_sudo?tr("Sudo parolası kalkacak","Sudo password will be removed"):
+                    tr("Sudo parolasını kaldır","Remove sudo password"),true,colors);
+    const char *note=account.message?account.message:tr("Parolalar isteğe bağlıdır. Boş parola alanı mevcut parolayı korur.",
+                  "Passwords are optional. Leave a new password blank to keep the existing one.");
+    paint_text(fields.x,fields.y+299,note,small,colors->subtle);
+    list_button(account_control(window,2),tr("Ekranı kilitle","Lock screen"),true,colors);
+    list_button(account_control(window,3),tr("Kaydet","Save"),true,colors);
+}
+static void accounts_click(struct area window) {
+    account_click_fields(account_fields(window),4);
+    if ((system_config()->flags&CONFIG_LOGIN)&&hovered(account_control(window,0))) account.remove_login=!account.remove_login;
+    if ((system_config()->flags&CONFIG_SUDO)&&hovered(account_control(window,1))) account.remove_sudo=!account.remove_sudo;
+    if (hovered(account_control(window,2))) ui_lock();
+    if (hovered(account_control(window,3))) account_save(false);
+}
+static void hardware_view(struct area window,const struct window_colors *colors) {
+    char usb[12];
+    integer(usb,usb_device_count());
+    const char *address=net_address(false);
+    const char *const labels[]={"Ethernet","IPv4","Wi-Fi","Bluetooth","USB","USB devices","GPU"};
+    const char *const values[]={net_name(),address?address:tr("Bağlantı yok","Not connected"),
+                                wifi_name(),bluetooth_name(),usb_name(),usb,gpu_name()};
+    for (unsigned i=0;i<sizeof(labels)/sizeof(*labels);++i) {
+        int y=window.y+136+(int)i*50;
+        box(window.x+219,y,window.w-248,1,colors->rule,255);
+        paint_text(window.x+219,y+14,labels[i],small,colors->ink);
+        int width=text_width(values[i],small);
+        paint_text(window.x+window.w-29-width,y+14,values[i],small,colors->subtle);
+    }
+    paint_text(window.x+219,window.y+501,tr("Wi-Fi bağlantısı ve Bluetooth eşleştirme kullanılamıyor.",
+         "Wi-Fi connections and Bluetooth pairing are unavailable."),small,colors->subtle);
+}
+static const struct area lock_submit={430,492,164,39}, lock_field={344,425,336,43};
+bool ui_locked(void) { return locked; }
+void ui_lock(void) {
+    if (in_installer()) return;
+    locked=true; lock_error=false; start_open=false;
+    open_menu=MENU_NONE;
+    secure_clear(lock_password,sizeof(lock_password));
+    secure_clear(compat_password,sizeof(compat_password));
+    account_reset();
+    compat_asking=false;
+    shell_cancel_sudo();
+    dirty=true;
+}
+static void lock_unlock(void) {
+    bool okay=security_verify(false,lock_password);
+    secure_clear(lock_password,sizeof(lock_password));
+    locked=!okay; lock_error=!okay;
+    if (okay) print("BasicOS unlocked.\norxan$ ");
+    dirty=true;
+}
+static void lock_view(void) {
+    box(0,0,WIDTH,HEIGHT,0x132c36,132);
+    struct area card={300,246,424,325};
+    surface(card,18,0xeaf0f0,250);
+    brand(502,272,0x2d6874);
+    const char *name=system_config()->user[0]?system_config()->user:tr("Yerel kullanıcı","Local user");
+    centered(card,311,name,title,DARK);
+    centered(card,375,lock_error?tr("Parola yanlış.","Incorrect password."):
+             tr("BasicOS kilitli","BasicOS is locked"),small,lock_error?0x8b342b:SECONDARY);
+    if (security_required(false))
+        input_box(lock_field,tr("Kullanıcı parolası","User password"),lock_password,true,true,theme());
+    rounded(lock_submit,8,hovered(lock_submit)?0x3a7880:0x275461,255);
+    centered(lock_submit,lock_submit.y+10,tr("Kilidi aç","Unlock"),small,INK);
+}
+static void compat_target(unsigned index,bool example) { compat_index=index; compat_example=example; }
+static void compat_authorize(void) {
+    bool okay=security_verify(true,compat_password);
+    secure_clear(compat_password,sizeof(compat_password));
+    if (!okay) {
+        strcopy(compat_log,tr("Parola yanlış.","Incorrect password."),sizeof(compat_log));
+        dirty=true;
+        return;
+    }
+    const struct file *file=compat_example?sample_file(compat_index):disk_open_file(compat_index);
+    compat_asking=false;
+    if (file&&eq(file->name,compat_name)) {
+        security_grant(true);
+        open_file(file);
+        security_grant(false);
+    } else strcopy(compat_log,tr("Dosya bulunamadı.","File not found."),sizeof(compat_log));
+    dirty=true;
 }
 static struct area compat_button(struct area window) {
     return (struct area){window.x+window.w-154,window.y+75,130,34};
@@ -714,6 +939,13 @@ static void compat_view(struct area window) {
     struct area button=compat_button(window);
     rounded(button,7,hovered(button)?colors->hover:colors->bar,255);
     centered(button,button.y+8,tr("Dosyaları aç","Open Files"),small,colors->ink);
+    if (compat_asking) {
+        struct area field={window.x+30,window.y+185,window.w-185,42};
+        input_box(field,tr("Sudo parolası","Sudo password"),compat_password,true,true,colors);
+        list_button((struct area){window.x+window.w-140,field.y+4,110,34},tr("Paketi kur","Install"),true,colors);
+        paint_text(window.x+30,field.y+57,compat_log,small,colors->subtle);
+        return;
+    }
     if (!compat_name[0]) {
         paint_text(window.x+29,window.y+130,tr("Dosyalar'dan bir .exe veya .deb seçin.",
                    "Select an .exe or .deb in Files."),small,colors->subtle);
@@ -728,10 +960,101 @@ static void compat_view(struct area window) {
         paint_text(window.x+30,y,line,small,colors->ink);
     }
 }
-enum settings_section { APPEARANCE, DESKTOP_OPTIONS, ABOUT, SECTION_COUNT };
+static const struct area start_button={26,682,123,68};
+static const struct area start_panel={26,345,308,320};
+static unsigned start_focus;
+static char start_query[32];
+
+static uint8_t lower_byte(uint8_t c) { return c>='A'&&c<='Z'?(uint8_t)(c+32):c; }
+static bool contains_query(const char *name,const char *query) {
+    if (!*query) return true;
+    for (;*name;++name) {
+        const char *a=name,*b=query;
+        while (*a&&*b&&lower_byte((uint8_t)*a)==lower_byte((uint8_t)*b)) ++a,++b;
+        if (!*b) return true;
+    }
+    return false;
+}
+static unsigned start_matches(enum app matches[COMPAT]) {
+    static const char *const keywords[]={"","terminal shell","web browser","files explorer",
+                                        "settings preferences ayarlar","compatibility wine exe deb"};
+    unsigned count=0;
+    for (enum app app=TERMINAL;app<=COMPAT;++app)
+        if (contains_query(app_name(app),start_query)||contains_query(keywords[app],start_query)) matches[count++]=app;
+    return count;
+}
+static struct area start_row(unsigned row) {
+    return (struct area){start_panel.x+12,start_panel.y+72+(int)row*34,start_panel.w-24,32};
+}
+static struct area start_lock_button(void) {
+    return (struct area){start_panel.x+start_panel.w-121,start_panel.y+start_panel.h-45,109,33};
+}
+static void start_surface(void) {
+    const struct window_colors *colors=theme();
+    surface(start_button,17,start_open?0x416671:0x283c43,225);
+    brand(start_button.x+16,start_button.y+26,0xb2e3dd);
+    paint_text(start_button.x+45,start_button.y+24,tr("Başlat","Start"),bold,INK);
+    if (!start_open) return;
+    rounded((struct area){start_panel.x+4,start_panel.y+6,start_panel.w,start_panel.h},15,0x132a34,121);
+    surface(start_panel,15,colors->body,255);
+    struct area search={start_panel.x+12,start_panel.y+14,start_panel.w-24,42};
+    input_box(search,tr("Uygulama ara","Search apps"),start_query,true,false,colors);
+    enum app matches[COMPAT];
+    unsigned count=start_matches(matches);
+    if (!count) paint_text(start_panel.x+21,start_panel.y+77,tr("Uygulama bulunamadı.","No apps found."),small,colors->subtle);
+    for (unsigned i=0;i<count;++i) {
+        struct area row=start_row(i);
+        if (hovered(row)||i==start_focus) rounded(row,7,colors->hover,255);
+        symbol(row.x+6,row.y+2,matches[i],colors->ink);
+        paint_text(row.x+43,row.y+6,app_name(matches[i]),small,colors->ink);
+        char key[]={'F',(char)('0'+matches[i]),0};
+        paint_text(row.x+row.w-27,row.y+6,key,small,colors->subtle);
+    }
+    int footer=start_panel.y+start_panel.h-52;
+    box(start_panel.x+12,footer,start_panel.w-24,1,colors->rule,255);
+    const char *name=system_config()->user[0]?system_config()->user:tr("Yerel kullanıcı","Local user");
+    while (text_width(name,small)>147&&*name) (void)get_glyph(small,&name);
+    paint_text(start_panel.x+17,footer+17,name,small,colors->ink);
+    list_button(start_lock_button(),tr("Kilitle","Lock"),true,colors);
+}
+void ui_start_toggle(void) {
+    if (in_installer()||locked||(current==FILES&&file_dialog)) return;
+    start_open=!start_open;
+    open_menu=MENU_NONE;
+    start_focus=0;
+    start_query[0]=0;
+    dirty=true;
+}
+static void start_key(char key) {
+    enum app matches[COMPAT];
+    if (key==27) start_open=false;
+    else if (key=='\n') {
+        unsigned count=start_matches(matches);
+        if (start_focus<count) ui_show(matches[start_focus]);
+    } else if (key=='\t') {
+        unsigned count=start_matches(matches);
+        if (count) start_focus=(start_focus+1)%count;
+    } else {
+        edit_text(start_query,sizeof(start_query),key);
+        start_focus=0;
+    }
+    dirty=true;
+}
+static void start_click(void) {
+    if (hovered(start_button)) { ui_start_toggle(); return; }
+    enum app matches[COMPAT];
+    unsigned count=start_matches(matches);
+    for (unsigned i=0;i<count;++i) {
+        if (hovered(start_row(i))) { ui_show(matches[i]); return; }
+    }
+    if (hovered(start_lock_button())) ui_lock();
+    else if (!hovered(start_panel)) start_open=false;
+}
+enum settings_section { APPEARANCE, DESKTOP_OPTIONS, FILE_OPTIONS, ACCOUNT_OPTIONS, HARDWARE_OPTIONS, ABOUT, NETWORK_OPTIONS, SECTION_COUNT };
 static enum settings_section settings_section;
 static unsigned settings_focus;
 static bool settings_keyboard;
+static const char *network_feedback;
 
 struct setting {
     const char *label, *label_en, *description, *description_en;
@@ -750,9 +1073,13 @@ static const struct setting desktop_settings[]={
     {"24 saat biçimi","24-hour clock","Üst çubukta saati 16:30 veya 04:30 PM biçiminde göster.",
      "Show the menu bar time as 16:30 or 04:30 PM.",CLOCK_24H,NULL,NULL,NULL,NULL}
 };
+static const struct setting file_settings[]={
+    {"Tek tıklamayla aç","Open with one click","Dosyalar'da .exe ve .deb dosyalarına tıklayınca aç.",
+     "Open .exe and .deb files when clicked in Files.",OPEN_COMPAT_ON_CLICK,NULL,NULL,NULL,NULL}
+};
 static const char *section_name(enum settings_section section) {
-    const char *const turkish[]={"Görünüm","Masaüstü","Hakkında"};
-    const char *const english[]={"Appearance","Desktop","About"};
+    const char *const turkish[]={"Görünüm","Masaüstü","Dosyalar","Hesap","Donanım","Hakkında","Ağ"};
+    const char *const english[]={"Appearance","Desktop","Files","Account","Hardware","About","Network"};
     return tr(turkish[section],english[section]);
 }
 
@@ -764,6 +1091,10 @@ static const struct setting *settings_rows(unsigned *count) {
     if (settings_section==DESKTOP_OPTIONS) {
         *count=sizeof(desktop_settings)/sizeof(*desktop_settings);
         return desktop_settings;
+    }
+    if (settings_section==FILE_OPTIONS) {
+        *count=sizeof(file_settings)/sizeof(*file_settings);
+        return file_settings;
     }
     *count=0;
     return NULL;
@@ -784,21 +1115,50 @@ static void focus_edge(struct area area) {
     uint32_t accent=preferences&DARK_WINDOWS?ACCENT:0x347984;
     box(area.x,area.y+3,2,area.h-6,accent,255);
 }
-static void settings_about(struct area window,const struct window_colors *colors) {
-    const char *const labels[]={tr("Çekirdek","Kernel"),tr("Mimari","Architecture"),
-                                tr("Kullanılabilir RAM (MiB)","Available RAM (MiB)"),
-                                tr("Çekirdek ve modüller (KiB)","Kernel and modules (KiB)")};
-    char ram[12], footprint[12];
-    integer(ram,available_mib());
-    integer(footprint,resident_kib());
-    const char *const values[]={"Orux",arch_name(),ram,footprint};
+static struct area network_test_button(struct area window) {
+    return (struct area){window.x+219,window.y+358,148,34};
+}
+static void settings_network(struct area window,const struct window_colors *colors) {
+    const char *ip=net_address(false);
+    const char *mode=network_disabled()?tr("Çevrimdışı","Offline"):
+        net_address(true)?"DHCP":ip?tr("Varsayılan IPv4","Fallback IPv4"):tr("Bağlantı yok","Disconnected");
+    const char *const labels[]={tr("Ağ modu","Network mode"),"Ethernet","IPv4","Wi-Fi"};
+    const char *const values[]={mode,net_name(),ip?ip:"-",wifi_name()};
     for (unsigned i=0;i<sizeof(labels)/sizeof(*labels);++i) {
-        struct area row=settings_row(window,i);
-        row.y-=(int)i*21;
+        int y=window.y+133+(int)i*48, right=window.x+window.w-28;
+        box(window.x+218,y,window.w-246,1,colors->rule,255);
+        paint_text(window.x+218,y+14,labels[i],small,colors->ink);
+        paint_text(right-text_width(values[i],small),y+14,values[i],small,colors->subtle);
+    }
+    struct area button=network_test_button(window);
+    list_button(button,tr("DHCP’yi sına","Test DHCP"),ip!=NULL,colors);
+    if (settings_keyboard&&settings_focus==SECTION_COUNT) focus_edge(button);
+    if (network_feedback) paint_text(button.x+button.w+14,button.y+7,network_feedback,small,colors->subtle);
+}
+static void settings_network_test(void) {
+    if (!net_address(false)) return;
+    network_feedback=tr("DHCP sınanıyor…","Testing DHCP…");
+    dirty=true;
+    ui_draw();
+    network_feedback=net_dhcp()?tr("DHCP adresi alındı.","DHCP address acquired."):
+        tr("DHCP yanıtı alınamadı.","No DHCP reply.");
+    dirty=true;
+}
+static void settings_about(struct area window,const struct window_colors *colors) {
+    const char *const labels[]={tr("İşlemci","Processor"),tr("Çekirdek","Kernel"),tr("Mimari","Architecture"),
+        tr("Kullanılabilir RAM (MiB)","Available RAM (MiB)"),tr("Çekirdek ve modüller (KiB)","Kernel and modules (KiB)"),
+        tr("IDE disk kapasitesi (MiB)","IDE disk capacity (MiB)"),tr("Açılış türü","Firmware"),tr("Ekran sürücüsü","Display driver")};
+    char ram[12],footprint[12],drive[12];
+    integer(ram,available_mib()); integer(footprint,resident_kib()); integer(drive,disk_mib());
+    const char *const values[]={cpu_name(),"Orux",arch_name(),ram,footprint,
+                               disk_mib()?drive:"-",boot_firmware(),gpu_name()};
+    for (unsigned i=0;i<sizeof(labels)/sizeof(*labels);++i) {
+        struct area row=settings_row(window,0);
+        row.y+=(int)i*45;
         box(row.x,row.y,row.w,1,colors->rule,255);
-        paint_text(row.x,row.y+19,labels[i],small,colors->ink);
-        int end=row.x+row.w-text_width(values[i],mono);
-        paint_text(end,row.y+19,values[i],mono,colors->subtle);
+        paint_text(row.x,row.y+13,labels[i],small,colors->ink);
+        int end=row.x+row.w-text_width(values[i],small);
+        paint_text(end,row.y+13,values[i],small,colors->subtle);
     }
 }
 static void settings_view(struct area window) {
@@ -825,6 +1185,9 @@ static void settings_view(struct area window) {
     paint_text(window.x+215,window.y+69,settings_section==ABOUT?"BasicOS 0.1":section_name(settings_section),
                title,colors->ink);
     unsigned count;
+    if (settings_section==ACCOUNT_OPTIONS) { accounts_view(window,colors); return; }
+    if (settings_section==HARDWARE_OPTIONS) { hardware_view(window,colors); return; }
+    if (settings_section==NETWORK_OPTIONS) { settings_network(window,colors); return; }
     const struct setting *settings=settings_rows(&count);
     for (unsigned i=0;i<count;++i) {
         const struct setting *setting=&settings[i];
@@ -860,8 +1223,25 @@ static void settings_view(struct area window) {
     if (focus) focus_edge(reset);
     centered(reset,reset.y+7,tr("Varsayılana dön","Restore defaults"),small,colors->ink);
 }
+static void settings_select(enum settings_section section) {
+    if (settings_section==ACCOUNT_OPTIONS||section==ACCOUNT_OPTIONS) account_reset();
+    settings_section=section;
+    settings_focus=section;
+    if (section==HARDWARE_OPTIONS||section==NETWORK_OPTIONS) net_configure();
+    dirty=true;
+}
+static void open_network_settings(void) {
+    ui_show(SETTINGS);
+    settings_keyboard=false;
+    settings_select(NETWORK_OPTIONS);
+}
 static void settings_activate(void) {
-    if (settings_focus<SECTION_COUNT) settings_section=(enum settings_section)settings_focus;
+    if (settings_focus<SECTION_COUNT) {
+        settings_select((enum settings_section)settings_focus);
+    }
+    else if (settings_section==NETWORK_OPTIONS) {
+        settings_network_test();
+    }
     else {
         unsigned count;
         const struct setting *settings=settings_rows(&count);
@@ -888,6 +1268,12 @@ static void settings_click(struct area window) {
             return;
         }
     }
+    if (settings_section==ACCOUNT_OPTIONS) { accounts_click(window); return; }
+    if (settings_section==HARDWARE_OPTIONS) return;
+    if (settings_section==NETWORK_OPTIONS) {
+        if (hovered(network_test_button(window))) settings_network_test();
+        return;
+    }
     unsigned count;
     const struct setting *settings=settings_rows(&count);
     for (unsigned i=0;i<count;++i) {
@@ -909,7 +1295,7 @@ static void settings_click(struct area window) {
         settings_activate();
     }
 }
-enum install_step { INSTALL_LANGUAGE, INSTALL_DISK, INSTALL_CONFIRM, INSTALL_WRITE, INSTALL_DONE, INSTALL_ERROR };
+enum install_step { INSTALL_LANGUAGE, INSTALL_NETWORK, INSTALL_ACCOUNT, INSTALL_DISK, INSTALL_CONFIRM, INSTALL_WRITE, INSTALL_DONE, INSTALL_ERROR };
 static enum install_step install_step;
 static unsigned install_percent;
 static const char *target_model;
@@ -922,6 +1308,9 @@ static struct area chooser_item(unsigned i) {
     return (struct area){244+(int)(i%3)*181,301+(int)(i/3)*27,174,24};
 }
 static const struct area setup_back={244,561,148,44}, setup_next={614,561,166,44};
+static const struct area net_auto={244,312,536,51}, net_off={244,377,536,51}, net_test={244,455,151,35};
+static const struct area setup_account={244,309,536,42}, setup_clear_password={244,473,180,34};
+static const char *setup_network_status;
 
 static void setup_button(struct area button,const char *label,bool primary,bool enabled) {
     uint32_t fill=enabled?(primary?(hovered(button)?0x36717a:0x275461):0xe0e9e9):0xdbe1e1;
@@ -946,6 +1335,14 @@ static void installer_view(void) {
         step_title=setup_chooser==1?tr("Klavye düzeni","Keyboard layout"):tr("Dil seçimi","Choose a language");
         lead=tr("Arayüz dilini ve klavye düzenini seçin.",
                 "Select the interface language and keyboard layout.");
+    } else if (install_step==INSTALL_NETWORK) {
+        step_title=tr("Ağ ayarı","Network setup");
+        lead=tr("Ethernet bağlantısını şimdi ayarlayabilir veya çevrimdışı devam edebilirsiniz.",
+                "Configure Ethernet now or continue offline.");
+    } else if (install_step==INSTALL_ACCOUNT) {
+        step_title=tr("Yerel kullanıcı","Local user");
+        lead=tr("Kullanıcı adı ve parolalar isteğe bağlı. Boş bırakıp devam edebilirsiniz.",
+                "A user name and passwords are optional. Leave them blank to skip.");
     } else if (install_step==INSTALL_DISK) {
         step_title=tr("Kurulum diski","Installation disk");
         lead=tr("BasicOS bu diske kurulacak.","BasicOS will be installed on this disk.");
@@ -991,6 +1388,28 @@ static void installer_view(void) {
             }
             setup_button(setup_next,tr("Devam et","Continue"),true,true);
         }
+    } else if (install_step==INSTALL_NETWORK) {
+        const struct area options[]={net_auto,net_off};
+        const char *const labels[]={tr("Otomatik Ethernet (DHCP)","Automatic Ethernet (DHCP)"),tr("Çevrimdışı","Offline")};
+        for (unsigned i=0;i<2;++i) {
+            struct area option=options[i];
+            rounded(option,8,(unsigned)network_disabled()==i?0xd0e5e4:0xe8eeee,255);
+            paint_text(option.x+14,option.y+16,labels[i],bold,DARK);
+        }
+        setup_button(net_test,tr("Bağlantıyı sına","Test connection"),false,!network_disabled());
+        const char *state=setup_network_status?setup_network_status:net_name();
+        paint_text(411,465,state,small,SECONDARY);
+        setup_button(setup_back,tr("Geri","Back"),false,true);
+        setup_button(setup_next,tr("Devam et","Continue"),true,true);
+    } else if (install_step==INSTALL_ACCOUNT) {
+        account_inputs(setup_account,3,theme());
+        if (security_required(true))
+            list_button(setup_clear_password,account.remove_login&&account.remove_sudo?
+                        tr("Parolalar kaldırılacak","Passwords will be removed"):
+                        tr("Parolaları kaldır","Remove passwords"),true,theme());
+        if (account.message) setup_text(244,509,account.message,0x8b342b);
+        setup_button(setup_back,tr("Geri","Back"),false,true);
+        setup_button(setup_next,tr("Devam et","Continue"),true,true);
     } else if (install_step==INSTALL_DISK||install_step==INSTALL_CONFIRM) {
         struct area disk={244,315,536,90};
         rounded(disk,10,0xe4ebeb,255);
@@ -1030,9 +1449,18 @@ static void setup_progress(unsigned progress) {
 }
 static void setup_forward(void) {
     if (install_step==INSTALL_LANGUAGE) {
-        setup_disk();
-        if (target_ready) print("Installer: disk ready. Enter to review.\n");
-        else print("Installer: no blank primary IDE disk.\n");
+        install_step=INSTALL_NETWORK;
+        print("Installer: network options. Enter to continue.\n");
+    } else if (install_step==INSTALL_NETWORK) {
+        install_step=INSTALL_ACCOUNT;
+        print("Installer: optional local user and passwords. Enter to continue.\n");
+    } else if (install_step==INSTALL_ACCOUNT) {
+        if (account_save(true)) {
+            account_reset();
+            setup_disk();
+            if (target_ready) print("Installer: disk ready. Enter to review.\n");
+            else print("Installer: no blank primary IDE disk.\n");
+        }
     } else if (install_step==INSTALL_DISK&&target_ready) {
         install_step=INSTALL_CONFIRM;
         print("Installer: press I or Space to write to disk.\n");
@@ -1046,7 +1474,9 @@ static void setup_forward(void) {
     dirty=true;
 }
 static void setup_previous(void) {
-    if (install_step==INSTALL_DISK) install_step=INSTALL_LANGUAGE;
+    if (install_step==INSTALL_NETWORK) install_step=INSTALL_LANGUAGE;
+    else if (install_step==INSTALL_ACCOUNT) { account_reset(); install_step=INSTALL_NETWORK; }
+    else if (install_step==INSTALL_DISK) install_step=INSTALL_ACCOUNT;
     else if (install_step==INSTALL_CONFIRM||install_step==INSTALL_ERROR) setup_disk();
     dirty=true;
 }
@@ -1069,7 +1499,34 @@ static void setup_move(int by) {
     }
     dirty=true;
 }
+static void setup_network_choose(bool offline) {
+    if (offline) system_config()->flags|=CONFIG_OFFLINE;
+    else system_config()->flags&=(uint8_t)~CONFIG_OFFLINE;
+    setup_network_status=NULL;
+    dirty=true;
+}
+static void setup_network_test(void) {
+    if (network_disabled()) return;
+    setup_network_status=tr("DHCP sınanıyor...","Testing DHCP...");
+    dirty=true; ui_draw();
+    if (net_dhcp()) {
+        setup_network_status=net_address(true);
+        print("Installer: DHCP acquired.\n");
+    } else {
+        setup_network_status=tr("DHCP yanıtı alınamadı.","No DHCP reply.");
+        print("Installer: DHCP unavailable.\n");
+    }
+    dirty=true;
+}
 static void setup_key(char key) {
+    if (install_step==INSTALL_ACCOUNT&&key!='\n'&&key!=27) {
+        account_key(key,3); dirty=true; return;
+    }
+    if (install_step==INSTALL_NETWORK) {
+        if (key=='1') setup_network_choose(false);
+        if (key=='2') setup_network_choose(true);
+        if (key=='3') setup_network_test();
+    }
     if (install_step==INSTALL_LANGUAGE) {
         if (setup_chooser>=0) {
             if (key==27||key=='\b') { setup_chooser=-1; dirty=true; }
@@ -1097,6 +1554,16 @@ static void setup_click(void) {
         if (hovered(setup_language)) setup_open_chooser(0);
         if (hovered(setup_keyboard)) setup_open_chooser(1);
     }
+    if (install_step==INSTALL_NETWORK) {
+        if (hovered(net_auto)) setup_network_choose(false);
+        if (hovered(net_off)) setup_network_choose(true);
+        if (hovered(net_test)) setup_network_test();
+    }
+    if (install_step==INSTALL_ACCOUNT) {
+        account_click_fields(setup_account,3);
+        if (security_required(true)&&hovered(setup_clear_password))
+            account.remove_login=account.remove_sudo=!(account.remove_login&&account.remove_sudo);
+    }
     if (hovered(setup_next)) setup_forward();
     if (hovered(setup_back)) setup_previous();
 }
@@ -1110,6 +1577,7 @@ void ui_draw(void) {
     dirty=false;
     wallpaper();
     if (in_installer()) installer_view();
+    else if (locked) lock_view();
     else {
         if (current==DESKTOP) widgets();
         if (current!=DESKTOP) {
@@ -1127,6 +1595,7 @@ void ui_draw(void) {
         }
         menu_bar();
         dock();
+        start_surface();
         if (open_menu) dropdown();
     }
     if (pointer_visible) {
@@ -1244,7 +1713,14 @@ void browser_open(const char *url) {
     dirty=true;
 }
 void ui_show(enum app app) {
+    if (locked) return;
+    if (current==SETTINGS&&app!=SETTINGS&&settings_section==ACCOUNT_OPTIONS) account_reset();
+    if (current==TERMINAL&&app!=TERMINAL) shell_cancel_sudo();
+    if (current==COMPAT&&app!=COMPAT) {
+        compat_asking=false; secure_clear(compat_password,sizeof(compat_password));
+    }
     current=app;
+    start_open=false;
     file_dialog=FM_NO_DIALOG;
     open_menu=MENU_NONE;
     dirty=true;
@@ -1265,8 +1741,7 @@ static void select_menu(unsigned item) {
     unsigned action=items[item].action;
     if (action<=COMPAT) ui_show((enum app)action);
     else if (action==MENU_ABOUT) {
-        settings_section=ABOUT;
-        settings_focus=ABOUT;
+        settings_select(ABOUT);
         ui_show(SETTINGS);
     } else if (action==MENU_THEME) preferences^=DARK_WINDOWS;
     else if (action==MENU_WALLPAPER) preferences^=PLAIN_WALLPAPER;
@@ -1277,20 +1752,23 @@ static void select_menu(unsigned item) {
     } else if (action==MENU_CLOSE) {
         expanded[current]=false;
         ui_show(DESKTOP);
-    } else if (action==MENU_GUIDE) {
+    } else if (action==MENU_LOCK) ui_lock();
+    else if (action==MENU_GUIDE) {
         browser_open("file:basicos.html");
         ui_show(BROWSER);
     }
     dirty=true;
 }
 void ui_menu_toggle(void) {
-    if (in_installer()||(current==FILES&&file_dialog)) return;
+    if (in_installer()||locked||(current==FILES&&file_dialog)) return;
+    start_open=false;
     open_menu=open_menu?MENU_NONE:MENU_SYSTEM;
     menu_focus=0;
     menu_keyboard=true;
     dirty=true;
 }
 void ui_menu_horizontal(int direction) {
+    if (locked) return;
     if (in_installer()) { setup_move(direction); return; }
     if (!open_menu) return;
     open_menu=(enum menu)(MENU_SYSTEM+(open_menu-MENU_SYSTEM+direction+MENU_HELP)%MENU_HELP);
@@ -1299,7 +1777,14 @@ void ui_menu_horizontal(int direction) {
     dirty=true;
 }
 bool ui_key(char ch) {
+    if (locked) {
+        if (ch=='\n') lock_unlock();
+        else if (security_required(false)) edit_text(lock_password,sizeof(lock_password),ch);
+        dirty=true;
+        return true;
+    }
     if (in_installer()) { setup_key(ch); return true; }
+    if (start_open) { start_key(ch); return true; }
     if (ch==27) {
         if (open_menu) { open_menu=MENU_NONE; dirty=true; }
         else if (current==FILES&&file_dialog) { file_dialog=FM_NO_DIALOG; dirty=true; }
@@ -1312,6 +1797,12 @@ bool ui_key(char ch) {
         return true;
     }
     if (current==SETTINGS) {
+        if (settings_section==ACCOUNT_OPTIONS) {
+            if (ch=='\n') account_save(false);
+            else account_key(ch,4);
+            dirty=true;
+            return true;
+        }
         if (ch=='\t') settings_move(false);
         else if (ch=='\n'||ch==' ') {
             settings_keyboard=true;
@@ -1320,7 +1811,14 @@ bool ui_key(char ch) {
         return true;
     }
     if (current==FILES) { manager_key(ch); return true; }
-    if (current==COMPAT) return true;
+    if (current==COMPAT) {
+        if (compat_asking) {
+            if (ch=='\n') compat_authorize();
+            else edit_text(compat_password,sizeof(compat_password),ch);
+            dirty=true;
+        }
+        return true;
+    }
     if (current!=BROWSER) return false;
     size_t len=strlen(address);
     if (ch=='\n') load_address();
@@ -1331,7 +1829,15 @@ bool ui_key(char ch) {
     return true;
 }
 void ui_scroll(int lines) {
+    if (locked) return;
     if (in_installer()) { if (lines) setup_move(lines<0?-3:3); return; }
+    if (start_open&&lines) {
+        enum app matches[COMPAT];
+        unsigned count=start_matches(matches);
+        if (count) start_focus=(start_focus+(lines<0?count-1:1))%count;
+        dirty=true;
+        return;
+    }
     if (open_menu&&lines) {
         struct menu_item items[6];
         unsigned count=menu_items(items);
@@ -1372,6 +1878,12 @@ static void open_file(const struct file *file) {
     compat_length=0;
     compat_log[0]=0;
     ui_show(COMPAT);
+    if (file_kind(file->name)==FILE_DEB&&!security_authorized()) {
+        compat_asking=true;
+        secure_clear(compat_password,sizeof(compat_password));
+        return;
+    }
+    compat_asking=false;
     compatibility_capture=true;
     if (file_kind(file->name)==FILE_DEB) package_install(file);
     else execute(file);
@@ -1385,15 +1897,18 @@ void ui_mouse(int dx,int dy,bool left) {
     if (mouse_x>=WIDTH) mouse_x=WIDTH-1;
     if (mouse_y>=HEIGHT) mouse_y=HEIGHT-1;
     pointer_visible=true;
-    enum menu heading=in_installer()?MENU_NONE:menu_at_pointer();
+    enum menu heading=in_installer()||locked?MENU_NONE:menu_at_pointer();
     if (!left&&(dx||dy)&&open_menu) {
         menu_keyboard=false;
         if (heading&&open_menu!=heading) { open_menu=heading; menu_focus=0; }
     }
     if (left&&!mouse_down) {
         struct area window=window_area();
-        if (in_installer()) setup_click();
+        if (locked) { if (hovered(lock_submit)) lock_unlock(); }
+        else if (in_installer()) setup_click();
         else if (current==FILES&&file_dialog) manager_click(window);
+        else if (hovered(bar_network)) open_network_settings();
+        else if (start_open||hovered(start_button)) start_click();
         else if (heading) {
             open_menu=open_menu==heading?MENU_NONE:heading;
             menu_focus=0;
@@ -1421,6 +1936,8 @@ void ui_mouse(int dx,int dy,bool left) {
             else if (contains(browser_action(window,2),mouse_x,mouse_y)) load_address();
         } else if (current==SETTINGS) settings_click(window);
         else if (current==COMPAT&&hovered(compat_button(window))) ui_show(FILES);
+        else if (current==COMPAT&&compat_asking&&
+                 hovered((struct area){window.x+window.w-140,window.y+189,110,34})) compat_authorize();
         else if (current==FILES) manager_click(window);
     }
     mouse_down=left; dirty=true;

@@ -13,7 +13,7 @@ core = bytearray((directory / "core.img").read_bytes())
 fat = (directory / "fat.img").read_bytes()
 core_sectors = (len(core) + sector - 1) // sector
 assert len(mbr) == sector and mbr[510:] == b"\x55\xaa"
-assert 1 < core_sectors < first_partition
+assert 1 < core_sectors < first_partition - 1
 assert len(fat) % sector == 0 and fat[54:62] == b"FAT16   "
 # GRUB boot.img points at diskboot.img, whose block list loads the remaining core.
 struct.pack_into("<Q", mbr, 0x5c, 1)
@@ -25,6 +25,7 @@ core[488:500] = bytes(12)
 struct.pack_into("<QHH", core, 500, 2, core_sectors - 1, 0x820)
 prefix = mbr + core
 prefix.extend(bytes(first_partition * sector - len(prefix)))
+prefix[(first_partition-1)*sector:(first_partition-1)*sector+8] = b"BASICCFG"
 image = prefix + fat
 language = image.index(b"set orxlang=tr\n") + len(b"set orxlang=")
 assert image.find(b"set orxlang=tr\n", language) == -1 and language % sector != 511

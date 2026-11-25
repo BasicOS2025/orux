@@ -4,14 +4,17 @@
 /* The guest instruction pointer and every guest pointer are offsets into this arena. */
 #define ARENA (1024*1024)
 #define STACK (ARENA-65536)
-static uint8_t arena[ARENA];
+static uint8_t arena[ARENA],output[65536];
 
 enum { AX,CX,DX,BX,SP,BP,SI,DI };
-enum win_import { WIN_PUTS, WIN_EXIT, WIN_HANDLE, WIN_WRITE, WIN_ERROR, WIN_IMPORTS };
+enum win_import { WIN_PUTS, WIN_EXIT, WIN_HANDLE, WIN_WRITE, WIN_ERROR, WIN_CREATE_DIR, WIN_CREATE_FILE, WIN_CLOSE,
+                  WIN_MEMCPY, WIN_MEMSET, WIN_STRLEN, WIN_IMPORTS };
 struct vm {
     uint64_t base, ip, code_start, code_end, r[16], iat[WIN_IMPORTS];
     uint32_t last_error;
-    bool long_mode, windows;
+    bool long_mode, windows, installer, zero, output_replace, needs_clr, needs_msvc;
+    char output_path[160];
+    size_t output_size;
 };
 static bool range(size_t start,size_t length,size_t maximum) {
     return start<=maximum && length<=maximum-start;
@@ -69,6 +72,25 @@ static bool elf_load(const struct file *f,struct vm *vm) {
     vm->ip=entry;
     return vm->code_end!=0;
 }
+static bool pe_prefix(struct vm *vm,uint64_t address,const char *prefix) {
+    size_t len=strlen(prefix);
+    const uint8_t *data=memory(vm,address,len);
+    if (!data) return false;
+    for (size_t i=0;i<len;++i) {
+        uint8_t c=data[i];
+        if (c>='A'&&c<='Z') c+=32;
+        if (c!=(uint8_t)prefix[i]) return false;
+    }
+    return true;
+}
+static const char *win_string(struct vm *vm,uint64_t address,size_t limit) {
+    const uint8_t *data=memory(vm,address,1);
+    if (!data) return NULL;
+    size_t max=(size_t)(arena+ARENA-data);
+    if (limit>max) limit=max;
+    for (size_t i=0;i<limit;++i) if (!data[i]) return (const char *)data;
+    return NULL;
+}
 static bool pe_imports(struct vm *vm,uint32_t rva,uint32_t size) {
     if (!range(rva,size,STACK)) return false;
     unsigned stride=vm->long_mode?8:4;
@@ -77,9 +99,14 @@ static bool pe_imports(struct vm *vm,uint32_t rva,uint32_t size) {
         uint32_t module=le32(p+12), iat=le32(p+16), lookup=le32(p);
         if (!iat&&!module&&!lookup) return vm->iat[WIN_EXIT]!=0;
         if (!lookup) lookup=iat;
-        bool crt=module<STACK && arena_string(vm,vm->base+module,"msvcrt.dll",true);
+        bool crt=module<STACK&&(arena_string(vm,vm->base+module,"msvcrt.dll",true)||
+                                arena_string(vm,vm->base+module,"ucrtbase.dll",true));
         bool kernel=module<STACK && arena_string(vm,vm->base+module,"kernel32.dll",true);
-        if (!crt&&!kernel) return false;
+        if (!crt&&!kernel) {
+            vm->needs_msvc=module<STACK&&(pe_prefix(vm,vm->base+module,"vcruntime")||
+                                         pe_prefix(vm,vm->base+module,"msvcp"));
+            return false;
+        }
         for (unsigned j=0;j<32;++j) {
             if (!range(lookup,(j+1)*stride,STACK)||!range(iat,(j+1)*stride,STACK)) return false;
             const uint8_t *thunk=arena+lookup+j*stride;
@@ -87,10 +114,11 @@ static bool pe_imports(struct vm *vm,uint32_t rva,uint32_t size) {
             if (vm->long_mode&&le32(thunk+4)) return false;
             if (!spec) break;
             if (!range(spec,3,STACK)) return false;
-            static const char *const imports[]={"puts","ExitProcess","GetStdHandle","WriteFile","GetLastError"};
+            static const char *const imports[]={"puts","ExitProcess","GetStdHandle","WriteFile","GetLastError",
+                "CreateDirectoryA","CreateFileA","CloseHandle","memcpy","memset","strlen"};
             unsigned index=0;
             while (index<WIN_IMPORTS&&
-                   (((index==WIN_PUTS)!=crt)||!arena_string(vm,vm->base+spec+2,imports[index],false))) ++index;
+                   ((((index==WIN_PUTS||index>=WIN_MEMCPY))!=crt)||!arena_string(vm,vm->base+spec+2,imports[index],false))) ++index;
             if (index==WIN_IMPORTS||vm->iat[index]) return false;
             vm->iat[index]=vm->base+iat+j*stride;
             if (j==31) return false;
@@ -110,6 +138,10 @@ static bool pe_load(const struct file *f,struct vm *vm) {
     const uint8_t *opt=d+pe+24;
     if (optsize<dirs+16||!range((size_t)pe+24,optsize+(size_t)count*40,f->size)||!count||count>32||
         le16(opt)!=(vm->long_mode?0x20b:0x10b)||le32(opt+dirs-4)<2) return false;
+    if (optsize>=dirs+120&&le32(opt+dirs-4)>14&&le32(opt+dirs+112)&&le32(opt+dirs+116)) {
+        vm->needs_clr=true;
+        return false;
+    }
     vm->base=le32(opt+(vm->long_mode?24:28));
     if (vm->long_mode) vm->base|=(uint64_t)le32(opt+28)<<32;
     uint32_t entry=le32(opt+16);
@@ -159,28 +191,77 @@ static enum call_result windows_call(struct vm *vm,uint64_t address) {
         if (!vm->long_mode) vm->r[SP]+=4;
         return CALL_CONTINUE;
     }
+    if (fn==WIN_CREATE_DIR||fn==WIN_CREATE_FILE) {
+        const char *path=win_string(vm,first,sizeof(vm->output_path));
+        bool okay=false;
+        if (!vm->long_mode) vm->r[SP]+=fn==WIN_CREATE_DIR?8:0;
+        if (fn==WIN_CREATE_DIR) {
+            okay=vm->installer&&path&&disk_winapps_save(path,NULL,0,true,false);
+            vm->r[AX]=okay;
+        } else {
+            uint64_t access, mode;
+            if (!win_argument(vm,1,&access)||!win_argument(vm,4,&mode)) return CALL_FAIL;
+            if (!vm->long_mode) vm->r[SP]+=28;
+            okay=vm->installer&&path&&!vm->output_path[0]&&(access&0x40000000u)&&(mode==1||mode==2);
+            if (okay) {
+                strcopy(vm->output_path,path,sizeof(vm->output_path));
+                vm->output_size=0; vm->output_replace=mode==2;
+            }
+            vm->r[AX]=okay?3:UINT64_MAX;
+        }
+        vm->last_error=okay?0:5;
+        return CALL_CONTINUE;
+    }
+    if (fn==WIN_CLOSE) {
+        bool okay=first==1||first==2;
+        if (first==3&&vm->output_path[0]) {
+            okay=disk_winapps_save(vm->output_path,output,vm->output_size,false,vm->output_replace);
+            if (okay) { print("Winapps: "); print(vm->output_path); print("\n"); }
+            vm->output_path[0]=0; vm->output_size=0;
+        }
+        if (!vm->long_mode) vm->r[SP]+=4;
+        vm->r[AX]=okay;
+        vm->last_error=okay?0:6;
+        return CALL_CONTINUE;
+    }
     if (fn==WIN_WRITE) {
         uint64_t buffer, count, written, overlap;
         if (!win_argument(vm,1,&buffer)||!win_argument(vm,2,&count)||
             !win_argument(vm,3,&written)||!win_argument(vm,4,&overlap)) return CALL_FAIL;
         uint32_t len=(uint32_t)count;
-        const uint8_t *data=len<=4096?memory(vm,buffer,len):NULL;
+        bool disk=first==3&&vm->output_path[0];
+        const uint8_t *data=len<=(disk?sizeof(output)-vm->output_size:4096)?memory(vm,buffer,len):NULL;
         uint8_t *result=written?memory(vm,written,4):NULL;
-        vm->last_error=(first!=1&&first!=2)?6:(!data||overlap||(written&&!result)?87:0);
+        vm->last_error=(!disk&&first!=1&&first!=2)?6:(!data||overlap||(written&&!result)?87:0);
         vm->r[AX]=vm->last_error==0;
         if (!vm->long_mode) vm->r[SP]+=20;
+        if (!vm->last_error) {
+            if (disk) {
+                memcpy(output+vm->output_size,data,len);
+                vm->output_size+=len;
+            } else printn(data,len);
+        }
         if (result) put_u32(result,vm->last_error?0:len);
-        if (!vm->last_error) printn(data,len);
         return CALL_CONTINUE;
     }
-    const uint8_t *str=memory(vm,first,1);
+    if (fn==WIN_MEMCPY||fn==WIN_MEMSET) {
+        uint64_t arg,count;
+        if (!win_argument(vm,1,&arg)||!win_argument(vm,2,&count)||count>ARENA) return CALL_FAIL;
+        uint8_t *dest=memory(vm,first,(size_t)count);
+        if (!dest) return CALL_FAIL;
+        if (fn==WIN_MEMCPY) {
+            const uint8_t *src=memory(vm,arg,(size_t)count);
+            if (!src) return CALL_FAIL;
+            memmove(dest,src,(size_t)count);
+        } else memset(dest,(uint8_t)arg,(size_t)count);
+        vm->r[AX]=first;
+        return CALL_CONTINUE;
+    }
+    const char *str=win_string(vm,first,4096);
     if (!str) return CALL_FAIL;
-    size_t len=0, max=(size_t)(arena+ARENA-str);
-    if (max>4096) max=4096;
-    while (len<max&&str[len]) ++len;
-    if (len==max) return CALL_FAIL;
-    printn(str,len); print("\n");
-    vm->r[AX]=(uint32_t)len+1;
+    size_t len=strlen(str);
+    if (fn==WIN_PUTS) { printn(str,len); print("\n"); }
+    vm->r[AX]=fn==WIN_PUTS?len+1:len;
     return CALL_CONTINUE;
 }
 static bool interpret(struct vm *vm) {
@@ -202,11 +283,17 @@ static bool interpret(struct vm *vm) {
                 value|=(uint64_t)arg<<32;
             }
             r[op-0xb8+((rex&1)?8:0)]=value;
-        } else if (op==0x31||op==0x89) {
+        } else if (op==0x31||op==0x89||op==0x85) {
             if (!fetch(vm,1,&arg)||arg<0xc0) break;
             unsigned dst=(arg&7)+((rex&1)?8:0), src=((arg>>3)&7)+((rex&4)?8:0);
             uint64_t value=op==0x31?r[dst]^r[src]:r[src];
-            r[dst]=rex&8?value:(uint32_t)value;
+            if (op==0x85) {
+                value=r[dst]&r[src];
+                vm->zero=(rex&8?value:(uint32_t)value)==0;
+            } else r[dst]=rex&8?value:(uint32_t)value;
+        } else if ((op==0x74||op==0x75||op==0xeb)&&!rex) {
+            if (!fetch(vm,1,&arg)) break;
+            if (op==0xeb||(op==0x74?vm->zero:!vm->zero)) vm->ip+=(int8_t)arg;
         } else if (op==0x8d&&vm->long_mode) {
             if (!fetch(vm,1,&arg)||(arg&0xc7)!=5||(rex&1)) break;
             unsigned dst=((arg>>3)&7)+((rex&4)?8:0);
@@ -254,9 +341,22 @@ void execute(const struct file *file) {
     if (!file) { print(tr("Program bulunamadi.\n","Program not found.\n")); return; }
     memset(arena,0,sizeof(arena));
     struct vm vm={0};
+    if (strlen(file->name)==9) {
+        char name[10];
+        for (unsigned i=0;i<9;++i) {
+            char c=file->name[i];
+            name[i]=c>='A'&&c<='Z'?(char)(c+32):c;
+        }
+        name[9]=0;
+        vm.installer=eq(name,"setup.exe");
+    }
     bool valid=false;
     if (file->size>=16&&!memcmp(file->data,"\x7f" "ELF",4)) valid=elf_load(file,&vm);
     else if (file->size>=2&&!memcmp(file->data,"MZ",2)) valid=pe_load(file,&vm);
-    if (!valid) print(tr("Desteklenmeyen veya gecersiz ELF/PE.\n","Unsupported or invalid ELF/PE file.\n"));
+    if (vm.needs_clr) print(tr("Bu uygulama .NET Framework veya .NET çalışma zamanı gerektirir.\n",
+                              "This application requires a .NET runtime.\n"));
+    else if (vm.needs_msvc) print(tr("Bu uygulama Visual C++ Redistributable gerektirir.\n",
+                                    "This application requires the Visual C++ Redistributable.\n"));
+    else if (!valid) print(tr("Desteklenmeyen veya gecersiz ELF/PE.\n","Unsupported or invalid ELF/PE file.\n"));
     else if (!interpret(&vm)) print(tr("Program durdu: komut veya bellek erisimi desteklenmiyor.\n","Program stopped: unsupported instruction or memory access.\n"));
 }

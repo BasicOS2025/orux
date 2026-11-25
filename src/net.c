@@ -1,10 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "os.h"
 
-/* QEMU's user-mode IPv4 network. The guest has a fixed address on this network. */
-#define GUEST 0x0a00020fu
-#define GATEWAY 0x0a000202u
-#define DNS 0x0a000203u
+/* Preserve QEMU user networking defaults if DHCP is unavailable. */
+static uint32_t guest=0x0a00020fu,gateway=0x0a000202u,dns=0x0a000203u,netmask=0xffffff00u;
+static bool has_lease,configured;
 #define RING_SIZE 8192
 #define POLLS 175000u
 static uint8_t rx[RING_SIZE+16+1536] __attribute__((aligned(16)));
@@ -12,7 +11,8 @@ static uint8_t tx[4][1536] __attribute__((aligned(16)));
 static uint8_t mac[6], peer[6], frame[1536];
 static uint16_t nic, rx_pos, next_id, local_port=49151;
 static unsigned tx_pos;
-static bool online;
+enum ethernet_driver { NET_NONE, NET_RTL8139, NET_E1000 };
+static enum ethernet_driver adapter;
 static uint16_t be16(const uint8_t *p) { return (uint16_t)(p[0]<<8|p[1]); }
 static uint32_t be32(const uint8_t *p) { return (uint32_t)be16(p)<<16|be16(p+2); }
 static void put16(uint8_t *p,uint16_t v) { p[0]=(uint8_t)(v>>8); p[1]=(uint8_t)v; }
@@ -23,7 +23,7 @@ static uint16_t checksum(const uint8_t *p,size_t len,uint32_t sum) {
     while (sum>>16) sum=(sum&0xffff)+(sum>>16);
     return (uint16_t)~sum;
 }
-bool net_init(void) {
+static bool rtl_init(void) {
     uint32_t pci=pci_find(0x10ec,0x8139);
     if (pci==UINT32_MAX) return false;
     uint32_t bar=pci_read(pci,0x10);
@@ -38,9 +38,9 @@ bool net_init(void) {
     outw(nic+0x3c,0);
     outb(nic+0x37,0x0c);
     outl(nic+0x44,0x8a);
-    return online=true;
+    return true;
 }
-static void transmit(const uint8_t *data,size_t len) {
+static void rtl_transmit(const uint8_t *data,size_t len) {
     unsigned slot=tx_pos++%4;
     if (len>sizeof(tx[slot])) return;
     for (unsigned i=0;!(inl(nic+0x10+4*slot)&0x2000);++i) if (i==10000) return;
@@ -50,7 +50,7 @@ static void transmit(const uint8_t *data,size_t len) {
     outl(nic+0x20+4*slot,(uint32_t)(uintptr_t)tx[slot]);
     outl(nic+0x10+4*slot,(uint32_t)len);
 }
-static size_t receive(void) {
+static size_t rtl_receive(void) {
     if (inb(nic+0x37)&1) return 0;
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     uint16_t status=le16(rx+rx_pos), len=le16(rx+rx_pos+2);
@@ -66,19 +66,148 @@ static size_t receive(void) {
     outw(nic+0x3e,0xffff);
     return status&1?len-4:0;
 }
+bool net_init(void) {
+    if (rtl_init()) adapter=NET_RTL8139;
+    else if (e1000_init(mac)) adapter=NET_E1000;
+    return adapter!=NET_NONE;
+}
+const char *net_name(void) {
+    if (adapter==NET_RTL8139) return "Realtek RTL8139";
+    if (adapter==NET_E1000) return "Intel 82540EM (E1000)";
+    return tr("Ethernet aygıtı bulunamadı","No Ethernet adapter found");
+}
+static void transmit(const uint8_t *data,size_t length) {
+    if (adapter==NET_E1000) e1000_send(data,length);
+    else if (adapter==NET_RTL8139) rtl_transmit(data,length);
+}
+static size_t receive(void) {
+    if (adapter==NET_E1000) return e1000_receive(frame,sizeof(frame));
+    return adapter==NET_RTL8139?rtl_receive():0;
+}
 static void ethernet(uint8_t *p,const uint8_t *dest,uint16_t protocol) {
     memcpy(p,dest,6); memcpy(p+6,mac,6); put16(p+12,protocol);
+}
+enum { DHCP_PORT_CLIENT=68, DHCP_PORT_SERVER=67 };
+struct offer { uint32_t address, server, mask, router, resolver; uint8_t type; };
+
+static unsigned dhcp_option(uint8_t *out,unsigned tag,uint32_t value) {
+    out[0]=(uint8_t)tag; out[1]=4; put32(out+2,value);
+    return 6;
+}
+static void dhcp_send(uint32_t xid,const struct offer *offer) {
+    static const uint8_t broadcast[6]={255,255,255,255,255,255};
+    uint8_t packet[342]={0};
+    uint8_t *ip=packet+14, *udp=ip+20, *dhcp=udp+8;
+    ethernet(packet,broadcast,0x0800);
+    dhcp[0]=1; dhcp[1]=1; dhcp[2]=6;
+    put32(dhcp+4,xid); put16(dhcp+10,0x8000); memcpy(dhcp+28,mac,6);
+    put32(dhcp+236,0x63825363);
+    unsigned used=240;
+    dhcp[used++]=53; dhcp[used++]=1; dhcp[used++]=offer?3:1;
+    if (offer) {
+        used+=dhcp_option(dhcp+used,50,offer->address);
+        used+=dhcp_option(dhcp+used,54,offer->server);
+    }
+    dhcp[used++]=55; dhcp[used++]=3; dhcp[used++]=1; dhcp[used++]=3; dhcp[used++]=6;
+    dhcp[used]=255;
+    /* The BOOTP minimum is 300 octets, including options and padding. */
+    put16(udp,DHCP_PORT_CLIENT); put16(udp+2,DHCP_PORT_SERVER); put16(udp+4,308);
+    ip[0]=0x45; ip[8]=64; ip[9]=17;
+    put16(ip+2,328); put16(ip+4,++next_id); put32(ip+16,UINT32_MAX);
+    put16(ip+10,checksum(ip,20,0));
+    transmit(packet,sizeof(packet));
+}
+static bool dhcp_read(uint32_t xid,struct offer *offer) {
+    size_t available=receive();
+    if (available<14+20+8+240||be16(frame+12)!=0x0800) return false;
+    const uint8_t *ip=frame+14;
+    unsigned ihl=(ip[0]&15)*4u,total=be16(ip+2);
+    if ((ip[0]>>4)!=4||ihl<20||total<ihl+248||total>available-14||
+        ip[9]!=17||(be16(ip+6)&0x3fff)) return false;
+    const uint8_t *udp=ip+ihl;
+    unsigned len=be16(udp+4);
+    if (be16(udp)!=DHCP_PORT_SERVER||be16(udp+2)!=DHCP_PORT_CLIENT||len>total-ihl||len<248)
+        return false;
+    const uint8_t *dhcp=udp+8;
+    len-=8;
+    if (dhcp[0]!=2||dhcp[1]!=1||dhcp[2]!=6||be32(dhcp+4)!=xid||
+        memcmp(dhcp+28,mac,6)||be32(dhcp+236)!=0x63825363) return false;
+    struct offer result={.address=be32(dhcp+16)};
+    for (unsigned i=240;i<len;) {
+        unsigned option=dhcp[i++];
+        if (option==255) break;
+        if (!option) continue;
+        if (i>=len) return false;
+        unsigned count=dhcp[i++];
+        if (count>len-i) return false;
+        if (option==53&&count==1) result.type=dhcp[i];
+        if (count>=4) {
+            if (option==1) result.mask=be32(dhcp+i);
+            if (option==3) result.router=be32(dhcp+i);
+            if (option==6) result.resolver=be32(dhcp+i);
+            if (option==54) result.server=be32(dhcp+i);
+        }
+        i+=count;
+    }
+    if (!result.type||!result.address||result.address==UINT32_MAX) return false;
+    *offer=result;
+    return true;
+}
+bool net_dhcp(void) {
+    if (adapter==NET_NONE) return false;
+    uint32_t xid=0x42534f53^be32(mac+2)^++next_id;
+    struct offer offer;
+    bool found=false;
+    for (unsigned attempt=0;attempt<3&&!found;++attempt) {
+        dhcp_send(xid,NULL);
+        for (unsigned i=0;i<POLLS;++i)
+            if (dhcp_read(xid,&offer)&&offer.type==2&&offer.server) { found=true; break; }
+    }
+    if (!found) return false;
+    for (unsigned attempt=0;attempt<3;++attempt) {
+        dhcp_send(xid,&offer);
+        for (unsigned i=0;i<POLLS;++i) {
+            struct offer ack;
+            if (!dhcp_read(xid,&ack)||ack.type!=5||ack.address!=offer.address||
+                (ack.server&&ack.server!=offer.server)) continue;
+            guest=ack.address; gateway=ack.router?ack.router:offer.router;
+            dns=ack.resolver?ack.resolver:offer.resolver;
+            netmask=ack.mask?ack.mask:offer.mask?offer.mask:0xffffff00u;
+            has_lease=true;
+            return true;
+        }
+    }
+    return false;
+}
+void net_configure(void) {
+    if (configured||network_disabled()) return;
+    configured=true;
+    (void)net_dhcp();
+}
+const char *net_address(bool lease_only) {
+    static char address[16];
+    if (network_disabled()||adapter==NET_NONE||(lease_only&&!has_lease)) return NULL;
+    char *out=address;
+    for (int bit=24;bit>=0;bit-=8) {
+        unsigned value=(guest>>bit)&255;
+        if (value>=100) *out++=(char)('0'+value/100);
+        if (value>=10) *out++=(char)('0'+(value/10)%10);
+        *out++=(char)('0'+value%10);
+        if (bit) *out++='.';
+    }
+    *out=0;
+    return address;
 }
 static void arp_packet(uint8_t *p,const uint8_t *dest,uint16_t op,uint32_t target_ip) {
     ethernet(p,dest,0x0806);
     put16(p+14,1); put16(p+16,0x0800); p[18]=6; p[19]=4;
     put16(p+20,op);
-    memcpy(p+22,mac,6); put32(p+28,GUEST);
+    memcpy(p+22,mac,6); put32(p+28,guest);
     if (op==1) memset(p+32,0,6); else memcpy(p+32,dest,6);
     put32(p+38,target_ip);
 }
 static void arp_reply(size_t len) {
-    if (len>=42&&be16(frame+12)==0x0806&&be16(frame+20)==1&&be32(frame+38)==GUEST) {
+    if (len>=42&&be16(frame+12)==0x0806&&be16(frame+20)==1&&be32(frame+38)==guest) {
         uint8_t p[42];
         arp_packet(p,frame+22,2,be32(frame+28));
         transmit(p,sizeof(p));
@@ -92,7 +221,7 @@ static bool arp(uint32_t addr) {
         for (unsigned i=0;i<POLLS;++i) {
             size_t len=receive();
             if (len>=42&&be16(frame+12)==0x0806&&be16(frame+20)==2&&
-                be32(frame+28)==addr&&be32(frame+38)==GUEST) {
+                be32(frame+28)==addr&&be32(frame+38)==guest) {
                 memcpy(peer,frame+22,6);
                 return true;
             }
@@ -107,7 +236,7 @@ static void ip_header(uint8_t *p,uint32_t dest,uint8_t proto,uint16_t len) {
     memset(ip,0,20);
     ip[0]=0x45; ip[8]=64; ip[9]=proto;
     put16(ip+2,len+20); put16(ip+4,++next_id); put16(ip+6,0x4000);
-    put32(ip+12,GUEST); put32(ip+16,dest);
+    put32(ip+12,guest); put32(ip+16,dest);
     put16(ip+10,checksum(ip,20,0));
 }
 static const uint8_t *ip_receive(uint32_t source,uint8_t proto,size_t *length) {
@@ -117,7 +246,7 @@ static const uint8_t *ip_receive(uint32_t source,uint8_t proto,size_t *length) {
     const uint8_t *ip=frame+14;
     unsigned ihl=(ip[0]&15)*4u, total=be16(ip+2);
     if ((ip[0]>>4)!=4||ihl<20||ihl>total||total>got-14||
-        (be16(ip+6)&0x3fff)||ip[9]!=proto||be32(ip+12)!=source||be32(ip+16)!=GUEST) return NULL;
+        (be16(ip+6)&0x3fff)||ip[9]!=proto||be32(ip+12)!=source||be32(ip+16)!=guest) return NULL;
     *length=total-ihl;
     return ip+ihl;
 }
@@ -145,30 +274,30 @@ static bool dns_skip(const uint8_t *dns,size_t len,size_t *off) {
 static uint32_t resolve(const char *host) {
     uint32_t numeric=dotted(host);
     if (numeric) return numeric;
-    if (!arp(DNS)) return 0;
+    if (!dns||!arp((dns&netmask)==(guest&netmask)?dns:gateway)) return 0;
     uint8_t request[512]={0};
-    uint8_t *udp=request+34, *dns=udp+8;
+    uint8_t *udp=request+34, *query=udp+8;
     const unsigned id=0x4f58;
     uint16_t source=++local_port;
-    put16(dns,id); put16(dns+2,0x0100); put16(dns+4,1);
+    put16(query,id); put16(query+2,0x0100); put16(query+4,1);
     size_t n=12;
     const char *start=host;
     for (const char *p=host;;++p) if (*p=='.'||!*p) {
         size_t label=(size_t)(p-start);
         if (!label||label>63||n+label+6>sizeof(request)-42) return 0;
-        dns[n++]=(uint8_t)label;
-        memcpy(dns+n,start,label); n+=label;
+        query[n++]=(uint8_t)label;
+        memcpy(query+n,start,label); n+=label;
         if (!*p) break;
         start=p+1;
     }
-    dns[n++]=0; put16(dns+n,1); put16(dns+n+2,1); n+=4;
+    query[n++]=0; put16(query+n,1); put16(query+n+2,1); n+=4;
     put16(udp,source); put16(udp+2,53); put16(udp+4,(uint16_t)(n+8));
-    ip_header(request,DNS,17,(uint16_t)(n+8));
+    ip_header(request,dns,17,(uint16_t)(n+8));
     for (unsigned attempt=0;attempt<2;++attempt) {
         transmit(request,42+n);
         for (unsigned i=0;i<POLLS;++i) {
             size_t received;
-            const uint8_t *reply=ip_receive(DNS,17,&received);
+            const uint8_t *reply=ip_receive(dns,17,&received);
             if (!reply||received<20||be16(reply)!=53||be16(reply+2)!=source) continue;
             size_t payload=be16(reply+4);
             if (payload<20||payload>received) continue;
@@ -190,6 +319,46 @@ static uint32_t resolve(const char *host) {
     }
     return 0;
 }
+bool net_ping(const char *host) {
+    if (network_disabled()||adapter==NET_NONE) {
+        print(tr("Ağ kullanılamıyor.\n","Networking is unavailable.\n")); return false;
+    }
+    net_configure();
+    uint32_t dest=resolve(host);
+    if (!dest) { print(tr("Adres çözümlenemedi.\n","Could not resolve the address.\n")); return false; }
+    uint32_t next_hop=(dest&netmask)==(guest&netmask)?dest:gateway;
+    if (!next_hop||!arp(next_hop)) {
+        print(tr("Ağ geçidine veya hedefe ulaşılamadı.\n","Unable to reach the destination or gateway.\n"));
+        return false;
+    }
+    unsigned replies=0;
+    uint16_t id=++next_id;
+    uint8_t packet[14+20+16], data[16]={8,0};
+    put16(data+4,id); memcpy(data+8,"BasicOS",7);
+    for (unsigned seq=1;seq<=3;++seq) {
+        put16(data+6,(uint16_t)seq); put16(data+2,0);
+        put16(data+2,checksum(data,sizeof(data),0));
+        ip_header(packet,dest,1,sizeof(data));
+        memcpy(packet+34,data,sizeof(data));
+        transmit(packet,sizeof(packet));
+        bool reply=false;
+        for (unsigned i=0;i<POLLS*2;++i) {
+            size_t len;
+            const uint8_t *body=ip_receive(dest,1,&len);
+            if (body&&len==sizeof(data)&&!body[0]&&!body[1]&&be16(body+4)==id&&
+                be16(body+6)==seq&&!memcmp(body+8,data+8,8)&&!checksum(body,len,0)) {
+                reply=true;
+                break;
+            }
+        }
+        if (reply) {
+            ++replies; print(tr("Yanıt: ","Reply from ")); print(host); print(" seq=");
+            number(seq); print("\n");
+        } else print(tr("Yanıt gelmedi.\n","Request timed out.\n"));
+    }
+    number(replies); print(tr("/3 yanıt.\n","/3 replies.\n"));
+    return replies!=0;
+}
 struct tcp { uint32_t dest, seq, ack; uint16_t src_port,dst_port; };
 static void tcp_send(struct tcp *c,uint8_t flags,const char *payload,size_t len) {
     uint8_t p[600], *t=p+34;
@@ -202,7 +371,7 @@ static void tcp_send(struct tcp *c,uint8_t flags,const char *payload,size_t len)
     put16(t+14,8192);
     if (flags&2) { t[20]=2; t[21]=4; put16(t+22,1460); }
     if (len) memcpy(t+header,payload,len);
-    uint32_t pseudo=(GUEST>>16)+(GUEST&65535)+(c->dest>>16)+(c->dest&65535)+6+(uint32_t)(header+len);
+    uint32_t pseudo=(guest>>16)+(guest&65535)+(c->dest>>16)+(c->dest&65535)+6+(uint32_t)(header+len);
     put16(t+16,checksum(t,header+len,pseudo));
     transmit(p,34+header+len);
 }
@@ -264,13 +433,15 @@ static size_t build_request(char *out,const char *path,const char *host,uint16_t
     return n+sizeof(end)-1;
 }
 const char *http_get(const char *url,char *body,size_t cap) {
-    if (!online) return "RTL8139 ag aygiti bulunamadi.";
+    if (network_disabled()) return tr("Ağ kapalı.","Networking is offline.");
+    if (!adapter) return net_name();
+    net_configure();
     char host[128], request[512]; uint16_t port; const char *path;
     if (!split_url(url,host,&port,&path)||strlen(path)>192) return "Gecersiz HTTP adresi.";
     uint32_t ip=resolve(host);
     if (!ip) return "Sunucu adi cozumlenemedi.";
-    uint32_t hop=(ip&0xffffff00)==(GUEST&0xffffff00)?ip:GATEWAY;
-    if (!arp(hop)) return "Ag gecidine ulasilamadi.";
+    uint32_t hop=(ip&netmask)==(guest&netmask)?ip:gateway;
+    if (!hop||!arp(hop)) return "Ag gecidine ulasilamadi.";
     struct tcp c={ip,0x4f525800u+(uint32_t)next_id*2048u,0,++local_port,port};
     if (!connect_tcp(&c)) return "HTTP sunucusuna baglanilamadi.";
     size_t req=build_request(request,path,host,port), used=0;

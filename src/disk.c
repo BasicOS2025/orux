@@ -84,6 +84,47 @@ bool disk_empty(void) {
     for (unsigned i=0;i<SECTOR;++i) if (first[i]||last[i]) return false;
     return true;
 }
+enum { CONFIG_LBA=2047 };
+_Static_assert(sizeof(struct system_config)<=SECTOR-13,"BasicOS configuration fits one sector");
+static uint32_t config_digest(const uint8_t *data,size_t n) {
+    uint32_t hash=2166136261u;
+    for (size_t i=0;i<n;++i) hash=(hash^data[i])*16777619u;
+    return hash;
+}
+static void encode_config(uint8_t sector[SECTOR],const struct system_config *config) {
+    memset(sector,0,SECTOR);
+    memcpy(sector,"BASICCFG",8); sector[8]=1;
+    memcpy(sector+13,config,sizeof(*config));
+    uint32_t hash=config_digest(sector+13,sizeof(*config));
+    for (unsigned i=0;i<4;++i) sector[9+i]=(uint8_t)(hash>>(8*i));
+}
+static bool config_disk(void) {
+    uint8_t sector[SECTOR];
+    return ata_probe()&&read_sector(0,sector)&&!memcmp(sector+440,"ORUX",4)&&
+           le16(sector+510)==0xaa55&&le32(sector+454)==2048;
+}
+bool config_load(void) {
+    uint8_t sector[SECTOR];
+    if (!config_disk()||!read_sector(CONFIG_LBA,sector)||memcmp(sector,"BASICCFG",8)||sector[8]!=1||
+        le32(sector+9)!=config_digest(sector+13,sizeof(struct system_config))) return false;
+    struct system_config copy;
+    memcpy(&copy,sector+13,sizeof(copy));
+    if (copy.user[sizeof(copy.user)-1]||(copy.flags&~(CONFIG_OFFLINE|CONFIG_LOGIN|CONFIG_SUDO))) return false;
+    *system_config()=copy;
+    return true;
+}
+bool config_store(const struct system_config *config) {
+    uint8_t sector[SECTOR], saved[SECTOR];
+    if (!config_disk()||!read_sector(CONFIG_LBA,saved)) return false;
+    uint8_t set=0;
+    for (unsigned i=0;i<SECTOR;++i) set|=saved[i];
+    if (set&&memcmp(saved,"BASICCFG",8)) return false;
+    encode_config(sector,config);
+    if (!write_sector(CONFIG_LBA,sector)||!flush_disk()||!read_sector(CONFIG_LBA,saved)||
+        memcmp(sector,saved,SECTOR)) return false;
+    *system_config()=*config;
+    return true;
+}
 bool disk_install(const struct file *image,const char *lang_code,const char *key_code,void (*progress)(unsigned)) {
     if (!image||image->size<2*SECTOR||memcmp(image->data,"ORUXINST",8)||!disk_empty()) return false;
     uint32_t sectors=le32(image->data+8), language=le32(image->data+12), keyboard=le32(image->data+16);
@@ -92,7 +133,7 @@ bool disk_install(const struct file *image,const char *lang_code,const char *key
         language<SECTOR||language>=image->size-SECTOR-1||keyboard<SECTOR||
         keyboard>=image->size-SECTOR-1||keyboard%SECTOR==511) return false;
     const uint8_t *disk=image->data+SECTOR;
-    if (memcmp(disk+language,"tr",2)||memcmp(disk+keyboard,"us",2)||memcmp(disk+440,"ORUX",4)) return false;
+    if (sectors<=CONFIG_LBA||memcmp(disk+CONFIG_LBA*SECTOR,"BASICCFG",8)||memcmp(disk+language,"tr",2)||memcmp(disk+keyboard,"us",2)||memcmp(disk+440,"ORUX",4)) return false;
     uint8_t patched[SECTOR];
     unsigned last=0;
     /* Leave sector zero blank until the boot files are durable. */
@@ -106,6 +147,7 @@ bool disk_install(const struct file *image,const char *lang_code,const char *key
             if (keyboard_sector) memcpy(patched+keyboard%SECTOR,key_code,2);
             src=patched;
         }
+        if (lba==CONFIG_LBA) { encode_config(patched,system_config()); src=patched; }
         if (!write_sector(lba,src)) return false;
         unsigned percent=lba*100/sectors;
         if (percent>=last+5) { progress(percent); last=percent; }
@@ -638,4 +680,107 @@ enum disk_result disk_paste(void) {
     put16(raw+26,first);
     if (!write_named_entry(name,raw,NULL)) { release_chain(first); return DISK_IO; }
     return changed();
+}
+
+static unsigned find_disk_item(const char *name) {
+    for (unsigned i=0;i<disk_count;++i) if (equal_filename(items[i].name,name)) return i;
+    return disk_count;
+}
+static bool enter_or_create(const char *folder) {
+    unsigned index=find_disk_item(folder);
+    if (index==disk_count) {
+        if (disk_mkdir(folder)!=DISK_OK) return false;
+        index=find_disk_item(folder);
+    }
+    return disk_enter(index);
+}
+static bool write_content(const uint8_t *data,size_t bytes,unsigned *first) {
+    *first=0;
+    unsigned previous=0;
+    uint8_t sector[SECTOR];
+    while (bytes) {
+        unsigned cluster=reserve_cluster();
+        if (!cluster) return false;
+        if (previous&&!set_fat(previous,cluster)) { release_chain(cluster); return false; }
+        if (!previous) *first=cluster;
+        previous=cluster;
+        uint32_t lba=cluster_lba(&volume,cluster);
+        for (unsigned i=0;i<volume.per_cluster;++i) {
+            size_t count=bytes<SECTOR?bytes:SECTOR;
+            memset(sector,0,sizeof(sector));
+            if (count) memcpy(sector,data,count);
+            if (!write_sector(lba+i,sector)) return false;
+            data+=count; bytes-=count;
+        }
+    }
+    return true;
+}
+static bool write_win_file(const char *name,const uint8_t *data,size_t bytes,bool replace) {
+    unsigned index=find_disk_item(name);
+    struct disk_item *existing=index==disk_count?NULL:&items[index], created={0};
+    if (existing&&(!replace||disk_is_directory(index))) return false;
+    if (validate_new_name(name,existing)!=DISK_OK) return false;
+    unsigned first;
+    if (!write_content(data,bytes,&first)) { release_chain(first); return false; }
+    uint8_t raw[32]={0};
+    raw[11]=0x20; put16(raw+26,first);
+    put16(raw+24,0x21); put16(raw+28,(unsigned)bytes); put16(raw+30,(unsigned)(bytes>>16));
+    if (!write_named_entry(name,raw,&created)) { release_chain(first); return false; }
+    if (existing) {
+        if (!unlink_entry(existing)) {
+            if (unlink_entry(&created)) release_chain(first);
+            return false;
+        }
+        if (has_clipboard&&same_pos(existing->pos,clipboard.pos)) has_clipboard=false;
+        release_chain(le16(existing->raw+26));
+    }
+    return changed()==DISK_OK;
+}
+static bool windows_path_piece(const char **path,char out[64]) {
+    size_t n=0;
+    while (**path&&**path!='/'&&**path!='\\') {
+        if (n+1>=64) return false;
+        out[n++]=*(*path)++;
+    }
+    out[n]=0;
+    uint16_t pieces[64]; unsigned count;
+    return utf16_name(out,pieces,&count);
+}
+static bool winapps_relative(const char *path,char file[64],bool directory) {
+    if ((path[0]=='C'||path[0]=='c')&&path[1]==':'&&(path[2]=='\\'||path[2]=='/')) path+=3;
+    if (!windows_path_piece(&path,file)) return false;
+    if (!enter_or_create("Winapps")) return false;
+    if (equal_filename(file,"Winapps")) {
+        if (!*path) return directory;
+        ++path;
+        if (!windows_path_piece(&path,file)) return false;
+    }
+    while (*path) {
+        if (!enter_or_create(file)) return false;
+        ++path;
+        if (!windows_path_piece(&path,file)) return false;
+    }
+    return true;
+}
+bool disk_winapps_save(const char *path,const uint8_t *data,size_t bytes,bool directory,bool replace) {
+    if (!mounted||!*path||bytes>65536) return false;
+    unsigned previous_depth=depth, previous_folders[sizeof(folders)/sizeof(*folders)];
+    char previous_names[sizeof(folder_names)];
+    memcpy(previous_folders,folders,sizeof(folders));
+    memcpy(previous_names,folder_names,sizeof(folder_names));
+    depth=0;
+    disk_refresh();
+    char name[64];
+    bool okay=winapps_relative(path,name,directory);
+    if (okay) {
+        if (directory) {
+            unsigned index=find_disk_item(name);
+            okay=equal_filename(name,"Winapps")||disk_is_directory(index)||disk_mkdir(name)==DISK_OK;
+        } else okay=write_win_file(name,data,bytes,replace);
+    }
+    depth=previous_depth;
+    memcpy(folders,previous_folders,sizeof(folders));
+    memcpy(folder_names,previous_names,sizeof(folder_names));
+    disk_refresh();
+    return okay;
 }
