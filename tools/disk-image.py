@@ -29,5 +29,7 @@ image = prefix + fat
 language = image.index(b"set orxlang=tr\n") + len(b"set orxlang=")
 assert image.find(b"set orxlang=tr\n", language) == -1 and language % sector != 511
 (directory / "system.img").write_bytes(image)
-header = struct.pack("<8sII", b"ORUXINST", len(image) // sector, language)
+keyboard = image.index(b"set orxkeys=us\n") + len(b"set orxkeys=")
+assert image.find(b"set orxkeys=us\n", keyboard) == -1 and keyboard % sector != 511
+header = struct.pack("<8sIII", b"ORUXINST", len(image) // sector, language, keyboard)
 Path(sys.argv[2]).write_bytes(header.ljust(sector, b"\0") + image)

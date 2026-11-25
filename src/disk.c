@@ -1,16 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "os.h"
 
-enum { ATA=0x1f0, CTRL=0x3f6, SECTOR=512, MAX_APPS=24 };
+enum { ATA=0x1f0, CTRL=0x3f6, SECTOR=512 };
 static uint32_t capacity;
 static bool probed;
 static char model[41];
-static struct file apps[MAX_APPS];
-static char filenames[MAX_APPS][64];
-static unsigned apps_count;
-static uint8_t disk_data[4*1024*1024];
-static size_t disk_used;
-
 static void ata_delay(void) {
     for (unsigned i=0;i<4;++i) (void)inb(CTRL);
 }
@@ -90,23 +84,26 @@ bool disk_empty(void) {
     for (unsigned i=0;i<SECTOR;++i) if (first[i]||last[i]) return false;
     return true;
 }
-bool disk_install(const struct file *image,bool english,void (*progress)(unsigned)) {
+bool disk_install(const struct file *image,const char *lang_code,const char *key_code,void (*progress)(unsigned)) {
     if (!image||image->size<2*SECTOR||memcmp(image->data,"ORUXINST",8)||!disk_empty()) return false;
-    uint32_t sectors=le32(image->data+8), language=le32(image->data+12);
+    uint32_t sectors=le32(image->data+8), language=le32(image->data+12), keyboard=le32(image->data+16);
     if (!sectors||sectors>capacity||(image->size-SECTOR)%SECTOR||
         sectors!=(image->size-SECTOR)/SECTOR||language/SECTOR>=sectors||language%SECTOR==511||
-        language<SECTOR||language>=image->size-SECTOR-1) return false;
+        language<SECTOR||language>=image->size-SECTOR-1||keyboard<SECTOR||
+        keyboard>=image->size-SECTOR-1||keyboard%SECTOR==511) return false;
     const uint8_t *disk=image->data+SECTOR;
-    if (memcmp(disk+language,"tr",2)||memcmp(disk+440,"ORUX",4)) return false;
+    if (memcmp(disk+language,"tr",2)||memcmp(disk+keyboard,"us",2)||memcmp(disk+440,"ORUX",4)) return false;
     uint8_t patched[SECTOR];
     unsigned last=0;
     /* Leave sector zero blank until the boot files are durable. */
     for (uint32_t lba=1;lba<sectors;++lba) {
         const uint8_t *src=disk+(size_t)lba*SECTOR;
-        if (english&&lba==language/SECTOR) {
+        bool language_sector=lba==language/SECTOR;
+        bool keyboard_sector=lba==keyboard/SECTOR;
+        if (language_sector||keyboard_sector) {
             memcpy(patched,src,SECTOR);
-            patched[language%SECTOR]='e';
-            patched[language%SECTOR+1]='n';
+            if (language_sector) memcpy(patched+language%SECTOR,lang_code,2);
+            if (keyboard_sector) memcpy(patched+keyboard%SECTOR,key_code,2);
             src=patched;
         }
         if (!write_sector(lba,src)) return false;
@@ -120,7 +117,7 @@ bool disk_install(const struct file *image,bool english,void (*progress)(unsigne
 
 struct fat16 {
     uint32_t fat, root, data, last_cluster;
-    unsigned per_cluster, roots;
+    unsigned per_cluster, roots, fat_size, copies;
 };
 static bool fat16_open(struct fat16 *fs) {
     uint8_t sector[SECTOR];
@@ -138,7 +135,7 @@ static bool fat16_open(struct fat16 *fs) {
     uint32_t clusters=(total-before_data)/per_cluster;
     if (clusters<4085||clusters>=65525||clusters+2>(uint32_t)fat_sectors*256) return false;
     *fs=(struct fat16){start+reserved,start+reserved+copies*fat_sectors,
-                       start+before_data,clusters+1,per_cluster,roots};
+                       start+before_data,clusters+1,per_cluster,roots,fat_sectors,copies};
     return true;
 }
 static uint32_t cluster_lba(const struct fat16 *fs,unsigned cluster) {
@@ -146,7 +143,7 @@ static uint32_t cluster_lba(const struct fat16 *fs,unsigned cluster) {
 }
 static unsigned next_cluster(const struct fat16 *fs,unsigned cluster) {
     uint8_t sector[SECTOR];
-    if (!read_sector(fs->fat+cluster/256,sector)) return 0;
+    if (!read_sector(fs->fat+cluster/256,sector)) return 0xfff7;
     return le16(sector+2*(cluster%256));
 }
 static bool valid_cluster(const struct fat16 *fs,unsigned cluster) {
@@ -171,12 +168,12 @@ static void short_name(const uint8_t *entry,char *out) {
     }
     *out=0;
 }
-struct long_name { char text[66]; unsigned next; uint8_t sum; bool enabled; };
+struct long_name { char text[196]; uint16_t codes[65]; unsigned next; uint8_t sum; bool enabled; };
 static void name_part(struct long_name *name,const uint8_t *entry) {
     static const uint8_t positions[]={1,3,5,7,9,14,16,18,20,22,24,28,30};
     unsigned part=entry[0]&31;
     if (entry[0]&64) {
-        memset(name->text,0,sizeof(name->text));
+        memset(name->codes,0,sizeof(name->codes));
         name->next=part;
         name->sum=entry[13];
         name->enabled=part>=1&&part<=5;
@@ -189,14 +186,25 @@ static void name_part(struct long_name *name,const uint8_t *entry) {
     for (unsigned i=0;i<13;++i) {
         unsigned c=le16(entry+positions[i]);
         if (!c||c==0xffff) break;
-        if (c<32||c>126||c=='/'||c=='\\') { name->enabled=false; break; }
-        name->text[(part-1)*13+i]=(char)c;
+        if (c<32||(c>=0xd800&&c<=0xdfff)||c=='/'||c=='\\') { name->enabled=false; break; }
+        name->codes[(part-1)*13+i]=(uint16_t)c;
     }
 }
-static bool named(const struct long_name *name,const uint8_t *entry) {
+static bool named(struct long_name *name,const uint8_t *entry) {
     uint8_t sum=0;
     for (unsigned i=0;i<11;++i) sum=(uint8_t)((sum>>1)+(sum<<7)+entry[i]);
-    return name->enabled&&!name->next&&name->sum==sum&&name->text[0];
+    if (!name->enabled||name->next||name->sum!=sum||!name->codes[0]) return false;
+    size_t pos=0;
+    for (unsigned i=0;i<65&&name->codes[i];++i) {
+        unsigned c=name->codes[i];
+        if (c>=0x800) {
+            name->text[pos++]=(char)(0xe0|(c>>12));
+            name->text[pos++]=(char)(0x80|((c>>6)&63));
+        } else if (c>=128) name->text[pos++]=(char)(0xc0|(c>>6));
+        name->text[pos++]=(char)(c<128?c:0x80|(c&63));
+    }
+    name->text[pos]=0;
+    return true;
 }
 static bool read_file(const struct fat16 *fs,unsigned cluster,uint8_t *out,size_t size) {
     uint8_t sector[SECTOR];
@@ -213,42 +221,421 @@ static bool read_file(const struct fat16 *fs,unsigned cluster,uint8_t *out,size_
     }
     return !remaining;
 }
-static void load_app(const struct fat16 *fs,const uint8_t *entry,const struct long_name *long_name) {
-    char filename[64];
-    if (named(long_name,entry)) strcopy(filename,long_name->text,sizeof(filename));
-    else short_name(entry,filename);
-    enum file_kind kind=file_kind(filename);
-    if (kind!=FILE_EXE&&kind!=FILE_DEB) return;
-    for (unsigned i=0;i<apps_count;++i) if (eq(filename,apps[i].name)) return;
-    uint32_t bytes=le32(entry+28);
-    if (!bytes||bytes>2*1024*1024||bytes>sizeof(disk_data)-disk_used) return;
-    if (!read_file(fs,le16(entry+26),disk_data+disk_used,bytes)) return;
-    strcopy(filenames[apps_count],filename,sizeof(filenames[0]));
-    apps[apps_count]=(struct file){filenames[apps_count],disk_data+disk_used,bytes};
-    ++apps_count; disk_used+=bytes;
+static struct fat16 volume;
+static unsigned folders[12], depth, disk_count, free_hint=2;
+static char folder_names[12][64];
+static bool mounted;
+struct dir_pos { uint32_t sector; uint8_t slot; };
+struct disk_item {
+    struct file file;
+    char name[64];
+    uint8_t raw[32];
+    struct dir_pos pos, aliases[5];
+    unsigned alias_count;
+};
+static struct disk_item items[64], clipboard;
+static bool has_clipboard;
+static uint8_t file_buffer[2*1024*1024];
+
+struct directory {
+    const struct fat16 *fs;
+    unsigned cluster, index, visited;
+    uint8_t bytes[SECTOR];
+    bool failed;
+};
+static void start_directory(struct directory *dir,unsigned cluster) {
+    *dir=(struct directory){.fs=&volume,.cluster=cluster};
 }
-void disk_load_apps(void) {
-    struct fat16 fs;
-    if (!fat16_open(&fs)) return;
-    unsigned cluster=apps_dir(&fs);
-    struct long_name name={0};
+static const uint8_t *directory_next(struct directory *dir,struct dir_pos *pos) {
+    if (dir->failed) return NULL;
+    if (dir->index==16*dir->fs->per_cluster) {
+        dir->index=0;
+        dir->cluster=next_cluster(dir->fs,dir->cluster);
+        ++dir->visited;
+    }
+    if (dir->cluster>=0xfff8) return NULL;
+    if (!valid_cluster(dir->fs,dir->cluster)||dir->visited>dir->fs->last_cluster) {
+        dir->failed=true;
+        return NULL;
+    }
+    uint32_t sector=cluster_lba(dir->fs,dir->cluster)+dir->index/16;
+    unsigned slot=dir->index++%16;
+    if (!slot&&!read_sector(sector,dir->bytes)) { dir->failed=true; return NULL; }
+    *pos=(struct dir_pos){sector,slot};
+    return dir->bytes+slot*32;
+}
+static void put16(uint8_t *out,unsigned n) { out[0]=(uint8_t)n; out[1]=(uint8_t)(n>>8); }
+static bool same_pos(struct dir_pos a,struct dir_pos b) { return a.sector==b.sector&&a.slot==b.slot; }
+static bool set_fat(unsigned cluster,unsigned value) {
     uint8_t sector[SECTOR];
-    for (unsigned visit=0;visit<64&&valid_cluster(&fs,cluster)&&apps_count<MAX_APPS;++visit) {
-        uint32_t lba=cluster_lba(&fs,cluster);
-        for (unsigned i=0;i<fs.per_cluster;++i) {
-            if (!read_sector(lba+i,sector)) return;
-            for (unsigned p=0;p<SECTOR&&apps_count<MAX_APPS;p+=32) {
-                const uint8_t *entry=sector+p;
-                if (!entry[0]) return;
-                if (entry[0]==0xe5) { name.enabled=false; continue; }
-                if (entry[11]==15) name_part(&name,entry);
-                else {
-                    if (!(entry[11]&0x18)) load_app(&fs,entry,&name);
-                    name.enabled=false;
-                }
-            }
-        }
-        cluster=next_cluster(&fs,cluster);
+    for (unsigned copy=0;copy<volume.copies;++copy) {
+        uint32_t lba=volume.fat+copy*volume.fat_size+cluster/256;
+        if (!read_sector(lba,sector)) return false;
+        put16(sector+2*(cluster%256),value);
+        if (!write_sector(lba,sector)) return false;
+    }
+    return true;
+}
+static void release_chain(unsigned cluster) {
+    for (unsigned i=0;i<=volume.last_cluster&&valid_cluster(&volume,cluster);++i) {
+        unsigned next=next_cluster(&volume,cluster);
+        if (!set_fat(cluster,0)) return;
+        cluster=next;
     }
 }
-const struct file *disk_file_at(unsigned i) { return i<apps_count?&apps[i]:NULL; }
+static unsigned reserve_cluster(void) {
+    for (unsigned tested=0;tested<volume.last_cluster-1;++tested) {
+        unsigned cluster=free_hint++;
+        if (free_hint>volume.last_cluster) free_hint=2;
+        if (next_cluster(&volume,cluster)==0)
+            return set_fat(cluster,0xffff)?cluster:0;
+    }
+    return 0;
+}
+static bool clear_cluster(unsigned cluster) {
+    uint8_t zero[SECTOR]={0};
+    uint32_t lba=cluster_lba(&volume,cluster);
+    for (unsigned i=0;i<volume.per_cluster;++i) if (!write_sector(lba+i,zero)) return false;
+    return true;
+}
+static bool dir_write(struct dir_pos pos,const uint8_t *entry,bool delete_entry) {
+    uint8_t sector[SECTOR];
+    if (!read_sector(pos.sector,sector)) return false;
+    uint8_t *target=sector+pos.slot*32;
+    if (delete_entry) target[0]=0xe5;
+    else memcpy(target,entry,32);
+    return write_sector(pos.sector,sector);
+}
+static bool unlink_entry(const struct disk_item *item) {
+    if (!dir_write(item->pos,NULL,true)) return false;
+    for (unsigned i=0;i<item->alias_count;++i) (void)dir_write(item->aliases[i],NULL,true);
+    return true;
+}
+static bool still_present(const struct disk_item *item) {
+    uint8_t sector[SECTOR];
+    return read_sector(item->pos.sector,sector)&&!memcmp(sector+item->pos.slot*32,item->raw,32);
+}
+static uint8_t short_sum(const uint8_t *entry) {
+    uint8_t sum=0;
+    for (unsigned i=0;i<11;++i) sum=(uint8_t)((sum>>1)+(sum<<7)+entry[i]);
+    return sum;
+}
+static bool utf16_name(const char *text,uint16_t out[64],unsigned *length) {
+    unsigned used=0;
+    if (!*text||*text==' '||*text=='.') return false;
+    while (*text) {
+        unsigned c=(uint8_t)*text++;
+        if (c>=0xc2&&c<=0xdf&&((uint8_t)*text&0xc0)==0x80)
+            c=((c&31)<<6)|((uint8_t)*text++&63);
+        else if (c>=0xe0&&c<=0xef&&((uint8_t)text[0]&0xc0)==0x80&&((uint8_t)text[1]&0xc0)==0x80) {
+            c=((c&15)<<12)|(((uint8_t)text[0]&63)<<6)|((uint8_t)text[1]&63);
+            text+=2;
+            if (c<0x800||(c>=0xd800&&c<=0xdfff)) return false;
+        } else if (c>=128) return false;
+        if (c<32||c==127||c=='"'||c=='*'||c=='/'||c==':'||c=='<'||c=='>'||c=='?'||
+            c=='\\'||c=='|'||used>=60) return false;
+        out[used++]=(uint16_t)c;
+    }
+    if (out[used-1]==' '||out[used-1]=='.') return false;
+    *length=used;
+    return true;
+}
+static bool equal_filename(const char *a,const char *b) {
+    while (*a&&lower((uint8_t)*a)==lower((uint8_t)*b)) ++a,++b;
+    return !*a&&!*b;
+}
+static void disk_refresh(void) {
+    disk_count=0;
+    if (!mounted) return;
+    struct directory dir;
+    start_directory(&dir,folders[depth]);
+    struct long_name name={0};
+    struct dir_pos aliases[5], pos;
+    unsigned parts=0;
+    const uint8_t *entry;
+    while (disk_count<sizeof(items)/sizeof(*items)&&(entry=directory_next(&dir,&pos))) {
+        if (!entry[0]) break;
+        if (entry[0]==0xe5) { name.enabled=false; parts=0; continue; }
+        if (entry[11]==15) {
+            if (entry[0]&64) parts=0;
+            name_part(&name,entry);
+            if (parts<5) aliases[parts++]=pos;
+            continue;
+        }
+        if (!(entry[11]&8)&&entry[0]!='.') {
+            struct disk_item *item=&items[disk_count++];
+            if (named(&name,entry)&&strlen(name.text)<sizeof(item->name)) {
+                strcopy(item->name,name.text,sizeof(item->name));
+                memcpy(item->aliases,aliases,parts*sizeof(*aliases));
+                item->alias_count=parts;
+            } else {
+                short_name(entry,item->name);
+                item->alias_count=0;
+            }
+            item->pos=pos;
+            memcpy(item->raw,entry,32);
+            item->file=(struct file){item->name,NULL,le32(entry+28)};
+        }
+        name.enabled=false;
+        parts=0;
+    }
+}
+
+void disk_load_apps(void) {
+    if (!fat16_open(&volume)) return;
+    folders[0]=apps_dir(&volume);
+    if (!valid_cluster(&volume,folders[0])) return;
+    strcopy(folder_names[0],"apps",sizeof(folder_names[0]));
+    mounted=true;
+    disk_refresh();
+}
+bool disk_available(void) { return mounted; }
+const struct file *disk_file_at(unsigned i) { return i<disk_count?&items[i].file:NULL; }
+bool disk_is_directory(unsigned i) { return i<disk_count&&(items[i].raw[11]&0x10)!=0; }
+const char *disk_directory_name(void) { return folder_names[depth]; }
+bool disk_can_go_up(void) { return depth!=0; }
+bool disk_back(void) {
+    if (!depth) return false;
+    --depth;
+    disk_refresh();
+    return true;
+}
+bool disk_enter(unsigned i) {
+    if (!disk_is_directory(i)||depth+1>=sizeof(folders)/sizeof(*folders)) return false;
+    unsigned cluster=le16(items[i].raw+26);
+    if (!valid_cluster(&volume,cluster)) return false;
+    folders[++depth]=cluster;
+    strcopy(folder_names[depth],items[i].name,sizeof(folder_names[0]));
+    disk_refresh();
+    return true;
+}
+const struct file *disk_open_file(unsigned i) {
+    if (i>=disk_count||disk_is_directory(i)||items[i].file.size>sizeof(file_buffer)) return NULL;
+    struct disk_item *item=&items[i];
+    if (!read_file(&volume,le16(item->raw+26),file_buffer,item->file.size)) return NULL;
+    item->file.data=file_buffer;
+    return &item->file;
+}
+static bool alias_used(const uint8_t alias[11]) {
+    struct directory dir;
+    start_directory(&dir,folders[depth]);
+    struct dir_pos pos;
+    const uint8_t *entry;
+    while ((entry=directory_next(&dir,&pos))&&entry[0])
+        if (entry[0]!=0xe5&&entry[11]!=15&&!memcmp(alias,entry,11)) return true;
+    return dir.failed;
+}
+static bool make_alias(const char *name,uint8_t alias[11]) {
+    const char *ext=NULL;
+    for (const char *p=name;*p;++p) if (*p=='.') ext=p+1;
+    for (unsigned num=1;num<10000;++num) {
+        memset(alias,' ',11);
+        unsigned n=num, count=0;
+        uint8_t digits[4];
+        do { digits[count++]=(uint8_t)('0'+n%10); n/=10; } while(n);
+        unsigned prefix=7-count<5?7-count:5;
+        memcpy(alias,"BASIC",prefix);
+        alias[prefix++]='~';
+        while (count) alias[prefix++]=digits[--count];
+        for (unsigned i=0;ext&&i<3&&ext[i];++i) {
+            char ch=lower((uint8_t)ext[i]);
+            alias[8+i]=(uint8_t)(ch>='a'&&ch<='z'?ch-32:ch>='0'&&ch<='9'?ch:'_');
+        }
+        if (!alias_used(alias)) return true;
+    }
+    return false;
+}
+static bool directory_slots(unsigned needed,struct dir_pos slots[6]) {
+    struct directory dir;
+    start_directory(&dir,folders[depth]);
+    unsigned found=0;
+    struct dir_pos pos;
+    const uint8_t *entry;
+    bool past_end=false;
+    unsigned last=dir.cluster;
+    while ((entry=directory_next(&dir,&pos))) {
+        last=dir.cluster;
+        if (!entry[0]) past_end=true;
+        if (!past_end&&entry[0]!=0xe5) { found=0; continue; }
+        slots[found++]=pos;
+        if (found==needed) return true;
+    }
+    if (dir.failed) return false;
+    unsigned extra=reserve_cluster();
+    if (!extra) return false;
+    if (!clear_cluster(extra)||!set_fat(last,extra)) { release_chain(extra); return false; }
+    for (unsigned i=found;i<needed;++i)
+        slots[i]=(struct dir_pos){cluster_lba(&volume,extra),(uint8_t)(i-found)};
+    return true;
+}
+static bool name_exists(const char *name,const struct disk_item *ignore) {
+    struct directory dir;
+    start_directory(&dir,folders[depth]);
+    struct dir_pos pos;
+    struct long_name long_entry={0};
+    const uint8_t *entry;
+    while ((entry=directory_next(&dir,&pos))&&entry[0]) {
+        if (entry[0]==0xe5) { long_entry.enabled=false; continue; }
+        if (entry[11]==15) { name_part(&long_entry,entry); continue; }
+        if (!(entry[11]&8)&&(!ignore||!same_pos(ignore->pos,pos))) {
+            char alias[13];
+            short_name(entry,alias);
+            if (equal_filename(alias,name)||(named(&long_entry,entry)&&equal_filename(long_entry.text,name)))
+                return true;
+        }
+        long_entry.enabled=false;
+    }
+    return dir.failed;
+}
+static bool write_named_entry(const char *name,const uint8_t raw[32],struct disk_item *created) {
+    uint16_t characters[64];
+    unsigned length;
+    if (!utf16_name(name,characters,&length)) return false;
+    struct dir_pos slots[6];
+    unsigned parts=(length+12)/13;
+    uint8_t short_entry[32];
+    memcpy(short_entry,raw,32);
+    if (!make_alias(name,short_entry)||!directory_slots(parts+1,slots)) return false;
+    uint8_t sum=short_sum(short_entry);
+    unsigned written=0;
+    while (written<parts) {
+        static const uint8_t positions[]={1,3,5,7,9,14,16,18,20,22,24,28,30};
+        unsigned ordinal=parts-written;
+        uint8_t entry[32]={0};
+        entry[0]=(uint8_t)(ordinal|(written?0:64)); entry[11]=15; entry[13]=sum;
+        for (unsigned i=0;i<13;++i) {
+            unsigned index=(ordinal-1)*13+i;
+            put16(entry+positions[i],index<length?characters[index]:index==length?0:0xffff);
+        }
+        if (!dir_write(slots[written],entry,false)) break;
+        ++written;
+    }
+    if (written!=parts||!dir_write(slots[parts],short_entry,false)) {
+        for (unsigned i=0;i<written;++i) (void)dir_write(slots[i],NULL,true);
+        return false;
+    }
+    if (created) {
+        created->pos=slots[parts];
+        created->alias_count=parts;
+        memcpy(created->aliases,slots,parts*sizeof(*slots));
+    }
+    return true;
+}
+static enum disk_result validate_new_name(const char *name,const struct disk_item *ignore) {
+    uint16_t characters[64]; unsigned length;
+    if (!utf16_name(name,characters,&length)) return DISK_BAD_NAME;
+    return name_exists(name,ignore)?DISK_EXISTS:DISK_OK;
+}
+static enum disk_result changed(void) {
+    bool flushed=flush_disk();
+    disk_refresh();
+    return flushed?DISK_OK:DISK_IO;
+}
+
+enum disk_result disk_mkdir(const char *name) {
+    if (!mounted||disk_count>=sizeof(items)/sizeof(*items)) return DISK_IO;
+    enum disk_result available=validate_new_name(name,NULL);
+    if (available!=DISK_OK) return available;
+    unsigned cluster=reserve_cluster();
+    if (!cluster) return DISK_IO;
+    uint8_t first[SECTOR]={0}, raw[32]={0};
+    memcpy(first,".          ",11);
+    memcpy(first+32,"..         ",11);
+    first[11]=first[43]=raw[11]=0x10;
+    /* FAT stores dates starting at 1980-01-01; zero is not a valid date. */
+    put16(first+24,0x21); put16(first+56,0x21); put16(raw+24,0x21);
+    put16(first+26,cluster);
+    put16(first+58,folders[depth]);
+    put16(raw+26,cluster);
+    if (!clear_cluster(cluster)||!write_sector(cluster_lba(&volume,cluster),first)||
+        !write_named_entry(name,raw,NULL)) { release_chain(cluster); return DISK_IO; }
+    return changed();
+}
+enum disk_result disk_rename(unsigned i,const char *name) {
+    if (i>=disk_count||!still_present(&items[i])) return DISK_IO;
+    struct disk_item *item=&items[i], replacement={0};
+    if (eq(item->name,name)) return DISK_OK;
+    enum disk_result available=validate_new_name(name,item);
+    if (available!=DISK_OK) return available;
+    if (!write_named_entry(name,item->raw,&replacement)) return DISK_IO;
+    if (!unlink_entry(item)) { (void)unlink_entry(&replacement); return DISK_IO; }
+    if (has_clipboard&&same_pos(clipboard.pos,item->pos)) has_clipboard=false;
+    return changed();
+}
+enum disk_result disk_remove(unsigned i) {
+    if (i>=disk_count||!still_present(&items[i])) return DISK_IO;
+    const struct disk_item *item=&items[i];
+    unsigned cluster=le16(item->raw+26);
+    if (disk_is_directory(i)) {
+        struct directory dir;
+        start_directory(&dir,cluster);
+        struct dir_pos pos;
+        const uint8_t *entry;
+        while ((entry=directory_next(&dir,&pos))&&entry[0])
+            if (entry[0]!=0xe5&&entry[0]!='.'&&entry[11]!=15) return DISK_NOT_EMPTY;
+        if (dir.failed) return DISK_IO;
+    }
+    if (!unlink_entry(item)) return DISK_IO;
+    if (has_clipboard&&same_pos(clipboard.pos,item->pos)) has_clipboard=false;
+    release_chain(cluster);
+    return changed();
+}
+bool disk_copy(unsigned i) {
+    if (i>=disk_count||disk_is_directory(i)) return false;
+    clipboard=items[i];
+    has_clipboard=true;
+    return true;
+}
+bool disk_has_clipboard(void) { return has_clipboard; }
+static bool duplicate_data(unsigned source,uint32_t size,unsigned *first) {
+    *first=0;
+    uint8_t bytes[SECTOR];
+    unsigned previous=0;
+    while (size) {
+        if (!valid_cluster(&volume,source)) return false;
+        unsigned cluster=reserve_cluster();
+        if (!cluster) return false;
+        if (previous&&!set_fat(previous,cluster)) { release_chain(cluster); return false; }
+        if (!previous) *first=cluster;
+        previous=cluster;
+        uint32_t src=cluster_lba(&volume,source), dst=cluster_lba(&volume,cluster);
+        for (unsigned i=0;i<volume.per_cluster;++i) {
+            if (size) {
+                if (!read_sector(src+i,bytes)) return false;
+                unsigned used=size<SECTOR?size:SECTOR;
+                memset(bytes+used,0,SECTOR-used);
+                size-=used;
+            } else memset(bytes,0,sizeof(bytes));
+            if (!write_sector(dst+i,bytes)) return false;
+        }
+        if (size) source=next_cluster(&volume,source);
+    }
+    return true;
+}
+enum disk_result disk_paste(void) {
+    if (!has_clipboard||disk_count>=sizeof(items)/sizeof(*items)) return DISK_IO;
+    if (!still_present(&clipboard)) { has_clipboard=false; return DISK_IO; }
+    char name[64];
+    strcopy(name,clipboard.name,sizeof(name));
+    if (name_exists(name,NULL)) {
+        const char *extension="";
+        for (const char *p=clipboard.name;*p;++p) if (*p=='.') extension=p;
+        if (strlen(extension)>8) extension="";
+        unsigned attempt;
+        for (attempt=0;attempt<90;++attempt) {
+            char stem[]="Copy-00";
+            stem[5]=(char)('0'+attempt/10); stem[6]=(char)('0'+attempt%10);
+            strcopy(name,stem,sizeof(name));
+            strcopy(name+sizeof(stem)-1,extension,sizeof(name)-sizeof(stem)+1);
+            if (!name_exists(name,NULL)) break;
+        }
+        if (attempt==90) return DISK_EXISTS;
+    }
+    uint8_t raw[32];
+    memcpy(raw,clipboard.raw,32);
+    unsigned first;
+    if (!duplicate_data(le16(raw+26),le32(raw+28),&first)) { release_chain(first); return DISK_IO; }
+    put16(raw+26,first);
+    if (!write_named_entry(name,raw,NULL)) { release_chain(first); return DISK_IO; }
+    return changed();
+}

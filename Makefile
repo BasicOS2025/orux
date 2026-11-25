@@ -3,26 +3,32 @@ LD := ld
 PYTHON ?= python3
 GRUB_MKRESCUE ?= grub-mkrescue
 GRUB_FILE ?= grub-file
+XKB_LICENSE ?= /usr/share/doc/xkb-data/copyright
 DISK_RUNNER ?=
 QEMU ?= qemu-system-x86_64
-CFLAGS := -std=gnu11 -ffreestanding -fno-pie -fno-pic -fno-stack-protector -fno-asynchronous-unwind-tables -mno-sse -mno-mmx -msoft-float -O2 -Wall -Wextra -Werror -Isrc -Isrc/compat
+CFLAGS := -std=gnu11 -ffreestanding -fno-pie -fno-pic -fno-stack-protector -fno-asynchronous-unwind-tables -mno-sse -mno-mmx -msoft-float -O2 -Wall -Wextra -Werror -Isrc -Isrc/compat -Ibuild/res
 ARCH32 := -m32 -march=i386
 ARCH64 := -m64 -mno-red-zone
-SRC := kernel disk open ui package exec rng virtio-rng-linux net xz/xz_crc32 xz/xz_crc64 xz/xz_dec_lzma2 xz/xz_dec_stream
+SRC := kernel disk open locale ui package exec rng virtio-rng-linux net xz/xz_crc32 xz/xz_crc64 xz/xz_dec_lzma2 xz/xz_dec_stream
 OBJ32 := $(addprefix build/32/,$(addsuffix .o,$(SRC))) build/32/boot.o
 OBJ64 := $(addprefix build/64/,$(addsuffix .o,$(SRC))) build/64/boot.o
-RESOURCES := small.glyph mono.glyph title.glyph coast.rgb
+RESOURCES := small.glyph bold.glyph mono.glyph title.glyph glyphs.map coast.rgb
 BOOT := orux32.elf orux64.elf hello32.deb hello64.deb hello32.exe hello64.exe start.html orxan.html start-en.html orxan-en.html
 
 .PHONY: all kernels verify iso run run32 run-installed clean
 all: iso
 kernels: build/boot/orux32.elf build/boot/orux64.elf
-iso: build/OrxanOS.iso
+iso: build/BasicOS.iso
 
 build/32 build/64 build/boot build/res:
 	mkdir -p $@
 
-build/res/stamp: tools/assets.py $(wildcard assets/coast.jpg) | build/res
+build/res/keymaps.h: tools/keymaps.py | build/res
+	$(PYTHON) tools/keymaps.py build/res
+
+build/32/locale.o build/64/locale.o: build/res/keymaps.h
+
+build/res/stamp: tools/assets.py $(wildcard assets/coast.jpg src/*.c src/*.inc) build/res/keymaps.h | build/res
 	$(PYTHON) tools/assets.py build/res
 	touch $@
 
@@ -65,7 +71,7 @@ build/boot/hello%.deb: build/%/hello Makefile | build/boot
 	chmod 755 build/$*/package/DEBIAN
 	cp $< build/$*/package/usr/bin/hello
 	arch=$(if $(filter 32,$*),i386,amd64); \
-	printf 'Package: hello\nVersion: 1.0\nArchitecture: %s\nMaintainer: Orux contributors\nDescription: OrxanOS ELF compatibility demonstration\n' "$$arch" > build/$*/package/DEBIAN/control
+	printf 'Package: hello\nVersion: 1.0\nArchitecture: %s\nMaintainer: Orux contributors\nDescription: BasicOS ELF compatibility demonstration\n' "$$arch" > build/$*/package/DEBIAN/control
 	dpkg-deb -Zxz --root-owner-group --build build/$*/package $@
 
 build/boot/hello%.exe: tools/sample_pe.py | build/boot
@@ -85,23 +91,24 @@ build/disk-tools/stamp: $(addprefix build/boot/,$(BOOT)) assets/grub-disk.cfg to
 build/boot/install.img: build/disk-tools/stamp tools/disk-image.py | build/boot
 	$(PYTHON) tools/disk-image.py build/disk-tools $@
 
-build/OrxanOS.iso: build/boot/orux32.elf build/boot/orux64.elf build/boot/install.img assets/grub.cfg
+build/BasicOS.iso: build/boot/orux32.elf build/boot/orux64.elf build/boot/install.img assets/grub.cfg $(XKB_LICENSE)
 	mkdir -p build/installer-iso/boot/grub
 	cp $(filter %.elf %.img,$^) build/installer-iso/boot/
 	cp assets/grub.cfg build/installer-iso/boot/grub/
+	cp $(XKB_LICENSE) build/installer-iso/XKB-LICENSE.txt
 	$(GRUB_MKRESCUE) -o $@ build/installer-iso
 
-build/orxanos-drive.img: | build/boot
+build/basicos-drive.img: | build/boot
 	truncate -s 64M $@
 
-run: iso build/orxanos-drive.img
-	$(QEMU) -m 64 -boot order=c,once=d -drive file=build/orxanos-drive.img,format=raw,if=ide -cdrom build/OrxanOS.iso -serial stdio -nic user,model=rtl8139 -device virtio-rng-pci,disable-modern=on
+run: iso build/basicos-drive.img
+	$(QEMU) -m 64 -boot order=c,once=d -drive file=build/basicos-drive.img,format=raw,if=ide -cdrom build/BasicOS.iso -serial stdio -nic user,model=rtl8139 -device virtio-rng-pci,disable-modern=on
 
-run32: iso build/orxanos-drive.img
-	qemu-system-i386 -cpu pentium3 -m 64 -boot order=c,once=d -drive file=build/orxanos-drive.img,format=raw,if=ide -cdrom build/OrxanOS.iso -serial stdio -nic user,model=rtl8139 -device virtio-rng-pci,disable-modern=on
+run32: iso build/basicos-drive.img
+	qemu-system-i386 -cpu pentium3 -m 64 -boot order=c,once=d -drive file=build/basicos-drive.img,format=raw,if=ide -cdrom build/BasicOS.iso -serial stdio -nic user,model=rtl8139 -device virtio-rng-pci,disable-modern=on
 
-run-installed: build/orxanos-drive.img
-	$(QEMU) -m 64 -drive file=build/orxanos-drive.img,format=raw,if=ide -serial stdio -nic user,model=rtl8139 -device virtio-rng-pci,disable-modern=on
+run-installed: build/basicos-drive.img
+	$(QEMU) -m 64 -drive file=build/basicos-drive.img,format=raw,if=ide -serial stdio -nic user,model=rtl8139 -device virtio-rng-pci,disable-modern=on
 
 clean:
 	rm -rf build

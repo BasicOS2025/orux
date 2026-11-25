@@ -7,14 +7,20 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 output = Path(sys.argv[1])
+characters = set(map(chr, range(32, 127)))
+for source in list(Path("src").glob("*.c")) + list(Path("src").glob("*.inc")) + [output / "keychars.txt"]:
+    characters.update(ch for ch in source.read_text(encoding="utf-8") if 127 < ord(ch) < 65536)
+ordered = sorted(characters)
+(output / "glyphs.map").write_bytes(b"".join(struct.pack("<H", ord(ch)) for ch in ordered))
 for name, path, size, width, height, baseline in (
     ("small", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 13, 16, 17, 13),
+    ("bold", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 13, 16, 17, 13),
     ("mono", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", 14, 9, 19, 14),
     ("title", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 29, 34, 38, 31),
 ):
     font = ImageFont.truetype(path, size)
     with (output / (name + ".glyph")).open("wb") as f:
-        for char in "".join(map(chr, range(32, 127))) + "ÇÖÜçöüĞğİıŞş·â":
+        for char in ordered:
             glyph = Image.new("L", (width, height))
             advance = width if name == "mono" else max(1, round(font.getlength(char)))
             ImageDraw.Draw(glyph).text((0, baseline), char, font=font, fill=255, anchor="ls")

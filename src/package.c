@@ -108,9 +108,12 @@ void package_install(const struct file *deb) {
     size_t size=0;
     bool compressed=false;
     const uint8_t *tar=deb_payload(deb,&size,&compressed);
-    if (tar&&compressed) {
+    if (tar) {
         uint8_t *out=payloads+payloads_used;
-        size=unxz(tar,size,out,sizeof(payloads)-payloads_used);
+        size_t remaining=sizeof(payloads)-payloads_used;
+        if (compressed) size=unxz(tar,size,out,remaining);
+        else if (size<=remaining) memcpy(out,tar,size);
+        else size=0;
         tar=size?out:NULL;
     }
     unsigned count=installed_count;
@@ -118,6 +121,6 @@ void package_install(const struct file *deb) {
         print(tr("Paket acilamadi. data.tar veya data.tar.xz icinde usr/bin bekleniyor.\n","Cannot open package. Expected usr/bin in data.tar or data.tar.xz.\n")); return;
     }
     installed_count=count;
-    if (compressed) payloads_used+=size;
+    payloads_used+=size;
     print(deb->name); print(tr(" RAM'e kuruldu.\n"," installed for this session.\n"));
 }

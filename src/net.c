@@ -304,7 +304,7 @@ const char *http_get(const char *url,char *body,size_t cap) {
     for (size_t i=0;i+4<=used;++i) if (!memcmp(body+i,"\r\n\r\n",4)) {
         for (size_t j=0;j<used-i-4;++j) body[j]=body[j+i+4];
         body[used-i-4]=0;
-        print("Orxan Web: HTTP sayfasi alindi.\n");
+        print("Basic Web: HTTP sayfasi alindi.\n");
         return NULL;
     }
     return "HTTP basliklari tamamlanamadi.";

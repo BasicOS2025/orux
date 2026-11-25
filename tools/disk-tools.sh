@@ -7,8 +7,8 @@ mkdir -p "$tree/boot/grub" "$tree/EFI/BOOT" "$tree/apps"
 cp build/boot/orux*.elf build/boot/hello*.deb build/boot/hello*.exe build/boot/*.html "$tree/boot/"
 cp assets/grub-disk.cfg "$tree/boot/grub/grub.cfg"
 cp /usr/share/grub/unicode.pf2 "$tree/boot/grub/"
-printf 'OrxanOS\n' > "$tree/boot/orux.id"
-printf 'set orxlang=tr\n' > "$tree/boot/grub/language.cfg"
+printf 'BasicOS\n' > "$tree/boot/orux.id"
+printf 'set orxlang=tr\nset orxkeys=us\n' > "$tree/boot/grub/language.cfg"
 cat > "$out/early.cfg" <<'CFG'
 search --file --set=root /boot/orux.id
 set prefix=($root)/boot/grub
@@ -21,5 +21,5 @@ grub-mkimage -O x86_64-efi -p /boot/grub -c "$out/early.cfg" -o "$tree/EFI/BOOT/
 grub-mkimage -O i386-efi -p /boot/grub -c "$out/early.cfg" -o "$tree/EFI/BOOT/BOOTIA32.EFI" $modules
 truncate -s 0 "$out/fat.img"
 truncate -s 24M "$out/fat.img"
-mformat -i "$out/fat.img" -T 49152 -c 4 -H 2048 -v ORXANOS ::
+mformat -i "$out/fat.img" -T 49152 -c 4 -H 2048 -v BASICOS ::
 mcopy -s -i "$out/fat.img" "$tree"/* ::/

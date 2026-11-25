@@ -90,16 +90,14 @@ const char *arch_name(void) {
 uint32_t available_mib(void) { return ram_mib; }
 uint32_t resident_kib(void) { return ram_kib; }
 
-static bool installing, english;
+static bool installing;
 bool in_installer(void) { return installing; }
-bool is_english(void) { return english; }
-void set_english(bool enabled) { english=enabled; }
 const struct file *boot_file_at(unsigned i) { return i<boot_count?&boot_files[i]:NULL; }
 
 extern const struct file *installed_find(const char *name);
 const struct file *file_find(const char *name) {
     for (size_t i=0; i<boot_count; ++i) if (eq(name,boot_files[i].name)) return &boot_files[i];
-    for (unsigned i=0;disk_file_at(i);++i) if (eq(name,disk_file_at(i)->name)) return disk_file_at(i);
+    for (unsigned i=0;disk_file_at(i);++i) if (eq(name,disk_file_at(i)->name)) return disk_open_file(i);
     return installed_find(name);
 }
 void files_list(void) {
@@ -118,8 +116,15 @@ static struct framebuffer boot_info(uintptr_t addr) {
         uint32_t type=le32(tag), size=le32(tag+4);
         if (!type || size<8 || size>(size_t)(end-tag)) break;
         if (type==1&&size>=9&&tag[size-1]==0) {
-            installing=eq((const char *)tag+8,"installer");
-            english=eq((const char *)tag+8,"lang=en");
+            const char *arg=(const char *)tag+8;
+            installing=eq(arg,"installer");
+            while (*arg) {
+                const char *end=arg;
+                while (*end&&*end!=' ') ++end;
+                if (end-arg==7&&starts(arg,"lang=")) option_from_code(false,arg+5);
+                if (end-arg==7&&starts(arg,"keys=")) option_from_code(true,arg+5);
+                arg=*end?end+1:end;
+            }
         }
         if (type==4 && size>=16) ram_mib=(le32(tag+12)+1024)/1024;
         if (type==6&&size>=16) {
@@ -149,7 +154,7 @@ static struct framebuffer boot_info(uintptr_t addr) {
 }
 static void apt_command(const char *arg) {
     if (eq(arg,"list")||eq(arg,"update")) {
-        if (eq(arg,"update")) print("OrxanOS disk deposu hazir.\n");
+        if (eq(arg,"update")) print("BasicOS disk deposu hazir.\n");
         for (size_t i=0;i<boot_count;++i) {
             const char *name=boot_files[i].name;
             size_t len=strlen(name);
@@ -186,7 +191,7 @@ void shell_run(char *cmd) {
     while (*arg==' ') ++arg;
     if (!*cmd) return;
     if (eq(cmd,"help")) print("help  uname  free  ls  pwd  echo  cat\napt update | apt list | apt install <paket>\ndpkg -i <dosya.deb>  run <dosya>  rng\nweb <adres>  desktop  reboot\n");
-    else if (eq(cmd,"uname")) { print("OrxanOS "); print(arch_name()); print("\n"); }
+    else if (eq(cmd,"uname")) { print("BasicOS "); print(arch_name()); print("\n"); }
     else if (eq(cmd,"free")) {
         print("RAM "); number(available_mib()); print(" MiB | Cekirdek + moduller ~");
         number(resident_kib()); print(" KiB\n");
@@ -194,7 +199,7 @@ void shell_run(char *cmd) {
     else if (eq(cmd,"ls")) files_list();
     else if (eq(cmd,"echo")) { print(arg); print("\n"); }
     else if (eq(cmd,"rng")) entropy();
-    else if (eq(cmd,"web")) { browser_open(*arg?arg:"orxan:start"); ui_show(BROWSER); }
+    else if (eq(cmd,"web")) { browser_open(*arg?arg:"basicos:start"); ui_show(BROWSER); }
     else if (eq(cmd,"desktop")) ui_show(DESKTOP);
     else if (eq(cmd,"reboot")) outb(0x64,0xfe);
     else if (eq(cmd,"cat")) {
@@ -215,8 +220,11 @@ void shell_key(char ch) {
         print("\n"); line[line_len]=0; shell_run(line);
         line_len=0; print("orxan$ ");
     } else if (ch=='\b'||ch==127) {
-        if (line_len) { --line_len; print("\b \b"); }
-    } else if (ch>=32 && ch<127 && line_len+1<sizeof(line)) {
+        if (line_len) {
+            do { --line_len; } while (line_len&&((uint8_t)line[line_len]&0xc0)==0x80);
+            print("\b \b");
+        }
+    } else if ((uint8_t)ch>=32 && line_len+1<sizeof(line)) {
         line[line_len++]=ch; printn(&ch,1);
     }
 }
@@ -236,9 +244,23 @@ static void mouse_init(void) {
     ps2_command(0xd4); ps2_data(0xf4);
     if (ps2_wait(true)) (void)inb(0x60);
 }
+static void deliver_key(char ch) {
+    if (!ui_key(ch)&&!installing) { ui_show(TERMINAL); shell_key(ch); }
+}
+static void deliver_symbol(uint16_t value) {
+    if (value<0x80) deliver_key((char)value);
+    else if (value<0x800) {
+        deliver_key((char)(0xc0|(value>>6)));
+        deliver_key((char)(0x80|(value&63)));
+    } else {
+        deliver_key((char)(0xe0|(value>>12)));
+        deliver_key((char)(0x80|((value>>6)&63)));
+        deliver_key((char)(0x80|(value&63)));
+    }
+}
 static void input_poll(void) {
     static uint8_t packet[3], pos;
-    static bool shift, extended;
+    static bool shift, extended, altgr, control, extended_control;
     static const char plain[]="\0\0331234567890-=\b\tqwertyuiop[]\n\0asdfghjkl;'\x60\0\\zxcvbnm,./\0*\0 ";
     static const char upper[]="\0\033!@#$%^&*()_+\b\tQWERTYUIOP{}\n\0ASDFGHJKL:\"~\0|ZXCVBNM<>?\0*\0 ";
     uint8_t status=inb(0x64);
@@ -258,19 +280,29 @@ static void input_poll(void) {
     if (key==0xe0) { extended=true; return; }
     if (extended) {
         extended=false;
+        if (key==0x38||key==0xb8) altgr=key==0x38;
+        if (key==0x1d||key==0x9d) extended_control=key==0x1d;
+        if (key==0x53) deliver_key(127);
         if (key==0x49) ui_scroll(-15);
         if (key==0x51) ui_scroll(15);
+        if (key==0x4b) ui_menu_horizontal(-1);
+        if (key==0x4d) ui_menu_horizontal(1);
         if (key==0x48) ui_scroll(-1);
         if (key==0x50) ui_scroll(1);
         return;
     }
+    if (key==0x1d||key==0x9d) { control=key==0x1d; return; }
     if (key==42||key==54) { shift=true; return; }
     if (key==170||key==182) { shift=false; return; }
+    if (key==68) { ui_menu_toggle(); return; }
     if (key>=59 && key<=63) { if (!installing) ui_show((enum app)(key-58)); return; }
-    if (key<sizeof(plain) && plain[key]) {
-        char c=(shift?upper:plain)[key];
-        if (!ui_key(c)&&!installing) { ui_show(TERMINAL); shell_key(c); }
+    if ((control||extended_control)&&key<sizeof(plain)&&plain[key]>='a'&&plain[key]<='z') {
+        deliver_key((char)(plain[key]-'a'+1));
+        return;
     }
+    uint16_t mapped=keyboard_symbol(key,shift,altgr);
+    if (mapped) deliver_symbol(mapped);
+    else if (key<sizeof(plain)&&plain[key]) deliver_key((shift?upper:plain)[key]);
 }
 void kernel_main(uintptr_t mb, uint32_t magic) {
     serial_init();
@@ -279,9 +311,9 @@ void kernel_main(uintptr_t mb, uint32_t magic) {
     if (!installing) { disk_load_apps(); rng_init(); net_init(); }
     mouse_init();
     ui_init(display);
-    if (installing) print("OrxanOS Installer: 1 Turkce / 2 English, Enter to continue.\n");
+    if (installing) print("BasicOS Installer: 1 Turkce / 2 English / 3 US / 4 Turkish Q, Enter to continue.\n");
     else {
-        print("OrxanOS 0.1 / "); print(arch_name());
+        print("BasicOS 0.1 / "); print(arch_name());
         print(tr("\nKomutlar icin help yazin.\norxan$ ","\nType help for commands.\norxan$ "));
     }
     ui_draw();
