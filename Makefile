@@ -3,17 +3,18 @@ LD := ld
 PYTHON ?= python3
 GRUB_MKRESCUE ?= grub-mkrescue
 GRUB_FILE ?= grub-file
+DISK_RUNNER ?=
 QEMU ?= qemu-system-x86_64
 CFLAGS := -std=gnu11 -ffreestanding -fno-pie -fno-pic -fno-stack-protector -fno-asynchronous-unwind-tables -mno-sse -mno-mmx -msoft-float -O2 -Wall -Wextra -Werror -Isrc -Isrc/compat
 ARCH32 := -m32 -march=i386
 ARCH64 := -m64 -mno-red-zone
-SRC := kernel ui package exec rng virtio-rng-linux net xz/xz_crc32 xz/xz_crc64 xz/xz_dec_lzma2 xz/xz_dec_stream
+SRC := kernel disk open ui package exec rng virtio-rng-linux net xz/xz_crc32 xz/xz_crc64 xz/xz_dec_lzma2 xz/xz_dec_stream
 OBJ32 := $(addprefix build/32/,$(addsuffix .o,$(SRC))) build/32/boot.o
 OBJ64 := $(addprefix build/64/,$(addsuffix .o,$(SRC))) build/64/boot.o
 RESOURCES := small.glyph mono.glyph title.glyph coast.rgb
-BOOT := orux32.elf orux64.elf hello32.deb hello64.deb hello32.exe hello64.exe start.html orxan.html
+BOOT := orux32.elf orux64.elf hello32.deb hello64.deb hello32.exe hello64.exe start.html orxan.html start-en.html orxan-en.html
 
-.PHONY: all kernels verify iso run run32 clean
+.PHONY: all kernels verify iso run run32 run-installed clean
 all: iso
 kernels: build/boot/orux32.elf build/boot/orux64.elf
 iso: build/OrxanOS.iso
@@ -77,17 +78,30 @@ verify: kernels
 	$(GRUB_FILE) --is-x86-multiboot2 build/boot/orux32.elf
 	$(GRUB_FILE) --is-x86-multiboot2 build/boot/orux64.elf
 
-build/OrxanOS.iso: $(addprefix build/boot/,$(BOOT)) assets/grub.cfg
-	mkdir -p build/iso/boot/grub
-	cp $(addprefix build/boot/,$(BOOT)) build/iso/boot/
-	cp assets/grub.cfg build/iso/boot/grub/
-	$(GRUB_MKRESCUE) -o $@ build/iso
+build/disk-tools/stamp: $(addprefix build/boot/,$(BOOT)) assets/grub-disk.cfg tools/disk-tools.sh
+	$(DISK_RUNNER) sh tools/disk-tools.sh build/disk-tools
+	touch $@
 
-run: iso
-	$(QEMU) -m 64 -cdrom build/OrxanOS.iso -serial stdio -nic user,model=rtl8139 -device virtio-rng-pci,disable-modern=on
+build/boot/install.img: build/disk-tools/stamp tools/disk-image.py | build/boot
+	$(PYTHON) tools/disk-image.py build/disk-tools $@
 
-run32: iso
-	qemu-system-i386 -cpu pentium3 -m 64 -cdrom build/OrxanOS.iso -serial stdio -nic user,model=rtl8139 -device virtio-rng-pci,disable-modern=on
+build/OrxanOS.iso: build/boot/orux32.elf build/boot/orux64.elf build/boot/install.img assets/grub.cfg
+	mkdir -p build/installer-iso/boot/grub
+	cp $(filter %.elf %.img,$^) build/installer-iso/boot/
+	cp assets/grub.cfg build/installer-iso/boot/grub/
+	$(GRUB_MKRESCUE) -o $@ build/installer-iso
+
+build/orxanos-drive.img: | build/boot
+	truncate -s 64M $@
+
+run: iso build/orxanos-drive.img
+	$(QEMU) -m 64 -boot order=c,once=d -drive file=build/orxanos-drive.img,format=raw,if=ide -cdrom build/OrxanOS.iso -serial stdio -nic user,model=rtl8139 -device virtio-rng-pci,disable-modern=on
+
+run32: iso build/orxanos-drive.img
+	qemu-system-i386 -cpu pentium3 -m 64 -boot order=c,once=d -drive file=build/orxanos-drive.img,format=raw,if=ide -cdrom build/OrxanOS.iso -serial stdio -nic user,model=rtl8139 -device virtio-rng-pci,disable-modern=on
+
+run-installed: build/orxanos-drive.img
+	$(QEMU) -m 64 -drive file=build/orxanos-drive.img,format=raw,if=ide -serial stdio -nic user,model=rtl8139 -device virtio-rng-pci,disable-modern=on
 
 clean:
 	rm -rf build

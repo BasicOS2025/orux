@@ -41,7 +41,20 @@ bool rng_read(uint8_t *data, unsigned size);
 bool net_init(void);
 const char *http_get(const char *url, char *body, size_t capacity);
 
-enum app { DESKTOP, TERMINAL, BROWSER, FILES, SETTINGS };
+enum file_kind { FILE_OTHER, FILE_HTML, FILE_EXE, FILE_DEB };
+enum file_kind file_kind(const char *name);
+const struct file *disk_file_at(unsigned index);
+const struct file *boot_file_at(unsigned index);
+void disk_load_apps(void);
+const char *disk_model(void);
+bool disk_empty(void);
+uint32_t disk_mib(void);
+bool disk_install(const struct file *image,bool english,void (*progress)(unsigned));
+bool in_installer(void);
+bool is_english(void);
+void set_english(bool enabled);
+static inline const char *tr(const char *turkish,const char *english) { return is_english()?english:turkish; }
+enum app { DESKTOP, TERMINAL, BROWSER, FILES, SETTINGS, COMPAT };
 struct framebuffer { uint32_t *base, pitch, width, height; };
 void ui_init(struct framebuffer fb);
 void ui_draw(void);

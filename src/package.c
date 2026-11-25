@@ -101,9 +101,9 @@ void package_list(void) {
     }
 }
 void package_install(const struct file *deb) {
-    if (!deb) { print("Paket bulunamadi.\n"); return; }
+    if (!deb) { print(tr("Paket bulunamadi.\n","Package not found.\n")); return; }
     if (eq(deb->name,"hello.deb") && installed_find("hello")) {
-        print("hello 1.0 zaten kurulu.\n"); return;
+        print(tr("hello 1.0 zaten kurulu.\n","hello 1.0 is already installed.\n")); return;
     }
     size_t size=0;
     bool compressed=false;
@@ -115,9 +115,9 @@ void package_install(const struct file *deb) {
     }
     unsigned count=installed_count;
     if (!tar||!package_entries(tar,size,&count)||count==installed_count) {
-        print("Paket acilamadi. data.tar veya data.tar.xz icinde usr/bin bekleniyor.\n"); return;
+        print(tr("Paket acilamadi. data.tar veya data.tar.xz icinde usr/bin bekleniyor.\n","Cannot open package. Expected usr/bin in data.tar or data.tar.xz.\n")); return;
     }
     installed_count=count;
     if (compressed) payloads_used+=size;
-    print(deb->name); print(" RAM'e kuruldu.\n");
+    print(deb->name); print(tr(" RAM'e kuruldu.\n"," installed for this session.\n"));
 }

@@ -7,17 +7,18 @@
 static uint8_t arena[ARENA];
 
 enum { AX,CX,DX,BX,SP,BP,SI,DI };
+enum win_import { WIN_PUTS, WIN_EXIT, WIN_HANDLE, WIN_WRITE, WIN_ERROR, WIN_IMPORTS };
 struct vm {
-    uint32_t base, ip, code_start, code_end, r[8];
+    uint64_t base, ip, code_start, code_end, r[16], iat[WIN_IMPORTS];
+    uint32_t last_error;
     bool long_mode, windows;
-    uint32_t puts_iat, exit_iat;
 };
 static bool range(size_t start,size_t length,size_t maximum) {
     return start<=maximum && length<=maximum-start;
 }
-static uint8_t *memory(struct vm *vm,uint32_t addr,size_t length) {
-    if (addr<vm->base||!range(addr-vm->base,length,ARENA)) return NULL;
-    return arena+addr-vm->base;
+static uint8_t *memory(struct vm *vm,uint64_t addr,size_t length) {
+    if (addr<vm->base||addr-vm->base>ARENA||length>ARENA-(size_t)(addr-vm->base)) return NULL;
+    return arena+(size_t)(addr-vm->base);
 }
 static bool fetch(struct vm *vm,unsigned len,uint32_t *out) {
     if (vm->ip<vm->code_start||vm->ip>vm->code_end||len>vm->code_end-vm->ip) return false;
@@ -27,9 +28,16 @@ static bool fetch(struct vm *vm,unsigned len,uint32_t *out) {
     vm->ip+=len;
     return true;
 }
-static bool arena_string(struct vm *vm,uint32_t addr,const char *text) {
-    uint8_t *p=memory(vm,addr,strlen(text)+1);
-    return p && !memcmp(p,text,strlen(text)+1);
+static bool arena_string(struct vm *vm,uint64_t addr,const char *text,bool ignore_case) {
+    size_t size=strlen(text)+1;
+    const uint8_t *p=memory(vm,addr,size);
+    if (!p) return false;
+    for (size_t i=0;i<size;++i) {
+        uint8_t c=p[i];
+        if (ignore_case&&c>='A'&&c<='Z') c+=32;
+        if (c!=(uint8_t)text[i]) return false;
+    }
+    return true;
 }
 static bool elf_load(const struct file *f,struct vm *vm) {
     const uint8_t *d=f->data;
@@ -67,10 +75,10 @@ static bool pe_imports(struct vm *vm,uint32_t rva,uint32_t size) {
     for (uint32_t i=0;i+20<=size;i+=20) {
         uint8_t *p=arena+rva+i;
         uint32_t module=le32(p+12), iat=le32(p+16), lookup=le32(p);
-        if (!iat&&!module&&!lookup) return vm->exit_iat!=0;
+        if (!iat&&!module&&!lookup) return vm->iat[WIN_EXIT]!=0;
         if (!lookup) lookup=iat;
-        bool crt=module<STACK && arena_string(vm,vm->base+module,"msvcrt.dll");
-        bool kernel=module<STACK && arena_string(vm,vm->base+module,"kernel32.dll");
+        bool crt=module<STACK && arena_string(vm,vm->base+module,"msvcrt.dll",true);
+        bool kernel=module<STACK && arena_string(vm,vm->base+module,"kernel32.dll",true);
         if (!crt&&!kernel) return false;
         for (unsigned j=0;j<32;++j) {
             if (!range(lookup,(j+1)*stride,STACK)||!range(iat,(j+1)*stride,STACK)) return false;
@@ -79,9 +87,12 @@ static bool pe_imports(struct vm *vm,uint32_t rva,uint32_t size) {
             if (vm->long_mode&&le32(thunk+4)) return false;
             if (!spec) break;
             if (!range(spec,3,STACK)) return false;
-            if (crt && arena_string(vm,vm->base+spec+2,"puts")) vm->puts_iat=vm->base+iat+j*stride;
-            else if (kernel && arena_string(vm,vm->base+spec+2,"ExitProcess")) vm->exit_iat=vm->base+iat+j*stride;
-            else return false;
+            static const char *const imports[]={"puts","ExitProcess","GetStdHandle","WriteFile","GetLastError"};
+            unsigned index=0;
+            while (index<WIN_IMPORTS&&
+                   (((index==WIN_PUTS)!=crt)||!arena_string(vm,vm->base+spec+2,imports[index],false))) ++index;
+            if (index==WIN_IMPORTS||vm->iat[index]) return false;
+            vm->iat[index]=vm->base+iat+j*stride;
             if (j==31) return false;
         }
     }
@@ -99,10 +110,10 @@ static bool pe_load(const struct file *f,struct vm *vm) {
     const uint8_t *opt=d+pe+24;
     if (optsize<dirs+16||!range((size_t)pe+24,optsize+(size_t)count*40,f->size)||!count||count>32||
         le16(opt)!=(vm->long_mode?0x20b:0x10b)||le32(opt+dirs-4)<2) return false;
-    if (vm->long_mode&&le32(opt+28)) return false;
     vm->base=le32(opt+(vm->long_mode?24:28));
+    if (vm->long_mode) vm->base|=(uint64_t)le32(opt+28)<<32;
     uint32_t entry=le32(opt+16);
-    if (vm->base>UINT32_MAX-ARENA||entry>=STACK) return false;
+    if (vm->base>(vm->long_mode?UINT64_MAX:UINT32_MAX)-ARENA||entry>=STACK) return false;
     for (unsigned i=0;i<count;++i) {
         const uint8_t *p=opt+optsize+i*40;
         uint32_t va=le32(p+12), len=le32(p+16), off=le32(p+20);
@@ -116,61 +127,123 @@ static bool pe_load(const struct file *f,struct vm *vm) {
     vm->ip=vm->base+entry;
     return vm->code_end && pe_imports(vm,le32(opt+dirs+8),le32(opt+dirs+12));
 }
-static bool stack_value(struct vm *vm,uint32_t *value) {
-    uint8_t *p=memory(vm,vm->r[SP],4);
+static void put_u32(uint8_t *where,uint32_t value) {
+    for (unsigned i=0;i<4;++i) where[i]=(uint8_t)(value>>(8*i));
+}
+static bool win_argument(struct vm *vm,unsigned index,uint64_t *arg) {
+    const unsigned registers[]={CX,DX,8,9};
+    if (vm->long_mode&&index<4) { *arg=vm->r[registers[index]]; return true; }
+    unsigned stride=vm->long_mode?8:4;
+    const uint8_t *p=memory(vm,vm->r[SP]+index*stride,stride);
     if (!p) return false;
-    *value=le32(p);
+    *arg=le32(p);
+    if (vm->long_mode) *arg|=(uint64_t)le32(p+4)<<32;
     return true;
 }
 static void status(uint32_t code) {
-    print("Cikis kodu: "); number(code); print("\n");
+    print(tr("Cikis kodu: ","Exit code: ")); number(code); print("\n");
+}
+enum call_result { CALL_FAIL, CALL_CONTINUE, CALL_EXIT };
+static enum call_result windows_call(struct vm *vm,uint64_t address) {
+    unsigned fn=0;
+    while (fn<WIN_IMPORTS&&(!vm->iat[fn]||address!=vm->iat[fn])) ++fn;
+    if (fn==WIN_IMPORTS) return CALL_FAIL;
+    if (fn==WIN_ERROR) { vm->r[AX]=vm->last_error; return CALL_CONTINUE; }
+    uint64_t first;
+    if (!win_argument(vm,0,&first)) return CALL_FAIL;
+    if (fn==WIN_EXIT) { status((uint32_t)first); return CALL_EXIT; }
+    if (fn==WIN_HANDLE) {
+        uint32_t id=(uint32_t)first;
+        vm->last_error=(id==(uint32_t)-11||id==(uint32_t)-12)?0:6;
+        vm->r[AX]=vm->last_error?UINT64_MAX:(id==(uint32_t)-11?1:2);
+        if (!vm->long_mode) vm->r[SP]+=4;
+        return CALL_CONTINUE;
+    }
+    if (fn==WIN_WRITE) {
+        uint64_t buffer, count, written, overlap;
+        if (!win_argument(vm,1,&buffer)||!win_argument(vm,2,&count)||
+            !win_argument(vm,3,&written)||!win_argument(vm,4,&overlap)) return CALL_FAIL;
+        uint32_t len=(uint32_t)count;
+        const uint8_t *data=len<=4096?memory(vm,buffer,len):NULL;
+        uint8_t *result=written?memory(vm,written,4):NULL;
+        vm->last_error=(first!=1&&first!=2)?6:(!data||overlap||(written&&!result)?87:0);
+        vm->r[AX]=vm->last_error==0;
+        if (!vm->long_mode) vm->r[SP]+=20;
+        if (result) put_u32(result,vm->last_error?0:len);
+        if (!vm->last_error) printn(data,len);
+        return CALL_CONTINUE;
+    }
+    const uint8_t *str=memory(vm,first,1);
+    if (!str) return CALL_FAIL;
+    size_t len=0, max=(size_t)(arena+ARENA-str);
+    if (max>4096) max=4096;
+    while (len<max&&str[len]) ++len;
+    if (len==max) return CALL_FAIL;
+    printn(str,len); print("\n");
+    vm->r[AX]=(uint32_t)len+1;
+    return CALL_CONTINUE;
 }
 static bool interpret(struct vm *vm) {
-    uint32_t *r=vm->r;
+    uint64_t *r=vm->r;
     r[SP]=vm->base+ARENA-16;
     for (unsigned fuel=0;fuel<10000;++fuel) {
         uint32_t op,arg;
         if (!fetch(vm,1,&op)) break;
+        unsigned rex=0;
+        if (vm->long_mode&&op>=0x40&&op<=0x4f) {
+            rex=op&15;
+            if (!fetch(vm,1,&op)) break;
+        }
         if (op>=0xb8&&op<=0xbf) {
-            if (!fetch(vm,4,&r[op-0xb8])) break;
-        } else if (op==0x31) {
+            if (!fetch(vm,4,&arg)) break;
+            uint64_t value=arg;
+            if (rex&8) {
+                if (!fetch(vm,4,&arg)) break;
+                value|=(uint64_t)arg<<32;
+            }
+            r[op-0xb8+((rex&1)?8:0)]=value;
+        } else if (op==0x31||op==0x89) {
             if (!fetch(vm,1,&arg)||arg<0xc0) break;
-            r[arg&7]^=r[(arg>>3)&7];
-        } else if (op==0x68||op==0x6a) {
-            if (vm->long_mode||!fetch(vm,op==0x68?4:1,&arg)) break;
-            if (op==0x6a) arg=(uint32_t)(int32_t)(int8_t)arg;
+            unsigned dst=(arg&7)+((rex&1)?8:0), src=((arg>>3)&7)+((rex&4)?8:0);
+            uint64_t value=op==0x31?r[dst]^r[src]:r[src];
+            r[dst]=rex&8?value:(uint32_t)value;
+        } else if (op==0x8d&&vm->long_mode) {
+            if (!fetch(vm,1,&arg)||(arg&0xc7)!=5||(rex&1)) break;
+            unsigned dst=((arg>>3)&7)+((rex&4)?8:0);
+            if (!fetch(vm,4,&arg)) break;
+            uint64_t addr=vm->ip+(int32_t)arg;
+            r[dst]=rex&8?addr:(uint32_t)addr;
+        } else if (op==0x68||op==0x6a||(op>=0x50&&op<=0x57)) {
+            if (vm->long_mode) break;
+            if (op>=0x50&&op<=0x57) arg=(uint32_t)r[op-0x50];
+            else {
+                if (!fetch(vm,op==0x68?4:1,&arg)) break;
+                if (op==0x6a) arg=(uint32_t)(int32_t)(int8_t)arg;
+            }
             r[SP]-=4;
             uint8_t *p=memory(vm,r[SP],4);
             if (!p) break;
-            for (unsigned i=0;i<4;++i) p[i]=(uint8_t)(arg>>(i*8));
-        } else if (op==0xff && vm->windows) {
-            if (!fetch(vm,1,&arg)||arg!=0x15||!fetch(vm,4,&arg)) break;
-            if (vm->long_mode) arg+=vm->ip;
-            uint32_t param;
-            if (vm->long_mode) param=r[CX];
-            else if (!stack_value(vm,&param)) break;
-            if (arg==vm->exit_iat) { status(param); return true; }
-            if (arg!=vm->puts_iat||!vm->puts_iat) break;
-            uint8_t *str=memory(vm,param,1);
-            if (!str) break;
-            size_t len=0, max=(size_t)(arena+ARENA-str);
-            if (max>4096) max=4096;
-            while (len<max&&str[len]) ++len;
-            if (len==max) break;
-            printn(str,len); print("\n"); r[AX]=(uint32_t)len+1;
-        } else if (op==0x83 || (vm->long_mode&&op==0x48)) {
-            if (op==0x48&&(!fetch(vm,1,&op)||op!=0x83)) break;
-            if (!fetch(vm,1,&arg)||(arg!=0xc4&&arg!=0xec)) break;
+            put_u32(p,arg);
+        } else if (op==0xff&&vm->windows) {
+            if (rex||!fetch(vm,1,&arg)||arg!=0x15||!fetch(vm,4,&arg)) break;
+            uint64_t address=vm->long_mode?vm->ip+(int32_t)arg:arg;
+            enum call_result result=windows_call(vm,address);
+            if (result==CALL_EXIT) return true;
+            if (result==CALL_FAIL) break;
+        } else if (op==0x83) {
+            if ((rex&7)||!fetch(vm,1,&arg)||(arg!=0xc4&&arg!=0xec)) break;
             uint32_t delta;
             if (!fetch(vm,1,&delta)||delta>127) break;
-            if (arg==0xc4) r[SP]+=delta; else r[SP]-=delta;
+            uint64_t sp=arg==0xc4?r[SP]+delta:r[SP]-delta;
+            r[SP]=rex&8?sp:(uint32_t)sp;
         } else if (!vm->windows && op==(vm->long_mode?0x0f:0xcd)) {
             if (!fetch(vm,1,&arg)||arg!=(vm->long_mode?0x05:0x80)) break;
             if (r[AX]==(vm->long_mode?60:1)) { status(r[vm->long_mode?DI:BX]); return true; }
             if (r[AX]!=(vm->long_mode?1:4)) { r[AX]=(uint32_t)-38; continue; }
-            uint32_t fd=r[vm->long_mode?DI:BX], ptr=r[vm->long_mode?SI:CX], len=r[DX];
+            uint64_t fd=r[vm->long_mode?DI:BX], ptr=r[vm->long_mode?SI:CX], len=r[DX];
+            if (len>4096||(fd!=1&&fd!=2)) break;
             const uint8_t *p=memory(vm,ptr,len);
-            if (!p||len>4096||(fd!=1&&fd!=2)) break;
+            if (!p) break;
             printn(p,len);
             r[AX]=len;
         } else if (op!=0x90) break;
@@ -178,12 +251,12 @@ static bool interpret(struct vm *vm) {
     return false;
 }
 void execute(const struct file *file) {
-    if (!file) { print("Program bulunamadi.\n"); return; }
+    if (!file) { print(tr("Program bulunamadi.\n","Program not found.\n")); return; }
     memset(arena,0,sizeof(arena));
     struct vm vm={0};
     bool valid=false;
     if (file->size>=16&&!memcmp(file->data,"\x7f" "ELF",4)) valid=elf_load(file,&vm);
     else if (file->size>=2&&!memcmp(file->data,"MZ",2)) valid=pe_load(file,&vm);
-    if (!valid) print("Desteklenmeyen veya gecersiz ELF/PE.\n");
-    else if (!interpret(&vm)) print("Program durdu: komut veya bellek erisimi desteklenmiyor.\n");
+    if (!valid) print(tr("Desteklenmeyen veya gecersiz ELF/PE.\n","Unsupported or invalid ELF/PE file.\n"));
+    else if (!interpret(&vm)) print(tr("Program durdu: komut veya bellek erisimi desteklenmiyor.\n","Program stopped: unsupported instruction or memory access.\n"));
 }
