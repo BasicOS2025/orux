@@ -14,9 +14,8 @@ for name, path, size, width, height, baseline in (
 ):
     font = ImageFont.truetype(path, size)
     with (output / (name + ".glyph")).open("wb") as f:
-        for code in range(32, 127):
+        for char in "".join(map(chr, range(32, 127))) + "ÇÖÜçöüĞğİıŞş·â":
             glyph = Image.new("L", (width, height))
-            char = chr(code)
             advance = width if name == "mono" else max(1, round(font.getlength(char)))
             ImageDraw.Draw(glyph).text((0, baseline), char, font=font, fill=255, anchor="ls")
             f.write(bytes([advance]))

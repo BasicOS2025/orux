@@ -29,7 +29,7 @@ make run
 | `rng` | VirtIO RNG aygıtından 16 rastgele bayt oku |
 | `web file:orxan.html`, `web http://10.0.2.2:8000/` | Yerel belge veya HTTP sayfası aç. İkinci adres için QEMU ana makinesinde 8000 portunda HTTP sunucusu gerekir. |
 
-Orxan Web'in adresini Tab ile ya da kutuya tıklayarak temizleyin ve Enter ile açın. Oklar veya Page Up/Page Down sayfayı kaydırır. GRUB seri konsolu ve terminal COM1 üzerinden kullanılabilir. Masaüstü fare ve standart QWERTY PS/2 klavye girişini destekler.
+Üst çubuktaki Uygulamalar menüsü ve yüzen Dock, dört yerleşik uygulamayı açar. Pencerenin sağ üstündeki düğmeler pencereyi küçültür, genişletir veya kapatır. Orxan Web'in adresini Tab ile ya da kutuya tıklayarak temizleyin ve Enter veya Git ile açın. Oklar veya Page Up/Page Down sayfayı kaydırır. GRUB seri konsolu ve terminal COM1 üzerinden kullanılabilir. Masaüstü fare ve standart QWERTY PS/2 klavye girişini destekler.
 
 ## Uyumluluk kapsamı
 

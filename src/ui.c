@@ -2,7 +2,7 @@
 #include "os.h"
 
 enum { WIDTH=1024, HEIGHT=768, ROWS=22, COLUMNS=82 };
-enum { INK=0xe5f1f3, MUTED=0xa7c0c7, ACCENT=0x9ee3cf, PANEL=0x122d38 };
+enum { INK=0xe5f1f3, MUTED=0xa7c0c7, ACCENT=0x9ee3cf, DARK=0x1c343e, SECONDARY=0x4d656d };
 struct font { const uint8_t *data; int width,height; };
 extern const uint8_t _binary_small_glyph_start[], _binary_mono_glyph_start[], _binary_title_glyph_start[];
 extern const uint8_t _binary_coast_rgb_start[], _binary_coast_rgb_end[];
@@ -17,6 +17,7 @@ static int mouse_x=732, mouse_y=499;
 static bool mouse_down, dirty=true, pointer_visible;
 static char address[192]="orxan:start", page[32768];
 static unsigned web_line;
+static bool page_heading;
 
 static uint32_t blend(uint32_t base,uint32_t color,unsigned a) {
     uint32_t rb=((base&0xff00ff)*(255-a)+(color&0xff00ff)*a)>>8;
@@ -32,18 +33,29 @@ static void box(int x,int y,int w,int h,uint32_t color,unsigned alpha) {
         }
     }
 }
-static const uint8_t *get_glyph(struct font font,unsigned c) {
-    if (c<32||c>126) c='?';
-    return font.data+(c-32)*(1+font.width*font.height);
+static const uint8_t *get_glyph(struct font font,const char **text) {
+    static const uint16_t extras[]={0x00c7,0x00d6,0x00dc,0x00e7,0x00f6,0x00fc,
+                                    0x011e,0x011f,0x0130,0x0131,0x015e,0x015f,0x00b7,0x00e2};
+    unsigned c=(uint8_t)*(*text)++;
+    unsigned index=c>=32&&c<=126?c-32:'?'-32;
+    if (c>=0xc2&&c<=0xdf&&((uint8_t)**text&0xc0)==0x80) {
+        c=((c&0x1f)<<6)|((uint8_t)*(*text)++&0x3f);
+        for (unsigned i=0;i<sizeof(extras)/sizeof(*extras);++i)
+            if (c==extras[i]) { index=95+i; break; }
+    } else if (c>=0xe0&&c<=0xf4) {
+        unsigned tails=c<0xf0?2:3;
+        while (tails--&&((uint8_t)**text&0xc0)==0x80) ++*text;
+    }
+    return font.data+index*(1+font.width*font.height);
 }
 static int text_width(const char *s,struct font font) {
     int width=0;
-    while (*s) width+=*get_glyph(font,(uint8_t)*s++);
+    while (*s) width+=*get_glyph(font,&s);
     return width;
 }
 static void paint_text(int x,int y,const char *s,struct font font,uint32_t color) {
     while (*s && x<WIDTH) {
-        const uint8_t *glyph=get_glyph(font,(uint8_t)*s++);
+        const uint8_t *glyph=get_glyph(font,&s);
         unsigned advance=*glyph++;
         for (int row=0;row<font.height&&y+row<HEIGHT;++row)
             for (int col=0;col<font.width;++col) {
@@ -81,141 +93,326 @@ static void wallpaper(void) {
         canvas[y*WIDTH+x]=pixel;
     }
 }
+static const char *const sample_files[]={"hello.deb","hello32.exe","hello64.exe","orxan.html"};
+static const char *const file_types[]={"Debian paketi","Windows · 32 bit","Windows · 64 bit","HTML belgesi"};
+static const char *const names[]={"Masaüstü","Terminal","Orxan Web","Dosyalar","Sistem"};
+
+enum { BAR_H=30, DOCK_X=344, DOCK_Y=682, DOCK_W=336, DOCK_H=68, DOCK_STEP=74,
+       FILE_TOP=125, FILE_STEP=54 };
+struct area { int x,y,w,h; };
+static const struct area launcher={144,2,108,26};
+static const struct area menu_panel={144,36,187,156};
+static bool menu_open, expanded[SETTINGS+1];
+static unsigned clock_divider;
+static struct { unsigned year, month, day, hour, minute; } clock;
+
+static bool contains(struct area area,int x,int y) {
+    return x>=area.x&&y>=area.y&&x<area.x+area.w&&y<area.y+area.h;
+}
+static bool hovered(struct area area) {
+    return pointer_visible&&contains(area,mouse_x,mouse_y);
+}
+static struct area window_area(void) {
+    return expanded[current] ? (struct area){22,46,980,622} : (struct area){105,62,814,596};
+}
+static struct area dock_item(enum app app) {
+    return (struct area){DOCK_X+20+(app-1)*DOCK_STEP,DOCK_Y+6,DOCK_STEP,57};
+}
+static struct area control(struct area window,int item) {
+    return (struct area){window.x+window.w-135+item*42,window.y+7,36,30};
+}
+static struct area menu_row(enum app app) {
+    return (struct area){menu_panel.x+6,menu_panel.y+6+(app-1)*36,menu_panel.w-12,36};
+}
+static struct area file_row(struct area window,unsigned i) {
+    return (struct area){window.x+25,window.y+FILE_TOP+(int)i*FILE_STEP,window.w-50,FILE_STEP};
+}
+static void rounded(struct area area,int radius,uint32_t color,unsigned alpha) {
+    int rr=radius*radius;
+    for (int row=0;row<area.h;++row) {
+        int from_edge=row<area.h-1-row?row:area.h-1-row;
+        int inset=0;
+        if (from_edge<radius) {
+            int dy=radius-from_edge-1;
+            while ((radius-inset-1)*(radius-inset-1)+dy*dy>=rr) ++inset;
+        }
+        box(area.x+inset,area.y+row,area.w-2*inset,1,color,alpha);
+    }
+}
+static void surface(struct area area,int radius,uint32_t color,unsigned alpha) {
+    rounded(area,radius,0xf4fbfd,170);
+    rounded((struct area){area.x+1,area.y+1,area.w-2,area.h-2},radius-1,color,alpha);
+}
+static void centered(struct area area,int y,const char *s,struct font font,uint32_t color) {
+    paint_text(area.x+(area.w-text_width(s,font))/2,y,s,font,color);
+}
+static void line(int x,int y,int dx,int dy,uint32_t color) {
+    int len=dx<0?-dx:dx, rise=dy<0?-dy:dy;
+    if (rise>len) len=rise;
+    if (!len) return;
+    for (int i=0;i<=len;++i) box(x+dx*i/len,y+dy*i/len,2,2,color,255);
+}
+static void brand(int x,int y,uint32_t color) {
+    line(x,y+6,8,-6,color); line(x+8,y,8,6,color);
+    line(x,y+6,8,7,color); line(x+8,y+13,8,-7,color);
+    line(x+8,y+13,0,-6,color);
+}
 static void symbol(int x,int y,enum app app,uint32_t color) {
     if (app==TERMINAL) {
-        paint_text(x+3,y+3,">_",mono,color);
+        line(x+6,y+5,6,6,color); line(x+12,y+11,-6,6,color);
+        box(x+15,y+17,8,2,color,255);
     } else if (app==BROWSER) {
-        box(x+3,y+4,22,1,color,255); box(x+3,y+21,22,1,color,255);
-        box(x+3,y+4,1,18,color,255); box(x+24,y+4,1,18,color,255);
-        box(x+3,y+11,22,1,color,255);
+        rounded((struct area){x+4,y+3,20,20},10,color,255);
+        rounded((struct area){x+6,y+5,16,16},8,0x2b6371,255);
+        line(x+10,y+16,7,-7,color);
+        box(x+17,y+8,3,3,color,255);
     } else if (app==FILES) {
-        box(x+3,y+7,9,3,color,255); box(x+3,y+10,22,1,color,255);
-        box(x+3,y+10,1,12,color,255); box(x+24,y+10,1,12,color,255); box(x+3,y+21,22,1,color,255);
+        rounded((struct area){x+3,y+5,14,8},3,color,255);
+        rounded((struct area){x+3,y+9,22,13},3,color,255);
+        box(x+7,y+13,14,1,0x40667e,255);
     } else {
-        for (int r=0;r<3;++r) {
-            box(x+3,y+5+7*r,22,1,color,255);
-            box(x+7+6*(r%2),y+3+7*r,3,5,color,255);
+        for (int row=0;row<3;++row) {
+            int shift=row%2?15:7;
+            box(x+4,y+5+7*row,20,1,color,255);
+            rounded((struct area){x+shift,y+3+7*row,5,5},2,color,255);
         }
     }
 }
-static const char *const sample_files[]={"hello.deb","hello32.exe","hello64.exe","orxan.html"};
-static const char *const names[]={"Masaustu","Terminal","Orxan Web","Dosyalar","Sistem"};
-
 static unsigned rtc(unsigned reg) {
     outb(0x70,(uint8_t)reg);
     return inb(0x71);
 }
-static void calendar(char *date) {
-    unsigned year=rtc(9), month=rtc(8), day=rtc(7);
-    if (!(rtc(0x0b)&4)) {
-        year=(year>>4)*10+(year&15);
-        month=(month>>4)*10+(month&15);
-        day=(day>>4)*10+(day&15);
-    }
-    strcopy(date,"2000-00-00",11);
-    date[2]=(char)('0'+year/10%10); date[3]=(char)('0'+year%10);
-    date[5]=(char)('0'+month/10%10); date[6]=(char)('0'+month%10);
-    date[8]=(char)('0'+day/10%10); date[9]=(char)('0'+day%10);
+static unsigned rtc_number(unsigned value,bool binary) {
+    return binary?value:(value>>4)*10+(value&15);
 }
-static void desktop(void) {
-    box(0,0,WIDTH,45,0x102731,224);
-    box(27,16,13,13,ACCENT,255);
-    box(30,19,7,7,0x102731,255);
-    paint_text(51,16,"OrxanOS",small,INK);
-    paint_text(829,16,"ORUX",small,MUTED);
-    paint_text(893,16,arch_name(),small,INK);
-    if (current==DESKTOP) {
-        box(32,77,265,107,PANEL,222);
-        box(32,77,265,2,ACCENT,255);
-        char date[11];
-        calendar(date);
-        paint_text(49,95,"TAKVIM  /  UTC",small,ACCENT);
-        paint_text(47,121,date,title,INK);
-        box(32,197,265,63,PANEL,222);
-        paint_text(49,211,"ORUX CEKIRDEGI",small,INK);
-        paint_text(49,232,"F1 Terminal / F2 Web",small,MUTED);
-    }
-    box(306,677,412,67,0x101f28,231);
-    box(306,677,412,1,0x70979c,255);
-    for (enum app a=TERMINAL;a<=SETTINGS;++a) {
-        int x=313+(a-1)*101;
-        if (a==current) box(x,681,95,57,0x31545b,255);
-        symbol(x+32,687,a,a==current?ACCENT:INK);
-        paint_text(x+(95-text_width(names[a],small))/2,719,names[a],small,INK);
-    }
+static bool read_clock(void) {
+    if (rtc(0x0a)&0x80) return false;
+    unsigned status=rtc(0x0b), minute=rtc(2), hour=rtc(4);
+    unsigned day=rtc(7), month=rtc(8), year=rtc(9);
+    if ((rtc(0x0a)&0x80)||rtc(2)!=minute) return false;
+    bool binary=status&4;
+    unsigned hours=rtc_number(hour&0x7f,binary);
+    if (!(status&2)) hours=hours%12+((hour&0x80)?12:0);
+    unsigned minutes=rtc_number(minute,binary), months=rtc_number(month,binary);
+    unsigned days=rtc_number(day,binary);
+    if (minutes>=60||hours>=24||months<1||months>12||days<1||days>31) return false;
+    unsigned years=2000+rtc_number(year,binary);
+    bool changed=clock.minute!=minutes||clock.hour!=hours||clock.day!=days||
+                 clock.month!=months||clock.year!=years;
+    clock.minute=minutes; clock.hour=hours; clock.day=days; clock.month=months;
+    clock.year=years;
+    return changed;
 }
-static void chrome(void) {
-    box(123,75,778,574,0x040d12,100);
-    box(116,68,778,574,0x112630,255);
-    box(116,68,778,43,0x23404a,255);
-    symbol(130,76,current,ACCENT);
-    paint_text(170,83,names[current],small,INK);
-    box(848,78,28,22,0x36545e,255);
-    paint_text(858,82,"x",small,INK);
+static void two_digits(char *out,unsigned value) {
+    out[0]=(char)('0'+value/10%10); out[1]=(char)('0'+value%10);
 }
-static void web_view(void) {
-    box(135,123,740,31,0x1e3b47,255);
-    paint_text(145,133,">",small,ACCENT);
-    size_t address_len=strlen(address);
-    paint_text(164,132,address+(address_len>76?address_len-76:0),mono,INK);
-    box(135,167,740,454,0xf1f3ed,255);
-    unsigned row=0, shown=0;
-    char line[79];
-    size_t pos=0;
-    for (size_t i=0; page[i] && shown<21; ++i) {
-        if (page[i]!='\n') line[pos++]=page[i];
-        if (page[i]=='\n'||pos==78||!page[i+1]) {
-            line[pos]=0;
-            if (row++>=web_line) {
-                paint_text(151,186+(int)shown*20,line,small,0x203a42);
-                ++shown;
-            }
-            pos=0;
+static void menu_bar(void) {
+    box(0,0,WIDTH,BAR_H,0x152b35,225);
+    box(0,BAR_H-1,WIDTH,1,0xbfcdd1,75);
+    if (hovered((struct area){9,2,128,26}))
+        rounded((struct area){9,2,128,26},6,0x506c76,145);
+    brand(20,8,0xb2e3dd);
+    paint_text(48,7,"OrxanOS",small,INK);
+    if (menu_open||hovered(launcher)) rounded(launcher,6,0x506c76,175);
+    paint_text(157,7,"Uygulamalar",small,INK);
+    if (current!=DESKTOP) paint_text(270,7,names[current],small,MUTED);
+    char time[]="--:--";
+    if (clock.day) {
+        two_digits(time,clock.hour);
+        two_digits(time+3,clock.minute);
+    }
+    paint_text(860,7,arch_name(),small,MUTED);
+    box(930,9,1,13,0xbfcdd1,110);
+    paint_text(950,7,time,mono,INK);
+}
+static void widgets(void) {
+    static const char *const months[]={"Ocak","Şubat","Mart","Nisan","Mayıs","Haziran",
+                                      "Temmuz","Ağustos","Eylül","Ekim","Kasım","Aralık"};
+    struct area date={36,62,154,132}, system={204,62,202,132};
+    surface(date,16,0x182e3a,232);
+    surface(system,16,0x182e3a,232);
+    paint_text(date.x+15,date.y+14,"TAKVİM",small,ACCENT);
+    char value[12];
+    integer(value,clock.day);
+    paint_text(date.x+14,date.y+39,clock.day?value:"--",title,INK);
+    if (clock.month) paint_text(date.x+15,date.y+86,months[clock.month-1],small,INK);
+    integer(value,clock.year);
+    paint_text(date.x+15,date.y+105,clock.year?value:"----",small,MUTED);
+    paint_text(system.x+15,system.y+14,"BELLEK",small,ACCENT);
+    integer(value,available_mib());
+    paint_text(system.x+14,system.y+39,value,title,INK);
+    paint_text(system.x+20+text_width(value,title),system.y+58,"MiB",small,INK);
+    paint_text(system.x+15,system.y+86,"Kullanılabilir RAM",small,INK);
+    paint_text(system.x+15,system.y+105,"Çekirdek",small,MUTED);
+    integer(value,resident_kib()/1024);
+    paint_text(system.x+75,system.y+105,value,small,MUTED);
+    paint_text(system.x+79+text_width(value,small),system.y+105,"MiB",small,MUTED);
+}
+static void dock(void) {
+    static const uint32_t colors[]={0,0x344754,0x347984,0x557c93,0x775840};
+    rounded((struct area){DOCK_X,DOCK_Y+5,DOCK_W,DOCK_H},22,0x051317,105);
+    surface((struct area){DOCK_X,DOCK_Y,DOCK_W,DOCK_H},22,0x283c43,197);
+    for (enum app app=TERMINAL;app<=SETTINGS;++app) {
+        struct area item=dock_item(app);
+        bool over=hovered(item);
+        int x=item.x+(item.w-43)/2, y=item.y+(over?0:3);
+        surface((struct area){x,y,43,43},12,colors[app],255);
+        symbol(x+7,y+7,app,0xf2f7f6);
+        if (current==app)
+            rounded((struct area){item.x+(item.w-12)/2,DOCK_Y+58,12,3},1,0xb2e3dd,255);
+        if (over) {
+            int width=text_width(names[app],small)+22;
+            struct area tip={item.x+(item.w-width)/2,DOCK_Y-35,width,27};
+            rounded(tip,7,0x142c35,245);
+            centered(tip,tip.y+5,names[app],small,INK);
         }
     }
 }
-static void file_view(void) {
-    paint_text(141,133,"CD DOSYALARI",small,ACCENT);
-    for (unsigned i=0;i<sizeof(sample_files)/sizeof(*sample_files);++i) {
-        int y=167+(int)i*32;
-        box(137,y,380,28,0x1e3b47,255);
-        paint_text(149,y+6,sample_files[i],mono,INK);
+static void app_menu(void) {
+    surface(menu_panel,12,0x1c3641,249);
+    for (enum app app=TERMINAL;app<=SETTINGS;++app) {
+        struct area row=menu_row(app);
+        if (hovered(row)||app==current) rounded(row,6,0x3d5861,255);
+        paint_text(row.x+11,row.y+9,names[app],small,INK);
+        char key[]={'F',(char)('0'+app),0};
+        paint_text(row.x+row.w-26,row.y+9,key,small,MUTED);
     }
-    paint_text(141,327,"Terminalde tum dosyalar icin ls yazin.",small,MUTED);
 }
-static void system_view(void) {
-    char value[12];
-    paint_text(141,134,"OrxanOS 0.1",title,INK);
-    paint_text(143,191,"Cekirdek",small,MUTED);
-    paint_text(350,191,"Orux",mono,ACCENT);
-    paint_text(143,225,"Mimari",small,MUTED);
-    paint_text(350,225,arch_name(),mono,INK);
-    paint_text(143,259,"Kullanilabilir RAM (MiB)",small,MUTED);
-    integer(value,available_mib());
-    paint_text(350,259,value,mono,INK);
-    paint_text(143,293,"Cekirdek + moduller (KiB)",small,MUTED);
-    integer(value,resident_kib());
-    paint_text(395,293,value,mono,INK);
-    paint_text(143,352,"Oturum gecici bellekte calisir.",small,MUTED);
+static void chrome(struct area window) {
+    rounded((struct area){window.x+3,window.y+6,window.w,window.h},17,0x080f15,116);
+    surface(window,17,0xf3f5f4,255);
+    rounded((struct area){window.x+1,window.y+1,window.w-2,48},16,0xe4eaeb,255);
+    box(window.x+1,window.y+31,window.w-2,18,0xe4eaeb,255);
+    box(window.x+1,window.y+48,window.w-2,1,0xc8d4d6,255);
+    if (current==TERMINAL) {
+        rounded((struct area){window.x+1,window.y+42,window.w-2,window.h-43},15,0x142833,255);
+        box(window.x+1,window.y+49,window.w-2,16,0x142833,255);
+        box(window.x+1,window.y+42,window.w-2,6,0xe4eaeb,255);
+    }
+    centered(window,window.y+15,names[current],small,DARK);
+    for (int i=0;i<3;++i) {
+        struct area r=control(window,i);
+        bool over=hovered(r);
+        uint32_t ink=i==2&&over?0x8b342b:DARK;
+        if (over) rounded(r,7,i==2?0xf2d9d4:0xd3dfe1,255);
+        int x=r.x+13, y=r.y+10;
+        if (i==0) box(x,y+5,10,1,ink,255);
+        else if (i==1) {
+            box(x,y,10,1,ink,255); box(x,y+8,10,1,ink,255);
+            box(x,y,1,9,ink,255); box(x+9,y,1,9,ink,255);
+        } else {
+            line(x+1,y,7,7,ink); line(x+8,y,-7,7,ink);
+        }
+    }
+}
+static struct area browser_action(struct area window,int item) {
+    if (item==0) return (struct area){window.x+20,window.y+62,60,33};
+    if (item==1) return (struct area){window.x+88,window.y+62,window.w-171,33};
+    return (struct area){window.x+window.w-75,window.y+62,55,33};
+}
+enum { WEB_ROWS=21, WEB_ROW_BYTES=512 };
+static const char *browser_row(const char *start,char *out,int width) {
+    const char *end=start;
+    int used=0;
+    while (*end&&*end!='\n') {
+        const char *next=end;
+        int advance=*get_glyph(small,&next);
+        if (used+advance>width||next-start>=WEB_ROW_BYTES) break;
+        used+=advance;
+        end=next;
+    }
+    if (out) {
+        size_t length=(size_t)(end-start);
+        memcpy(out,start,length);
+        out[length]=0;
+    }
+    return *end=='\n'?end+1:end;
+}
+static void web_view(struct area window) {
+    struct area home=browser_action(window,0), url=browser_action(window,1), go=browser_action(window,2);
+    rounded(home,7,hovered(home)?0xd9e5e6:0xe8eeee,255);
+    centered(home,home.y+7,"Başlangıç",small,DARK);
+    rounded(url,7,0xd9e1e1,255);
+    rounded((struct area){url.x+1,url.y+1,url.w-2,url.h-2},6,0xffffff,255);
+    size_t address_len=strlen(address), columns=(unsigned)(url.w-24)/9;
+    paint_text(url.x+12,url.y+7,address+(address_len>columns?address_len-columns:0),mono,DARK);
+    rounded(go,7,hovered(go)?0x396c78:0x275461,255);
+    centered(go,go.y+7,"Git",small,INK);
+    box(window.x+20,window.y+108,window.w-40,1,0xd0dadc,255);
+    unsigned row=0, shown=0;
+    int y=window.y+129;
+    char line[WEB_ROW_BYTES];
+    for (const char *rest=page; *rest&&shown<WEB_ROWS; ++row) {
+        rest=browser_row(rest,line,window.w-68);
+        if (row<web_line) continue;
+        bool heading=page_heading&&row==0&&text_width(line,title)<window.w-68;
+        paint_text(window.x+34,y,line,heading?title:small,DARK);
+        y+=heading?48:20;
+        ++shown;
+    }
+}
+static void file_view(struct area window) {
+    paint_text(window.x+28,window.y+68,"Canlı CD",title,DARK);
+    paint_text(window.x+47,window.y+102,"Dosya adı",small,SECONDARY);
+    paint_text(window.x+window.w-205,window.y+102,"Tür",small,SECONDARY);
+    for (unsigned i=0;i<sizeof(sample_files)/sizeof(*sample_files);++i) {
+        struct area row=file_row(window,i);
+        if (hovered(row)) rounded(row,7,0xe4ecec,255);
+        box(row.x,row.y,row.w,1,0xd3dddd,255);
+        paint_text(row.x+22,row.y+17,sample_files[i],mono,DARK);
+        paint_text(window.x+window.w-205,row.y+17,file_types[i],small,SECONDARY);
+    }
+}
+static void system_view(struct area window) {
+    static const char *const labels[]={"Çekirdek","Mimari","Kullanılabilir RAM (MiB)","Çekirdek ve modüller (KiB)"};
+    char ram[12], footprint[12];
+    integer(ram,available_mib()); integer(footprint,resident_kib());
+    const char *const values[]={"Orux",arch_name(),ram,footprint};
+    paint_text(window.x+28,window.y+70,"OrxanOS 0.1",title,DARK);
+    for (int i=0;i<4;++i) {
+        int y=window.y+138+i*47;
+        box(window.x+29,y,window.w-58,1,0xd3dddd,255);
+        paint_text(window.x+31,y+12,labels[i],small,SECONDARY);
+        paint_text(window.x+window.w-32-text_width(values[i],mono),y+12,values[i],mono,DARK);
+    }
+    paint_text(window.x+30,window.y+347,"Oturum geçici bellekte çalışır.",small,SECONDARY);
 }
 void ui_draw(void) {
-    if (!dirty||!fb.base) return;
-    dirty=false;
-    wallpaper(); desktop();
-    if (current!=DESKTOP) chrome();
-    if (current==TERMINAL) {
-        for (unsigned row=0;row<ROWS;++row)
-            paint_text(140,129+(int)row*22,terminal[row],mono,row==index_row?ACCENT:INK);
-        box(140+(int)index_col*9,143+(int)index_row*22,7,2,ACCENT,255);
+    if (!fb.base) return;
+    if (++clock_divider>=150000) {
+        clock_divider=0;
+        if (read_clock()) dirty=true;
     }
-    if (current==BROWSER) web_view();
-    if (current==FILES) file_view();
-    if (current==SETTINGS) system_view();
-    if (pointer_visible) {
-        for (int i=0;i<13;++i) {
-            box(mouse_x,mouse_y+i,i/2+1,1,0x152933,255);
-            if (i>1) box(mouse_x+1,mouse_y+i,i/2,1,INK,255);
+    if (!dirty) return;
+    dirty=false;
+    wallpaper();
+    if (current==DESKTOP) widgets();
+    if (current!=DESKTOP) {
+        struct area window=window_area();
+        chrome(window);
+        if (current==TERMINAL) {
+            for (unsigned row=0;row<ROWS;++row)
+                paint_text(window.x+25,window.y+67+(int)row*22,terminal[row],mono,row==index_row?ACCENT:INK);
+            box(window.x+25+(int)index_col*9,window.y+82+(int)index_row*22,7,2,ACCENT,255);
         }
+        if (current==BROWSER) web_view(window);
+        if (current==FILES) file_view(window);
+        if (current==SETTINGS) system_view(window);
+    }
+    menu_bar();
+    dock();
+    if (menu_open) app_menu();
+    if (pointer_visible) {
+        static const char *const cursor[]={
+            "#","##","#o#","#oo#","#ooo#","#oooo#","#ooooo#","#oooooo#",
+            "#ooooooo#","#oooooooo#","#ooooo####","#ooo#oo#","#oo##oo#","##  #oo#",
+            "#    #oo#","     #oo#","      ##"
+        };
+        for (int row=0;row<(int)(sizeof(cursor)/sizeof(*cursor));++row)
+            for (int x=0;cursor[row][x];++x) {
+                char pixel=cursor[row][x];
+                if (pixel!=' ') box(mouse_x+x,mouse_y+row,1,1,pixel=='#'?0x132832:0xf8fafa,255);
+            }
     }
     if (fb.width==WIDTH&&fb.height==HEIGHT) {
         for (unsigned y=0;y<HEIGHT;++y) memcpy(fb.base+y*fb.pitch,canvas+y*WIDTH,WIDTH*4);
@@ -263,6 +460,7 @@ static void render_html(const char *input) {
                 if (is_tag(name,end,"head")) hidden="head";
                 else if (is_tag(name,end,"script")) hidden="script";
                 else if (is_tag(name,end,"style")) hidden="style";
+                else if (!n&&is_tag(name,end,"h1")) page_heading=true;
                 else if (*name=='/'||is_tag(name,end,"br")) {
                     if (n && page[n-1]!='\n') page[n++]='\n';
                 }
@@ -282,6 +480,7 @@ void browser_open(const char *url) {
     static char html[sizeof(page)];
     if (url!=address) strcopy(address,url,sizeof(address));
     web_line=0;
+    page_heading=false;
     const struct file *f=NULL;
     if (eq(address,"orxan:start")) f=file_find("start.html");
     if (starts(address,"file:")) f=file_find(address+5);
@@ -302,17 +501,28 @@ void browser_open(const char *url) {
 }
 void ui_show(enum app app) {
     current=app;
+    menu_open=false;
     dirty=true;
 }
+static void load_address(void) {
+    page_heading=false;
+    web_line=0;
+    strcopy(page,"Yükleniyor...",sizeof(page));
+    dirty=true;
+    ui_draw();
+    browser_open(address);
+}
 bool ui_key(char ch) {
-    if (ch==27) { ui_show(DESKTOP); return true; }
+    if (ch==27) {
+        if (menu_open) { menu_open=false; dirty=true; }
+        else ui_show(DESKTOP);
+        return true;
+    }
     if (current==FILES||current==SETTINGS) return true;
     if (current!=BROWSER) return false;
     size_t len=strlen(address);
-    if (ch=='\n') {
-        strcopy(page,"Yukleniyor...",sizeof(page)); dirty=true; ui_draw();
-        browser_open(address);
-    } else if (ch=='\b'&&len) address[len-1]=0;
+    if (ch=='\n') load_address();
+    else if (ch=='\b'&&len) address[len-1]=0;
     else if (ch=='\t') address[0]=0;
     else if (ch>=32&&len+1<sizeof(address)) { address[len]=ch; address[len+1]=0; }
     dirty=true;
@@ -321,11 +531,10 @@ bool ui_key(char ch) {
 void ui_scroll(int lines) {
     if (current!=BROWSER) return;
     int offset=(int)web_line+lines;
-    unsigned max=0, columns=0;
-    for (size_t i=0;page[i];++i) {
-        if (page[i]=='\n'||++columns==78) { ++max; columns=0; }
-    }
-    max=max>20?max-20:0;
+    unsigned max=0;
+    int width=window_area().w-68;
+    for (const char *rest=page; *rest; ++max) rest=browser_row(rest,NULL,width);
+    max=max>WEB_ROWS?max-WEB_ROWS:0;
     web_line=offset<0?0:(unsigned)offset>max?max:(unsigned)offset;
     dirty=true;
 }
@@ -348,19 +557,37 @@ void ui_mouse(int dx,int dy,bool left) {
     if (mouse_x>=WIDTH) mouse_x=WIDTH-1;
     if (mouse_y>=HEIGHT) mouse_y=HEIGHT-1;
     if (left&&!mouse_down) {
-        if (mouse_y>=681&&mouse_y<=740&&mouse_x>=313&&mouse_x<717)
-            ui_show((enum app)(1+(mouse_x-313)/101));
-        else if (current&&mouse_x>=848&&mouse_x<876&&mouse_y>=78&&mouse_y<100)
+        struct area window=window_area();
+        if (contains(launcher,mouse_x,mouse_y)) menu_open=!menu_open;
+        else if (menu_open) {
+            menu_open=false;
+            for (enum app app=TERMINAL;app<=SETTINGS;++app)
+                if (contains(menu_row(app),mouse_x,mouse_y)) { ui_show(app); break; }
+        } else if (contains((struct area){9,2,128,26},mouse_x,mouse_y)) ui_show(DESKTOP);
+        else if (mouse_y>=DOCK_Y+6&&mouse_y<DOCK_Y+63&&mouse_x>=DOCK_X+20&&mouse_x<DOCK_X+20+4*DOCK_STEP)
+            ui_show((enum app)(1+(mouse_x-DOCK_X-20)/DOCK_STEP));
+        else if (current!=DESKTOP&&contains(control(window,0),mouse_x,mouse_y)) ui_show(DESKTOP);
+        else if (current!=DESKTOP&&contains(control(window,1),mouse_x,mouse_y)) {
+            expanded[current]=!expanded[current];
+            ui_scroll(0);
+        }
+        else if (current!=DESKTOP&&contains(control(window,2),mouse_x,mouse_y)) {
+            expanded[current]=false;
             ui_show(DESKTOP);
-        else if (current==BROWSER&&mouse_x>=135&&mouse_x<875&&mouse_y>=123&&mouse_y<154)
-            address[0]=0;
-        else if (current==FILES&&mouse_x>=137&&mouse_x<517&&mouse_y>=167&&mouse_y<295)
-            open_sample((unsigned)(mouse_y-167)/32);
+        } else if (current==BROWSER) {
+            if (contains(browser_action(window,0),mouse_x,mouse_y)) browser_open("orxan:start");
+            else if (contains(browser_action(window,1),mouse_x,mouse_y)) address[0]=0;
+            else if (contains(browser_action(window,2),mouse_x,mouse_y)) load_address();
+        } else if (current==FILES) {
+            for (unsigned i=0;i<sizeof(sample_files)/sizeof(*sample_files);++i)
+                if (contains(file_row(window,i),mouse_x,mouse_y)) { open_sample(i); break; }
+        }
     }
     mouse_down=left; pointer_visible=true; dirty=true;
 }
 void ui_init(struct framebuffer display) {
     if (display.width&&display.height&&display.width<=4096&&display.height<=4096&&display.pitch>=display.width)
         fb=display;
+    if (fb.base) (void)read_clock();
     browser_open(address);
 }
