@@ -5395,6 +5395,10 @@ static bool sealed_proc_audit(struct vm *vm,uint64_t *r){
     const char *path=win_string(vm,r[SI],GUEST_PATH_MAX);if(!path)return false;
     if(r[AX]==257&&kind==PROC_DIR_ROOT&&(eq(path,"self/fd/")||eq(path,"self/fd"))&&
        (r[DX]&~UINT64_C(0x98000))==0&&(r[DX]&0x10000))return true;
+    /* A retained proc-root descriptor can also query the caller's actual
+       thread-count metadata, without opening a directory or any file. */
+    if((r[AX]==262||r[AX]==332)&&kind==PROC_DIR_ROOT&&
+       (eq(path,"self/task")||eq(path,"self/task/")))return true;
     unsigned descriptor;
     return (r[AX]==262||r[AX]==332)&&kind==PROC_DIR_FD&&parse_fd_digits(path,&descriptor);
 }

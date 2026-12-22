@@ -603,6 +603,15 @@ uid_namespace_changed:
     syscall
     cmp $65534,%eax
     jne fail
+    /* Retain a real proc-root descriptor for limited metadata audit. */
+    mov $2,%eax
+    lea proc_root(%rip),%rdi
+    mov $0x90000,%esi
+    xor %edx,%edx
+    syscall
+    test %rax,%rax
+    js fail
+    mov %rax,%r14
     /* A real shared-FS vfork helper seals the parent's root to empty fdinfo. */
     mov $56,%eax
     mov $0x4311,%edi
@@ -637,6 +646,29 @@ sealed_parent:
     test %rax,%rax
     jle fail
     cmpl $0,child_status(%rip)
+    jne fail
+    mov $262,%eax
+    mov %r14,%rdi
+    lea proc_task_rel_slash(%rip),%rsi
+    lea task_stat(%rip),%rdx
+    xor %r10d,%r10d
+    syscall
+    test %rax,%rax
+    jne fail
+    cmpq $3,task_stat+16(%rip)
+    jne fail
+    mov $257,%eax
+    mov %r14,%rdi
+    lea proc_task_rel_slash(%rip),%rsi
+    mov $0x90000,%edx
+    xor %r10d,%r10d
+    syscall
+    cmp $-2,%rax
+    jne fail
+    mov $3,%eax
+    mov %r14,%rdi
+    syscall
+    test %rax,%rax
     jne fail
     mov $2,%eax
     lea loader(%rip),%rdi
