@@ -327,6 +327,71 @@ _start:
     syscall
     test %rax,%rax
     jne fail
+    /* Bind real seat and retrieve the compositor-supplied keymap FD. */
+    mov $1,%eax
+    mov %r13,%rdi
+    lea seat_requests(%rip),%rsi
+    mov $seat_requests_end-seat_requests,%edx
+    syscall
+    cmp $seat_requests_end-seat_requests,%rax
+    jne fail
+    lea seat_events(%rip),%rax
+    mov %rax,seat_iov(%rip)
+    movq $1024,seat_iov+8(%rip)
+    lea seat_iov(%rip),%rax
+    mov %rax,seat_msg+16(%rip)
+    movq $1,seat_msg+24(%rip)
+    lea seat_control(%rip),%rax
+    mov %rax,seat_msg+32(%rip)
+    movq $32,seat_msg+40(%rip)
+    mov $47,%eax
+    mov %r13,%rdi
+    lea seat_msg(%rip),%rsi
+    xor %edx,%edx
+    syscall
+    test %rax,%rax
+    jle fail
+    cmpq $20,seat_control(%rip)
+    jne fail
+    cmpl $1,seat_control+8(%rip)
+    jne fail
+    cmpl $1,seat_control+12(%rip)
+    jne fail
+    mov seat_control+16(%rip),%edi
+    mov %edi,seat_fd(%rip)
+    xor %eax,%eax
+    lea scratch(%rip),%rsi
+    mov $32,%edx
+    syscall
+    cmp $32,%rax
+    jne fail
+    cmpl $0x5f626b78,scratch(%rip)
+    jne fail
+    cmpl $0x6d79656b,scratch+4(%rip)
+    jne fail
+    mov $9,%eax
+    xor %edi,%edi
+    mov $4096,%esi
+    mov $1,%edx
+    mov $2,%r10d
+    mov seat_fd(%rip),%r8d
+    xor %r9d,%r9d
+    syscall
+    test %rax,%rax
+    js fail
+    cmpl $0x5f626b78,(%rax)
+    jne fail
+    mov %rax,%rdi
+    mov $11,%eax
+    mov $4096,%esi
+    syscall
+    test %rax,%rax
+    jne fail
+    mov $3,%eax
+    mov seat_fd(%rip),%edi
+    syscall
+    test %rax,%rax
+    jne fail
     mov $3,%eax
     mov %r13,%rdi
     syscall
@@ -733,6 +798,15 @@ proc_dir:.asciz "/proc/self/fd"
 wl_addr:.short 1
 .asciz "/tmp/orux-wayland-0"
 wl_addr_end:
+.balign 4
+seat_requests:
+.long 1,0x000c0001,2
+.long 2,0x00200000,6,8
+.asciz "wl_seat"
+.balign 4
+.long 4,3
+.long 3,0x000c0001,4
+seat_requests_end:
 .balign 8
 sec_code:
     .short 0x20
@@ -749,6 +823,12 @@ sec_code:
     .long 0x7fff0000
 .section .bss
 scratch:.skip 64
+.balign 8
+seat_events:.skip 1024
+seat_iov:.skip 16
+seat_msg:.skip 56
+seat_control:.skip 32
+seat_fd:.skip 4
 .balign 8
 sec_prog:.skip 16
 .balign 8

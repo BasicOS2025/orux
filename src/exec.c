@@ -361,6 +361,32 @@ static struct elf_socket {
 } elf_sockets[ELF_FD_SLOTS];
 enum { ORUX_WL_CONNECTIONS=4 };
 static struct { bool used; struct orux_wl state; } wayland_connections[ORUX_WL_CONNECTIONS];
+static unsigned active_wayland_socket,wayland_keymap_size;
+static uint8_t wayland_keymap_page[4096] __attribute__((aligned(4096)));
+#ifdef __x86_64__
+static bool elf_monotonic_time(uint64_t *,uint64_t *);
+static uint32_t wayland_time(void){uint64_t sec,ns;return elf_monotonic_time(&sec,&ns)?(uint32_t)(sec*1000+ns/1000000):0;}
+#else
+static uint32_t wayland_time(void){return 0;} /* ELF Wayland runner is x86_64. */
+#endif
+static void wayland_prepare_keymap(void){
+    /* xkbcommon resolves the installed xkeyboard-config includes. The
+       selected native keyboard layout is one of the trusted locale codes. */
+    const char *prefix="xkb_keymap { xkb_keycodes { include \"evdev+aliases(qwerty)\" }; xkb_types { include \"complete\" }; xkb_compatibility { include \"complete\" }; xkb_symbols { include \"pc+";
+    const char *suffix="+inet(evdev)\" }; };";
+    const char *layout=option_code(true);size_t n=strlen(prefix),m=strlen(layout),k=strlen(suffix);
+    memset(wayland_keymap_page,0,sizeof(wayland_keymap_page));
+    memcpy(wayland_keymap_page,prefix,n);memcpy(wayland_keymap_page+n,layout,m);memcpy(wayland_keymap_page+n+m,suffix,k);
+    wayland_keymap_size=(unsigned)(n+m+k+1);
+}
+static bool elf_wayland_keymap_fd(void *context){
+    struct elf_socket *sock=context;
+    if(!wayland_keymap_size||sock->rights_count>=16)return false;
+    struct elf_file *f=&sock->rights[sock->rights_count++];
+    *f=(struct elf_file){.open=true,.readonly=true,.memfd=true,.mem_data=wayland_keymap_page,.mem_size=wayland_keymap_size,.seals=15};
+    f->node.length=wayland_keymap_size;
+    return true;
+}
 static bool elf_wayland_emit(void *context,const uint8_t *data,size_t size) {
     struct elf_socket *socket=context;
     if (size>sizeof(socket->data)-socket->length) return false;
@@ -368,11 +394,33 @@ static bool elf_wayland_emit(void *context,const uint8_t *data,size_t size) {
     socket->length+=(unsigned)size;
     return true;
 }
+bool wayland_guest_active(void){return active_wayland_socket&&elf_sockets[active_wayland_socket-1].wayland;}
+bool wayland_guest_scan(uint8_t scan,bool extended){
+    if(!wayland_guest_active())return false;
+    unsigned key=scan&127u;
+    if(extended){switch(key){case 0x1c:key=96;break;case 0x1d:key=97;break;case 0x35:key=98;break;case 0x38:key=100;break;
+        case 0x47:key=102;break;case 0x48:key=103;break;case 0x49:key=104;break;case 0x4b:key=105;break;case 0x4d:key=106;break;
+        case 0x4f:key=107;break;case 0x50:key=108;break;case 0x51:key=109;break;case 0x52:key=110;break;case 0x53:key=111;break;
+        case 0x5b:key=125;break;case 0x5c:key=126;break;case 0x5d:key=127;break;default:return false;}}
+    struct elf_socket *sock=&elf_sockets[active_wayland_socket-1];
+    return orux_wl_key(&wayland_connections[sock->wayland-1].state,key,(scan&128u)==0,wayland_time(),elf_wayland_emit,sock);
+}
+void wayland_guest_pointer(int x,int y,bool inside,unsigned buttons){
+    if(!wayland_guest_active())return;
+    struct elf_socket *sock=&elf_sockets[active_wayland_socket-1];
+    (void)orux_wl_pointer(&wayland_connections[sock->wayland-1].state,x,y,inside,buttons,wayland_time(),elf_wayland_emit,sock);
+}
 static void elf_wayland_frame(void *context,const uint8_t *pixels,unsigned width,unsigned height,unsigned stride,
                               unsigned x,unsigned y,unsigned logical_width,unsigned logical_height,bool layer,bool opaque) {
     struct elf_socket *sock=context;
     if(layer)ui_guest_wayland_layer(pixels,width,height,stride,x,y,logical_width,logical_height,opaque);
     else {
+        unsigned id=(unsigned)(sock-elf_sockets)+1;
+        if(wayland_guest_active()&&active_wayland_socket!=id){
+            struct elf_socket *old=&elf_sockets[active_wayland_socket-1];
+            (void)orux_wl_focus(&wayland_connections[old->wayland-1].state,0,elf_wayland_emit,old);
+        }
+        active_wayland_socket=id;
         struct orux_wl *w=&wayland_connections[sock->wayland-1].state;
         ui_guest_title(w->frame_title[0]?w->frame_title:sock->client_title);
         ui_guest_wayland_frame(pixels,width,height,stride);
@@ -611,6 +659,7 @@ static void elf_socket_close(unsigned id) {
         if (f->temporary) elf_tmp_release(f->temp_slot);
     }
     if (socket->wayland) {
+        if(active_wayland_socket==id)active_wayland_socket=0;
         wayland_connections[socket->wayland-1].used=false;
         if (socket->peer) memset(&elf_sockets[socket->peer-1],0,sizeof(elf_sockets[0]));
     } else if (socket->peer) elf_sockets[socket->peer-1].peer=0;
@@ -3016,6 +3065,7 @@ static int elf_unix_socket(struct vm *vm,uint64_t *r) {
                 if (index==ORUX_WL_CONNECTIONS||id==ELF_FD_SLOTS) return -24;
                 wayland_connections[index].used=true;
                 orux_wl_init(&wayland_connections[index].state);
+                orux_wl_seat_enable(&wayland_connections[index].state,wayland_keymap_size,elf_wayland_keymap_fd);
                 elf_sockets[id]=(struct elf_socket){.references=1,.peer=handle,.flags=2};
                 s->peer=id+1;s->wayland=index+1;
                 memcpy(s->name,name,len);s->name_len=len;
@@ -9284,7 +9334,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             r[AX]=(uint64_t)(int64_t)-22;
                         else if (vm->linux_files[fd-3].readonly&&(r[DX]&2))
                             r[AX]=(uint64_t)(int64_t)-13;
-                        else if (fixed||(flags&3)!=1||(r[DX]&~UINT64_C(3)))
+                        else if (fixed||((flags&3)!=1&&!(memfd&&vm->linux_files[fd-3].readonly&&(flags&3)==2&&!(r[DX]&2)))||(r[DX]&~UINT64_C(3)))
                             r[AX]=(uint64_t)(int64_t)-95;
                         else if (vm->elf_space->backing_count==sizeof(vm->elf_space->backing)/sizeof(*vm->elf_space->backing))
                             r[AX]=(uint64_t)(int64_t)-12;
@@ -10206,6 +10256,7 @@ static void execute_source(const struct executable *source) {
     const struct file *file=source->file;
     if (!file) { print(tr("Program bulunamadi.\n","Program not found.\n")); return; }
     ui_guest_reset();
+    active_wayland_socket=0;wayland_prepare_keymap();
     next_namespace_id=1;
     running_elf=source; high_remaining=high_capacity; memset(render_slots,0,sizeof(render_slots));
     static_memfd_count=0;

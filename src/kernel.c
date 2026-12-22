@@ -482,6 +482,7 @@ static void scan_code(struct scan_state *state,uint8_t key) {
     if (state->pause_bytes) { --state->pause_bytes; return; }
     if (key==0xe1) { state->pause_bytes=5; state->extended=false; return; }
     if (key==0xe0) { state->extended=true; return; }
+    if(reading_console&&wayland_guest_scan(key,state->extended)){state->extended=false;return;}
     if (state->extended) {
         state->extended=false;
         if (reading_console) return;

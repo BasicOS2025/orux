@@ -2863,13 +2863,19 @@ static void open_file(const struct file *file) {
 }
 void ui_mouse(int dx,int dy,unsigned buttons) {
     bool left=buttons&1,right=buttons&2;
-    if (!fb.base||compatibility_capture||console_waiting()) return;
+    if (!fb.base||compatibility_capture) return;
+    bool guest_input=guest_visible&&wayland_guest_active();
+    if(console_waiting()&&!guest_input)return;
     mouse_x+=dx; mouse_y-=dy;
     if (mouse_x<0) mouse_x=0;
     if (mouse_y<0) mouse_y=0;
     if (mouse_x>=WIDTH) mouse_x=WIDTH-1;
     if (mouse_y>=HEIGHT) mouse_y=HEIGHT-1;
     pointer_visible=true;
+    if(guest_input){
+        wayland_guest_pointer(mouse_x-112,mouse_y-89,mouse_x>=112&&mouse_x<912&&mouse_y>=89&&mouse_y<689,buttons);
+        mouse_down=left;right_down=right;dirty=true;ui_draw();return;
+    }
     enum menu heading=in_installer()||locked?MENU_NONE:menu_at_pointer();
     if (!left&&(dx||dy)&&open_menu) {
         menu_keyboard=false;

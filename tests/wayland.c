@@ -5,7 +5,8 @@
 static struct orux_wl w;
 static uint8_t pixels[4*4*4],events[4096];
 static size_t event_len;
-static unsigned frames, layers;
+static unsigned frames, layers,keymaps;
+static bool fd(void *ctx){(void)ctx;++keymaps;return true;}
 static void put(uint8_t *p,uint32_t n){for(unsigned i=0;i<4;i++)p[i]=(uint8_t)(n>>(8*i));}
 static bool emit(void *ctx,const uint8_t *p,size_t n){(void)ctx;if(n>sizeof(events)-event_len)return false;memcpy(events+event_len,p,n);event_len+=n;return true;}
 static void frame(void *ctx,const uint8_t *p,unsigned width,unsigned height,unsigned stride,
@@ -27,12 +28,14 @@ static void bind(unsigned global,const char *iface,unsigned id) {
     assert(orux_wl_feed(&w,p,sz,0,0,emit,frame,0));
 }
 int main(void){
-    orux_wl_init(&w);
+    orux_wl_init(&w);orux_wl_seat_enable(&w,32,fd);
     uint8_t first[12]={0};put(first,1);put(first+4,(12<<16)|1);put(first+8,2);
     assert(orux_wl_feed(&w,first,5,0,0,emit,frame,0));
     assert(orux_wl_feed(&w,first+5,7,0,0,emit,frame,0));
     assert(event_len>50);
     bind(1,"wl_compositor",3);bind(2,"wl_shm",4);bind(3,"xdg_wm_base",5);
+    bind(6,"wl_seat",20);uint32_t pointer[]={21},keyboard[]={22};
+    assert(request(20,0,pointer,1,0,0));assert(request(20,1,keyboard,1,0,0)&&keymaps==1);
     uint32_t surface[]={6};assert(request(3,0,surface,1,0,0));
     uint32_t xdg[]={7,6}; assert(request(5,2,xdg,2,0,0));
     uint32_t top[]={8};assert(request(7,1,top,1,0,0));
@@ -44,6 +47,10 @@ int main(void){
     uint32_t attach[]={10,0,0};assert(request(6,1,attach,3,0,0));
     uint32_t callback[]={11};assert(request(6,3,callback,1,0,0));
     assert(request(6,6,0,0,0,0)&&frames==1);
+    assert(w.focused==6);assert(orux_wl_key(&w,30,true,100,emit,0));assert(w.keys[30]);
+    assert(orux_wl_key(&w,30,false,101,emit,0)&&!w.keys[30]);
+    assert(orux_wl_pointer(&w,20,30,true,1,102,emit,0)&&w.buttons==1);
+    assert(orux_wl_pointer(&w,20,30,true,0,103,emit,0)&&w.buttons==0);
     bind(4,"wl_output",12);bind(5,"zwlr_layer_shell_v1",13);
     uint32_t panel[]={14};assert(request(3,0,panel,1,0,0));
     uint32_t role[]={15,14,12,2,6,0,0};
