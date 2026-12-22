@@ -58,6 +58,16 @@ _start:
     mov (%rax),%eax
     cmp $0x5845524f,%eax
     jne fail
+    /* Native guest credentials are distinct from the privileged kernel. */
+    mov $102,%eax
+    syscall
+    cmp $1000,%rax
+    jne fail
+    mov $105,%eax
+    xor %edi,%edi
+    syscall
+    cmp $-1,%rax
+    jne fail
     /* Existing regular file: readlink must be EINVAL, including readlinkat with
        a zero-extended negative AT_FDCWD. Qt canonicalizes plugin paths this way. */
     mov $89,%eax
@@ -88,6 +98,134 @@ _start:
     test %rax,%rax
     jne fail
     cmpl $6,futex2(%rip)
+    jne fail
+    mov $0xffffffff,%ebx
+    mov %rbx,%rax
+    mov $0xff00ff01,%ecx
+    imul %rcx,%rax
+    shr $0x28,%rax
+    mov %eax,%ecx
+    shl $8,%ecx
+    add %eax,%ecx
+    mov %ebx,%r15d
+    sub %ecx,%r15d
+    cmp $0,%r15
+    jne fail
+    mov $0x12345678,%ebx
+    mov %rbx,%rax
+    mov $0xff00ff01,%ecx
+    imul %rcx,%rax
+    shr $0x28,%rax
+    mov %eax,%ecx
+    shl $8,%ecx
+    add %eax,%ecx
+    mov %ebx,%r15d
+    sub %ecx,%r15d
+    cmp $68,%r15
+    jne fail
+    mov $0xabcdef01,%ebx
+    mov %rbx,%rax
+    mov $0xff00ff01,%ecx
+    imul %rcx,%rax
+    shr $0x28,%rax
+    mov %eax,%ecx
+    shl $8,%ecx
+    add %eax,%ecx
+    mov %ebx,%r15d
+    sub %ecx,%r15d
+    cmp $53,%r15
+    jne fail
+    mov $0x80000000,%ebx
+    mov %rbx,%rax
+    mov $0xff00ff01,%ecx
+    imul %rcx,%rax
+    shr $0x28,%rax
+    mov %eax,%ecx
+    shl $8,%ecx
+    add %eax,%ecx
+    mov %ebx,%r15d
+    sub %ecx,%r15d
+    cmp $129,%r15
+    jne fail
+    mov $0xd5a00,%ebx
+    mov %rbx,%rax
+    mov $0xff00ff01,%ecx
+    imul %rcx,%rax
+    shr $0x28,%rax
+    mov %eax,%ecx
+    shl $8,%ecx
+    add %eax,%ecx
+    mov %ebx,%r15d
+    sub %ecx,%r15d
+    cmp $180,%r15
+    jne fail
+    mov $0x0,%ebx
+    mov %rbx,%rax
+    mov $0xff00ff01,%ecx
+    imul %rcx,%rax
+    shr $0x28,%rax
+    mov %eax,%ecx
+    shl $8,%ecx
+    add %eax,%ecx
+    mov %ebx,%r15d
+    sub %ecx,%r15d
+    cmp $0,%r15
+    jne fail
+    /* High anonymous reservation: discarded pages must read zero even
+       after protection was removed, as PartitionAlloc expects. */
+    mov $9,%eax
+    movabs $0x4000000000,%rdi
+    mov $8192,%esi
+    xor %edx,%edx
+    mov $0x22,%r10d
+    mov $-1,%r8
+    xor %r9d,%r9d
+    syscall
+    test %rax,%rax
+    js fail
+    mov %rax,%r12
+    mov $10,%eax
+    mov %r12,%rdi
+    mov $8192,%esi
+    mov $3,%edx
+    syscall
+    test %rax,%rax
+    jne fail
+    movl $0x11223344,(%r12)
+    movl $0x55667788,4096(%r12)
+    mov $28,%eax
+    mov %r12,%rdi
+    mov $4096,%esi
+    mov $4,%edx
+    syscall
+    test %rax,%rax
+    jne fail
+    cmpl $0,(%r12)
+    jne fail
+    cmpl $0x55667788,4096(%r12)
+    jne fail
+    mov $10,%eax
+    mov %r12,%rdi
+    mov $8192,%esi
+    xor %edx,%edx
+    syscall
+    test %rax,%rax
+    jne fail
+    mov $28,%eax
+    mov %r12,%rdi
+    mov $8192,%esi
+    mov $4,%edx
+    syscall
+    test %rax,%rax
+    jne fail
+    mov $10,%eax
+    mov %r12,%rdi
+    mov $8192,%esi
+    mov $3,%edx
+    syscall
+    test %rax,%rax
+    jne fail
+    cmpl $0,4096(%r12)
     jne fail
     mov $1,%eax
     mov $1,%edi

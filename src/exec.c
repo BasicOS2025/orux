@@ -166,7 +166,10 @@ struct process_ref {
     uint32_t handle,access;
     struct child_process *child;
 };
+enum { ELF_GUEST_UID=1000, ELF_GUEST_GID=1000 };
 struct vm {
+    bool elf_no_new_privs;
+    bool elf_not_dumpable;
     struct process_ref process_refs[32];
     unsigned ref_serial;
     struct scheduling primary_sched;
@@ -358,6 +361,11 @@ static const char watch_limit_path[]="/proc/sys/fs/inotify/max_user_watches";
 /* exFAT has no POSIX mode field. Share directory modes across guest threads. */
 static struct { uint32_t cluster,mode; } elf_dir_modes[ELF_TMP_FILES];
 
+static bool elf_guest_owned_cluster(uint32_t cluster) {
+    for (unsigned i=0;i<ELF_TMP_FILES;i++)
+        if (cluster&&elf_dir_modes[i].cluster==cluster) return true;
+    return false;
+}
 static uint32_t elf_dir_mode(uint32_t cluster) {
     for (unsigned i=0;i<ELF_TMP_FILES;i++)
         if (cluster&&elf_dir_modes[i].cluster==cluster) return elf_dir_modes[i].mode;
@@ -524,6 +532,35 @@ static int elf_split_backing(struct vm *vm,uint64_t address) {
         };
         span->end=address;
         break;
+    }
+    return 0;
+}
+
+/* MADV_DONTNEED on private anonymous pages discards old contents. A later
+ * access must see zero-fill, including after mprotect(PROT_NONE)/recommit.
+ * Shared file/memfd backing cannot be cleared by one mapper's advice. */
+static int elf_discard_high(struct vm *vm,uint64_t start,uint64_t length) {
+    if ((start&4095)||length>UINT64_MAX-4095) return -22;
+    uint64_t size=(length+4095)&~UINT64_C(4095);
+    if (!size) return 0;
+    if (start>UINT64_MAX-size) return -22;
+    uint64_t end=start+size, cursor=start;
+    struct elf_address_space *space=vm->elf_space;
+    while(cursor<end) {
+        uint64_t next=cursor;
+        for(unsigned i=0;i<space->reservation_count;i++) {
+            struct orux_va_range *res=&space->reservations[i];
+            if(cursor>=res->start&&cursor<res->end&&res->end>next)next=res->end;
+        }
+        if(next==cursor)return -12;
+        cursor=next;
+    }
+    for(unsigned i=0;i<space->backing_count;i++) {
+        struct elf_backing *b=&space->backing[i];
+        if(b->shared||b->end<=start||b->start>=end)continue;
+        uint64_t from=b->start>start?b->start:start;
+        uint64_t to=b->end<end?b->end:end;
+        memset(b->bytes+(size_t)(from-b->start),0,(size_t)(to-from));
     }
     return 0;
 }
@@ -4694,7 +4731,7 @@ static uint64_t initialize_vm(struct vm *vm) {
                            "XDG_RUNTIME_DIR=/tmp/orux-runtime",
                            starts(vm->elf_path,"/usr/bin/lxqt")?"QT_DEBUG_PLUGINS=1":"QT_DEBUG_PLUGINS=0",
                            eq(vm->elf_path,"/opt/google/chrome/chrome")?"HOME=/tmp":
-                           security_authorized()?"HOME=/root":"HOME=/home/basic"};
+                           "HOME=/tmp"};
         for (unsigned i=0;i<sizeof(env)/sizeof(*env);++i) {
             size_t bytes=strlen(env[i])+1;
             if (text+bytes>4016) break;
@@ -4703,7 +4740,7 @@ static uint64_t initialize_vm(struct vm *vm) {
             text+=bytes;
         }
         stack[count++]=0; /* envp */
-        unsigned uid=security_authorized()?0:1000;
+        unsigned uid=ELF_GUEST_UID;
         const uint64_t auxv[]={3,vm->elf_phdr,4,vm->elf_phsize,5,vm->elf_phnum,6,4096,
             7,vm->elf_interp_base,9,vm->elf_entry,11,uid,12,uid,13,uid,14,uid,23,0,
             25,base+4016,31,base+2048,0,0};
@@ -4862,7 +4899,7 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
         stack[n++]=0;
         for (unsigned i=0;i<exec_env_count;i++) stack[n++]=base+4096+exec_env_offsets[i];
         stack[n++]=0;
-        unsigned uid=security_authorized()?0:1000;
+        unsigned uid=ELF_GUEST_UID;
         const uint64_t aux[]={3,task->elf_phdr,4,task->elf_phsize,5,task->elf_phnum,6,4096,
             7,task->elf_interp_base,9,task->elf_entry,11,uid,12,uid,13,uid,14,uid,23,0,
             25,base+4000,31,base+4096,0,0};
@@ -5008,6 +5045,10 @@ static int64_t elf_mkdir_path(const char *path) {
     if (!memcmp(path,"/tmp/",5)) {
         enum guest_disk_result temp=disk_system_mkdir("/tmp");
         if (temp!=GUEST_DISK_OK&&temp!=GUEST_DISK_EXISTS) return elf_disk_error(temp);
+    }
+    if(!starts(path,"/tmp/")) {
+        struct exfat_node existing;
+        return disk_system_stat(path,&existing)?-17:-30;
     }
     enum guest_disk_result result=disk_system_mkdir(path);
     if (result==GUEST_DISK_EXISTS&&!memcmp(path,"/tmp/",5)) return 0;
@@ -7683,7 +7724,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     }
                 } else if (r[AX]==4||r[AX]==5||r[AX]==6||r[AX]==262) {
                     bool at=r[AX]==262, path_based=r[AX]!=5;
-                    bool symlink=false;
+                    bool symlink=false, guest_owned=false;
                     struct exfat_node temporary;
                     const struct exfat_node *node=NULL;
                     uint64_t output_address=r[at?DX:SI];
@@ -7697,7 +7738,10 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             symlink=r[AX]==6||(at&&(r[10]&0x100));
                             if (!symlink) path=(const char *)elf_tmp_files[slot-1].data;
                         }
-                        if (path&&*path=='/'&&(elf_tmp_stat(path,&temporary)||disk_system_stat(path,&temporary))) node=&temporary;
+                        if (path&&*path=='/'&&(elf_tmp_stat(path,&temporary)||disk_system_stat(path,&temporary))) {
+                            node=&temporary;
+                            guest_owned=starts(path,"/tmp/")||elf_guest_owned_cluster(node->cluster);
+                        }
                         else if (at&&path&&!*path&&(r[10]&0x1000)&&r[DI]>=3&&r[DI]<ELF_FD_LIMIT&&vm->linux_files[r[DI]-3].open)
                             node=&vm->linux_files[r[DI]-3].node;
                     } else if (r[DI]>=3&&r[DI]<ELF_FD_LIMIT&&vm->linux_files[r[DI]-3].open)
@@ -7712,8 +7756,13 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         put_pointer(out+16,1,8);
                         put_u32(out+24,symlink?0120777:node->directory?
                                 (0040000|elf_dir_mode(node->cluster)):0100644);
-                        put_u32(out+28,security_authorized()?0:1000);
-                        put_u32(out+32,security_authorized()?0:1000);
+                        if(node->directory) guest_owned=elf_guest_owned_cluster(node->cluster);
+                        if (!path_based&&r[DI]>=3&&r[DI]<ELF_FD_LIMIT) {
+                            const struct elf_file *f=&vm->linux_files[r[DI]-3];
+                            guest_owned=guest_owned||f->memfd||(f->temporary&&starts(elf_tmp_files[f->temp_slot-1].path,"/tmp/"));
+                        }
+                        put_u32(out+28,guest_owned?ELF_GUEST_UID:0);
+                        put_u32(out+32,guest_owned?ELF_GUEST_GID:0);
                         put_pointer(out+48,node->length,8);
                         put_pointer(out+56,4096,8);
                         put_pointer(out+64,(node->length>>9)+((node->length&511)!=0),8);
@@ -7786,8 +7835,13 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             put_u32(out,0x7ff);
                             put_u32(out+4,4096);
                             put_u32(out+16,1);
-                            put_u32(out+20,security_authorized()?0:1000);
-                            put_u32(out+24,security_authorized()?0:1000);
+                            bool guest_owned=elf_guest_owned_cluster(node.cluster)||(*path&&starts(absolute,"/tmp/"));
+                            if (!*path&&r[DI]>=3&&r[DI]<ELF_FD_LIMIT) {
+                                const struct elf_file *f=&vm->linux_files[r[DI]-3];
+                                guest_owned=guest_owned||f->memfd||(f->temporary&&starts(elf_tmp_files[f->temp_slot-1].path,"/tmp/"));
+                            }
+                            put_u32(out+20,guest_owned?ELF_GUEST_UID:0);
+                            put_u32(out+24,guest_owned?ELF_GUEST_GID:0);
                             put_pointer(out+28,node.directory?(0040000|elf_dir_mode(node.cluster)):0100644,2);
                             put_pointer(out+32,node.cluster?node.cluster:1,8);
                             put_pointer(out+40,node.length,8);
@@ -8227,22 +8281,59 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         r[AX]=0;
                     }
                 } else if (r[AX]==28) {
-                    /* madvise changes paging policy, which this ELF runner does not model. */
-                    r[AX]=0;
+                    unsigned advice=(uint32_t)r[DX];
+                    if ((r[DI]&4095)||r[SI]>UINT64_MAX-4095) r[AX]=(uint64_t)(int64_t)-22;
+                    else if (!r[SI]) r[AX]=0;
+                    else if (advice==4&&vm->elf_dynamic&&r[DI]>=UINT64_C(1)<<32)
+                        r[AX]=(uint64_t)(int64_t)elf_discard_high(vm,r[DI],r[SI]);
+                    else if (advice==4) r[AX]=(uint64_t)(int64_t)-22;
+                    /* NORMAL, RANDOM, SEQUENTIAL, WILLNEED and lazy FREE are
+                       advisory; retaining pages for FREE is valid until pressure. */
+                    else if (advice<=3||advice==8) r[AX]=0;
+                    else r[AX]=(uint64_t)(int64_t)-22;
                 } else if (r[AX]==115) {
                     /* A single primary group, no supplementary memberships. */
                     r[AX]=(int32_t)r[DI]<0?(uint64_t)(int64_t)-22:0;
                 } else if (r[AX]==102||r[AX]==104||r[AX]==107||r[AX]==108) {
-                    r[AX]=security_authorized()?0:1000; /* Match the guest UID and GID in the ELF auxiliary vector. */
+                    r[AX]=(r[AX]==104||r[AX]==108)?ELF_GUEST_GID:ELF_GUEST_UID;
+                } else if (r[AX]==105||r[AX]==106||r[AX]==113||r[AX]==114||r[AX]==117||r[AX]==119) {
+                    /* The interpreter exposes no root credential or setuid transition. */
+                    unsigned id=(r[AX]==106||r[AX]==114||r[AX]==119)?ELF_GUEST_GID:ELF_GUEST_UID;
+                    bool okay=(uint32_t)r[DI]==id;
+                    if(r[AX]==113||r[AX]==114||r[AX]==117||r[AX]==119)
+                        okay=((uint32_t)r[DI]==id||(uint32_t)r[DI]==UINT32_MAX)&&
+                             ((uint32_t)r[SI]==id||(uint32_t)r[SI]==UINT32_MAX);
+                    if(r[AX]==117||r[AX]==119)
+                        okay=okay&&((uint32_t)r[DX]==id||(uint32_t)r[DX]==UINT32_MAX);
+                    r[AX]=okay?0:(uint64_t)(int64_t)-1;
+                } else if(r[AX]==116) { r[AX]=(uint64_t)(int64_t)-1;
+                } else if(r[AX]==122||r[AX]==123) {
+                    /* setfsuid/setfsgid return the previous effective ID; no elevation. */
+                    r[AX]=r[AX]==122?ELF_GUEST_UID:ELF_GUEST_GID;
+                } else if(r[AX]==125||r[AX]==126) { /* capget/capset */
+                    bool set=r[AX]==126;
+                    uint8_t *header=memory(vm,r[DI],8);
+                    if(!header)r[AX]=(uint64_t)(int64_t)-14;
+                    else if(le32(header)!=0x20080522u) { put_u32(header,0x20080522u);r[AX]=(uint64_t)(int64_t)-22; }
+                    else if(le32(header+4)&&le32(header+4)!=vm->pid)r[AX]=(uint64_t)(int64_t)-3;
+                    else {
+                        uint8_t *caps=memory_access(vm,r[SI],24,!set,NULL);
+                        if(!caps)r[AX]=(uint64_t)(int64_t)-14;
+                        else if(set) {
+                            bool empty=true;for(unsigned i=0;i<24;i++)if(caps[i])empty=false;
+                            r[AX]=empty?0:(uint64_t)(int64_t)-1;
+                        } else {memset(caps,0,24);r[AX]=0;}
+                    }
                 } else if (r[AX]==118||r[AX]==120) {
                     uint8_t *real=memory(vm,r[DI],4);
                     uint8_t *effective=memory(vm,r[SI],4);
                     uint8_t *saved=memory(vm,r[DX],4);
                     if (!real||!effective||!saved) r[AX]=(uint64_t)(int64_t)-14;
                     else {
-                        put_u32(real,0);
-                        put_u32(effective,0);
-                        put_u32(saved,0);
+                        unsigned id=r[AX]==120?ELF_GUEST_GID:ELF_GUEST_UID;
+                        put_u32(real,id);
+                        put_u32(effective,id);
+                        put_u32(saved,id);
                         r[AX]=0;
                     }
                 } else if (r[AX]==229) {
@@ -8262,15 +8353,20 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     /* Chrome probes Linux process controls that this single-process
                        ELF runtime does not implement. Keep harmless queries useful. */
                     uint64_t option=r[DI];
-                    if (option==3) r[AX]=1; /* PR_GET_DUMPABLE */
+                    if (option==3) r[AX]=vm->elf_not_dumpable?0:1; /* PR_GET_DUMPABLE */
+                    else if(option==4) {if(r[SI]>1)r[AX]=(uint64_t)(int64_t)-22;else{vm->elf_not_dumpable=!r[SI];r[AX]=0;}}
                     else if (option==16) { /* PR_GET_NAME */
                         uint8_t *name=memory(vm,r[SI],16);
                         if (!name) r[AX]=(uint64_t)(int64_t)-14;
                         else { memset(name,0,16); memcpy(name,"BasicOS",7); r[AX]=0; }
                     } else if (option==15) { /* PR_SET_NAME */
                         r[AX]=read_memory(vm,r[SI],16)?0:(uint64_t)(int64_t)-14;
-                    } else if (option==38) r[AX]=0; /* PR_SET_NO_NEW_PRIVS */
-                    else if (option==0x59616d61||option==0x53564d41||option==1||option==4||option==8||option==22||option==24||option==29||option==36)
+                    } else if (option==38) { /* PR_SET_NO_NEW_PRIVS */
+                        if(r[SI]!=1||r[DX]||r[10]||r[8])r[AX]=(uint64_t)(int64_t)-22;
+                        else {vm->elf_no_new_privs=true;r[AX]=0;}
+                    } else if(option==39)r[AX]=vm->elf_no_new_privs;
+                    else if(option==22||option==21)r[AX]=(uint64_t)(int64_t)-22; /* no seccomp filter yet */
+                    else if (option==0x59616d61||option==0x53564d41||option==1||option==8||option==24||option==29||option==36)
                         r[AX]=0;
                     else r[AX]=(uint64_t)(int64_t)-22;
                 } else if (r[AX]==112) {
@@ -9157,7 +9253,11 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                 bool writes=op==0x01||op==0x09||op==0x11||op==0x19||op==0x21||op==0x29||op==0x31||op==0x89;
                 const uint8_t *source=memory_access(vm,address,width,writes,NULL);
                 if (!source) {
-                    if (vm->elf_dynamic) { print("ELF operand "); number((uint32_t)(address>>32)); print("/"); number((uint32_t)address); print("\n"); }
+                    if (vm->elf_dynamic) {
+                        print("ELF operand "); print_guest_address(address); print(" at "); print_guest_address(vm->instruction_start); print("\n");
+                        for (unsigned i=0;i<16;++i) { print("r"); number(i); print("="); print_guest_address(r[i]); print(" "); }
+                        print("\n");
+                    }
                     break;
                 }
                 if (writes) operand=(uint8_t *)source;
