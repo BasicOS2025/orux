@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Stage real Linux userland ABI files into an Orux exFAT image tree.
+
+Inputs must be extracted, trusted Debian packages. This does not run any
+maintainer scripts, install a kernel or change the host's root filesystem.
+"""
+import argparse
+import os
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("deps_root", type=Path, help="Directory containing extracted Debian dependency packages")
+    parser.add_argument("chrome_root", type=Path, help="Extracted official Chrome opt/google/chrome directory")
+    parser.add_argument("guest_tree", type=Path, help="Existing isolated Orux image tree")
+    parser.add_argument("--locale", action="append", default=["en-US", "tr"])
+    a = parser.parse_args()
+    source = a.deps_root.resolve(strict=True)
+    chrome = a.chrome_root.resolve(strict=True)
+    target = a.guest_tree.resolve(strict=True)
+    if any(p == Path("/") for p in (source, chrome, target)) or any(p.is_relative_to(target) or target.is_relative_to(p) for p in (source, chrome)):
+        raise SystemExit("Use three distinct staging directories, never the host root.")
+    if not (chrome/"chrome").is_file() or not (target/"boot/orux.id").is_file():
+        raise SystemExit("Chrome binary or native Orux boot tree missing.")
+    def resolve_guest(p):
+        # Resolve absolute links in the extracted guest root, never the host.
+        for _ in range(32):
+            if not p.is_symlink():
+                p = p.resolve(strict=True)
+                if not p.is_relative_to(source):
+                    raise ValueError("link escapes extracted dependency root")
+                return p
+            link = Path(os.readlink(p))
+            p = source/str(link).lstrip("/") if link.is_absolute() else p.parent/link
+        raise ValueError("symlink cycle")
+    def safe_copy(source_file, relative):
+        dest = target/relative
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if not dest.parent.resolve().is_relative_to(target) or dest.is_symlink():
+            raise ValueError(f"unsafe destination: {relative}")
+        shutil.copy2(source_file, dest)
+    libdirs = [source/x for x in ("usr/lib/x86_64-linux-gnu", "lib/x86_64-linux-gnu", "usr/lib64", "lib64")]
+    def lookup(name):
+        for directory in libdirs:
+            p = directory/name
+            if p.exists() or p.is_symlink():
+                try:
+                    return resolve_guest(p)
+                except (OSError, ValueError):
+                    continue
+        return None
+    def needed(p):
+        try:
+            text = subprocess.check_output(["readelf", "-d", str(p)], stderr=subprocess.DEVNULL, text=True)
+            return re.findall(r"NEEDED.*?\[(.*?)\]", text)
+        except subprocess.CalledProcessError:
+            return []
+    queue = []
+    for p in chrome.iterdir():
+        if p.is_file() and (p.name in ("chrome", "chrome_crashpad_handler", "chrome-sandbox") or p.name.startswith("lib") and ".so" in p.name):
+            queue.extend(needed(p))
+    manifest = Path(__file__).resolve().parents[1]/"assets/chrome-dependencies.tsv"
+    for line in manifest.read_text().splitlines():
+        if not line or line.startswith("#"):
+            continue
+        _,_,spec = line.split("\t")
+        if "/" not in spec:
+            for name in spec.split("|"):
+                if lookup(name):
+                    queue.append(name)
+                    break
+    queue.extend(["libnss_files.so.2","libnss_dns.so.2","libsoftokn3.so","libfreeblpriv3.so","libnssckbi.so","libnsssysinit.so","libudev.so.1","libvulkan.so.1"])
+    seen, missing = set(), set()
+    while queue:
+        name = queue.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        file = lookup(name)
+        if file is None:
+            if not (chrome/name).is_file():
+                missing.add(name)
+            continue
+        safe_copy(file, Path("lib/x86_64-linux-gnu")/name)
+        queue.extend(needed(file))
+    # NSS modules may reside in a private directory and be opened dynamically.
+    nss = source/"usr/lib/x86_64-linux-gnu"
+    if nss.is_dir():
+        for name in ("libnsssysinit.so","libfreeblpriv3.so","libsoftokn3.so","libnssckbi.so"):
+            for p in nss.rglob(name):
+                try:
+                    real = resolve_guest(p)
+                except (OSError, ValueError):
+                    continue
+                safe_copy(real, Path("lib/x86_64-linux-gnu")/name)
+                if p.parent.name == "nss":
+                    safe_copy(real, Path("usr/lib/x86_64-linux-gnu/nss")/name)
+                missing.discard(name)
+                break
+    loader = lookup("ld-linux-x86-64.so.2")
+    if loader is None:
+        raise SystemExit("Real glibc ELF interpreter missing.")
+    safe_copy(loader, Path("lib64/ld-linux-x86-64.so.2"))
+    for rel in ("usr/bin/dpkg","usr/bin/wget","usr/bin/xdg-open","usr/share/fonts","usr/share/glib-2.0/schemas","usr/share/X11/xkb","usr/share/mime","usr/share/ca-certificates"):
+        path = source/rel
+        paths = [path] if path.is_file() else path.rglob("*")
+        for p in paths:
+            if not p.is_file() or not p.name.isascii() or len(p.name) > 63:
+                continue
+            try:
+                resolved = resolve_guest(p)
+            except (OSError, ValueError):
+                continue
+            safe_copy(resolved, p.relative_to(source))
+    certs = sorted((target/"usr/share/ca-certificates").rglob("*.crt"))
+    if certs:
+        bundle = target/"etc/ssl/certs/ca-certificates.crt"
+        bundle.parent.mkdir(parents=True, exist_ok=True)
+        if not bundle.parent.resolve().is_relative_to(target) or bundle.is_symlink():
+            raise ValueError("unsafe certificate destination")
+        with bundle.open("wb") as out:
+            for p in certs:
+                out.write(p.read_bytes()+b"\n")
+    for p in chrome.rglob("*"):
+        if not p.is_file() or not p.name.isascii() or len(p.name) > 63:
+            continue
+        rel = p.relative_to(chrome)
+        if rel.parts[0] == "locales" and p.name not in [loc+".pak" for loc in a.locale]:
+            continue
+        real = p.resolve()
+        if real.is_relative_to(chrome):
+            safe_copy(real, Path("opt/google/chrome")/rel)
+    print("ELF ABI candidates staged:", len(seen)-len(missing))
+    print("Unresolved (including optional Qt shims):", ", ".join(sorted(missing)) or "none")
+    print("Run chrome-deps.py on this guest tree, then boot Orux and test Chrome.")
+
+if __name__ == "__main__":
+    main()
+

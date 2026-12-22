@@ -2,6 +2,7 @@
 #include "os.h"
 #include "ramzip.h"
 #include "wayland.h"
+#include "va_range.h"
 #include "wine_string.h"
 #include "win_security.h"
 #include "win_token.h"
@@ -240,7 +241,7 @@ struct elf_address_space {
     struct elf_watch watches[ELF_FD_SLOTS][ELF_FD_LIMIT];
     uint8_t *storage, *stack;
     size_t size;
-    struct code_range reservations[2048];
+    struct orux_va_range reservations[2048];
     uint64_t next_reservation;
     unsigned reservation_count;
     struct elf_backing backing[4096];
@@ -581,21 +582,17 @@ static int elf_protect_high(struct vm *vm,uint64_t start,uint64_t length,uint64_
 
 static uint64_t elf_reserve(struct vm *vm,uint64_t hint,uint64_t size) {
     const uint64_t minimum=UINT64_C(1)<<32, limit=UINT64_C(1)<<47;
-    if (!size||vm->elf_space->reservation_count==sizeof(vm->elf_space->reservations)/sizeof(*vm->elf_space->reservations))
+    struct elf_address_space *space=vm->elf_space;
+    if (!size||space->reservation_count==sizeof(space->reservations)/sizeof(*space->reservations))
         return (uint64_t)(int64_t)-12;
     uint64_t start=hint&~UINT64_C(4095);
-    if (start<minimum||start>=limit||size>limit-start) start=vm->elf_space->next_reservation;
-    for (unsigned i=0;i<vm->elf_space->reservation_count;) {
-        struct code_range span=vm->elf_space->reservations[i];
-        if (size>limit-start) return (uint64_t)(int64_t)-12;
-        if (start<span.end&&span.start<start+size) {
-            start=span.end;
-            i=0;
-        } else ++i;
-    }
-    if (size>limit-start) return (uint64_t)(int64_t)-12;
-    vm->elf_space->reservations[vm->elf_space->reservation_count++]=(struct code_range){start,start+size};
-    if (vm->elf_space->next_reservation<start+size) vm->elf_space->next_reservation=start+size;
+    bool explicit_hint=start>=minimum&&start<limit&&size<=limit-start;
+    if(!explicit_hint)start=space->next_reservation;
+    start=orux_va_gap(space->reservations,space->reservation_count,start,size,minimum,limit);
+    if(!start)return (uint64_t)(int64_t)-12;
+    space->reservations[space->reservation_count++]=(struct orux_va_range){start,start+size};
+    /* A high explicit hint is not a reason to abandon every lower free page. */
+    if(!explicit_hint) space->next_reservation=start+size;
     return start;
 }
 
@@ -606,7 +603,7 @@ static int elf_unreserve(struct vm *vm,uint64_t start,uint64_t length) {
     uint64_t end=start+size;
     if (elf_split_backing(vm,start)||elf_split_backing(vm,end)) return -12;
     for (unsigned i=0;i<vm->elf_space->reservation_count;) {
-        struct code_range *span=&vm->elf_space->reservations[i];
+        struct orux_va_range *span=&vm->elf_space->reservations[i];
         if (start>=span->end||end<=span->start) { ++i; continue; }
         if (start<=span->start&&end>=span->end) {
             *span=vm->elf_space->reservations[--vm->elf_space->reservation_count];
@@ -617,7 +614,7 @@ static int elf_unreserve(struct vm *vm,uint64_t start,uint64_t length) {
         else {
             if (vm->elf_space->reservation_count==sizeof(vm->elf_space->reservations)/sizeof(*vm->elf_space->reservations))
                 return -12;
-            vm->elf_space->reservations[vm->elf_space->reservation_count++]=(struct code_range){end,span->end};
+            vm->elf_space->reservations[vm->elf_space->reservation_count++]=(struct orux_va_range){end,span->end};
             span->end=start;
         }
         ++i;
@@ -8548,6 +8545,9 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         print(" size="); print_guest_address(length);
                         print(" flags="); print_guest_address(flags);
                         print(" free="); print_guest_address(vm->elf_map_limit-vm->elf_map_next);
+                        print(" reservations=");number(vm->elf_space->reservation_count);
+                        print(" backing=");number(vm->elf_space->backing_count);
+                        print(" next_va=");print_guest_address(vm->elf_space->next_reservation);
                         print("\n");
                     }
                 } else if (r[AX]==11&&r[DI]>=UINT64_C(1)<<32&&vm->elf_dynamic) {

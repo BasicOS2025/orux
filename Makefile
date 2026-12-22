@@ -155,8 +155,11 @@ verify-native:
 	build/check/ramzip-test
 	$(CC) -std=c11 -Wall -Wextra -Werror src/wayland.c tests/wayland.c -o build/check/wayland-test
 	build/check/wayland-test
+	$(CC) -std=c11 -Wall -Wextra -Werror tests/va-range.c -o build/check/va-range-test
+	build/check/va-range-test
 
 
 build/boot/wayland-demo.elf: tools/wayland-demo.S | build/boot build/64
 	$(CC) $(ARCH64) -c $< -o build/64/wayland-demo.o
 	$(LD) -m elf_x86_64 build/64/wayland-demo.o -o $@
+
