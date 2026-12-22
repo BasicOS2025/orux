@@ -8,7 +8,9 @@
 enum { ORUX_WL_OBJECTS=64, ORUX_WL_WIRE=4096 };
 struct orux_wl_object {
     uint32_t id, parent, attached, callback, offset, width, height, stride;
-    uint8_t type, configured;
+    uint32_t anchor, scale;
+    int32_t margins[4];
+    uint8_t type, configured, version, entered;
     const uint8_t *pixels;
     size_t capacity;
 };
@@ -21,7 +23,8 @@ struct orux_wl {
     bool failed;
 };
 typedef bool (*orux_wl_emit)(void *,const uint8_t *,size_t);
-typedef void (*orux_wl_frame)(void *,const uint8_t *,unsigned,unsigned,unsigned);
+typedef void (*orux_wl_frame)(void *,const uint8_t *,unsigned,unsigned,unsigned,
+                              unsigned,unsigned,unsigned,unsigned,bool);
 void orux_wl_init(struct orux_wl *);
 bool orux_wl_feed(struct orux_wl *,const uint8_t *,size_t,
                   const uint8_t *,size_t,orux_wl_emit,orux_wl_frame,void *);

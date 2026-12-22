@@ -18,6 +18,7 @@ def main():
     parser.add_argument("chrome_root", type=Path, help="Extracted official Chrome opt/google/chrome directory")
     parser.add_argument("guest_tree", type=Path, help="Existing isolated Orux image tree")
     parser.add_argument("--locale", action="append", default=["en-US", "tr"])
+    parser.add_argument("--lxqt", action="store_true", help="Stage selected real LXQt ELF programs and Qt6 Wayland plugins")
     a = parser.parse_args()
     source = a.deps_root.resolve(strict=True)
     chrome = a.chrome_root.resolve(strict=True)
@@ -63,6 +64,22 @@ def main():
     for p in chrome.iterdir():
         if p.is_file() and (p.name in ("chrome", "chrome_crashpad_handler", "chrome-sandbox") or p.name.startswith("lib") and ".so" in p.name):
             queue.extend(needed(p))
+    if a.lxqt:
+        for name in ("lxqt-session","lxqt-panel","lxqt-config","lxqt-runner","lxqt-notificationd",
+                     "lxqt-globalkeys","lxqt-policykit-agent","lxqt-leave","pcmanfm-qt","qterminal",
+                     "dbus-daemon"):
+            path=source/"usr/bin"/name
+            if path.is_file():
+                real=resolve_guest(path)
+                with real.open("rb") as f:
+                    if f.read(4)!=b"\x7fELF":continue
+                safe_copy(real, Path("usr/bin")/name); queue.extend(needed(real))
+        plugins=source/"usr/lib/x86_64-linux-gnu/qt6/plugins"
+        if plugins.is_dir():
+            for path in plugins.rglob("*.so"):
+                try: real=resolve_guest(path)
+                except (OSError,ValueError):continue
+                safe_copy(real,path.relative_to(source));queue.extend(needed(real))
     manifest = Path(__file__).resolve().parents[1]/"assets/chrome-dependencies.tsv"
     for line in manifest.read_text().splitlines():
         if not line or line.startswith("#"):
@@ -105,7 +122,12 @@ def main():
     if loader is None:
         raise SystemExit("Real glibc ELF interpreter missing.")
     safe_copy(loader, Path("lib64/ld-linux-x86-64.so.2"))
-    for rel in ("usr/bin/dpkg","usr/bin/wget","usr/bin/xdg-open","usr/share/fonts","usr/share/glib-2.0/schemas","usr/share/X11/xkb","usr/share/mime","usr/share/ca-certificates"):
+    runtime_assets=("usr/bin/dpkg","usr/bin/wget","usr/bin/xdg-open","usr/share/fonts",
+                    "usr/share/glib-2.0/schemas","usr/share/X11/xkb","usr/share/mime","usr/share/ca-certificates")
+    if a.lxqt:
+        runtime_assets+=("usr/share/lxqt","etc/xdg/lxqt","usr/share/applications",
+                         "usr/share/desktop-directories","usr/share/dbus-1","etc/dbus-1")
+    for rel in runtime_assets:
         path = source/rel
         paths = [path] if path.is_file() else path.rglob("*")
         for p in paths:

@@ -189,6 +189,7 @@ bool rtc_epoch(uint64_t *epoch);
 bool png_present(const uint8_t *,size_t);
 void ui_guest_frame(const uint8_t *,unsigned,unsigned,unsigned,unsigned);
 void ui_guest_wayland_frame(const uint8_t *,unsigned,unsigned,unsigned);
+void ui_guest_wayland_layer(const uint8_t *,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned);
 
 
 struct tcp { uint32_t dest, seq, ack; uint16_t src_port,dst_port; };

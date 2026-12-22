@@ -276,9 +276,11 @@ static bool elf_wayland_emit(void *context,const uint8_t *data,size_t size) {
     socket->length+=(unsigned)size;
     return true;
 }
-static void elf_wayland_frame(void *context,const uint8_t *pixels,unsigned width,unsigned height,unsigned stride) {
+static void elf_wayland_frame(void *context,const uint8_t *pixels,unsigned width,unsigned height,unsigned stride,
+                              unsigned x,unsigned y,unsigned logical_width,unsigned logical_height,bool layer) {
     (void)context;
-    ui_guest_wayland_frame(pixels,width,height,stride);
+    if(layer)ui_guest_wayland_layer(pixels,width,height,stride,x,y,logical_width,logical_height);
+    else ui_guest_wayland_frame(pixels,width,height,stride);
     print("Wayland SHM frame ready\n");
 }
 static int elf_wayland_send(struct elf_socket *socket,const uint8_t *data,size_t size,
@@ -4679,7 +4681,8 @@ static uint64_t initialize_vm(struct vm *vm) {
             argument=end;
         }
         stack[count++]=0; /* argv */
-        const char *env[]={"PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin","LANG=C","TERM=dumb","WAYLAND_DISPLAY=/tmp/orux-wayland-0",
+        const char *env[]={"PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin","LANG=C","TERM=dumb","WAYLAND_DISPLAY=/tmp/orux-wayland-0","QT_QPA_PLATFORM=wayland",
+                           "QT_PLUGIN_PATH=/usr/lib/x86_64-linux-gnu/qt6/plugins",
                            eq(vm->elf_path,"/opt/google/chrome/chrome")?"HOME=/tmp":
                            security_authorized()?"HOME=/root":"HOME=/home/basic"};
         for (unsigned i=0;i<sizeof(env)/sizeof(*env);++i) {
@@ -8548,6 +8551,18 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         print(" reservations=");number(vm->elf_space->reservation_count);
                         print(" backing=");number(vm->elf_space->backing_count);
                         print(" next_va=");print_guest_address(vm->elf_space->next_reservation);
+                        print(" fd=");print_guest_address(fd);
+                        print(" prot=");print_guest_address(r[DX]);
+                        print(" offset=");print_guest_address(offset);
+                        print(" low_start=");print_guest_address(start);
+                        if(fd>=3&&fd<ELF_FD_LIMIT) {
+                            const struct elf_file *f=&vm->linux_files[fd-3];
+                            print(" open=");number(f->open);
+                            print(" memfd=");number(f->memfd);
+                            print(" temp=");number(f->temporary);
+                            print(" stdio=");number(f->stdio);
+                            print(" bytes=");print_guest_address(f->mem_size);
+                        }
                         print("\n");
                     }
                 } else if (r[AX]==11&&r[DI]>=UINT64_C(1)<<32&&vm->elf_dynamic) {

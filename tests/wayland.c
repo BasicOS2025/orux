@@ -5,11 +5,14 @@
 static struct orux_wl w;
 static uint8_t pixels[4*4*4],events[4096];
 static size_t event_len;
-static unsigned frames;
+static unsigned frames, layers;
 static void put(uint8_t *p,uint32_t n){for(unsigned i=0;i<4;i++)p[i]=(uint8_t)(n>>(8*i));}
 static bool emit(void *ctx,const uint8_t *p,size_t n){(void)ctx;if(n>sizeof(events)-event_len)return false;memcpy(events+event_len,p,n);event_len+=n;return true;}
-static void frame(void *ctx,const uint8_t *p,unsigned width,unsigned height,unsigned stride){
-    (void)ctx;assert(p==pixels&&width==4&&height==4&&stride==16&&p[0]==0x20);++frames;
+static void frame(void *ctx,const uint8_t *p,unsigned width,unsigned height,unsigned stride,
+                  unsigned x,unsigned y,unsigned dw,unsigned dh,bool layer){
+    (void)ctx;assert(p==pixels&&width==4&&height==4&&stride==16&&p[0]==0x20);
+    if(layer){assert(x==0&&y==596&&dw==800&&dh==4);++layers;}
+    ++frames;
 }
 static bool request(uint32_t obj,unsigned op,const uint32_t *args,unsigned words,const uint8_t *fd,size_t size) {
     uint8_t p[128];unsigned n=8+words*4;put(p,obj);put(p+4,n<<16|op);
@@ -40,6 +43,17 @@ int main(void){
     uint32_t attach[]={10,0,0};assert(request(6,1,attach,3,0,0));
     uint32_t callback[]={11};assert(request(6,3,callback,1,0,0));
     assert(request(6,6,0,0,0,0)&&frames==1);
-    uint32_t invalid[]={12,60,4,4,16,1};assert(!request(9,0,invalid,6,0,0));
+    bind(4,"wl_output",12);bind(5,"zwlr_layer_shell_v1",13);
+    uint32_t panel[]={14};assert(request(3,0,panel,1,0,0));
+    uint32_t role[]={15,14,12,2,6,0,0};
+    uint8_t *nm=(uint8_t*)&role[5];memcpy(nm,"panel",6);
+    assert(request(13,0,role,7,0,0));
+    uint32_t sz[]={800,4},anchor[]={14};
+    assert(request(15,0,sz,2,0,0));assert(request(15,1,anchor,1,0,0));
+    assert(request(14,6,0,0,0,0));
+    uint32_t ack_layer[]={w.serial};assert(request(15,6,ack_layer,1,0,0));
+    uint32_t attach_layer[]={10,0,0};assert(request(14,1,attach_layer,3,0,0));
+    assert(request(14,6,0,0,0,0)&&layers==1);
+    uint32_t invalid[]={16,60,4,4,16,1};assert(!request(9,0,invalid,6,0,0));
     assert(w.failed);puts("WAYLAND_SHM_OK");
 }
