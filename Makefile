@@ -17,7 +17,7 @@ SRC := kernel ramzip wayland media/view png/puff png/frame disk drives exfat ntf
 OBJ32 := $(addprefix build/32/,$(addsuffix .o,$(SRC))) build/32/boot.o
 OBJ64 := $(addprefix build/64/,$(addsuffix .o,$(SRC))) build/64/lxqt_panel.o build/64/boot.o
 RESOURCES := small.glyph bold.glyph mono.glyph title.glyph glyphs.map coast.rgb wine-sort.nls.xz
-BOOT := orux32.elf orux64.elf native-abi.elf hello32.deb hello64.deb hello32.exe hello64.exe mines.exe setup.exe cpp32.elf cpp64.elf start.html orxan.html start-en.html orxan-en.html
+BOOT := orux32.elf orux64.elf native-abi.elf wayland-demo.elf hello32.deb hello64.deb hello32.exe hello64.exe mines.exe setup.exe cpp32.elf cpp64.elf start.html orxan.html start-en.html orxan-en.html
 
 .PHONY: all kernels verify iso run run32 run-installed clean
 all: iso
@@ -155,3 +155,8 @@ verify-native:
 	build/check/ramzip-test
 	$(CC) -std=c11 -Wall -Wextra -Werror src/wayland.c tests/wayland.c -o build/check/wayland-test
 	build/check/wayland-test
+
+
+build/boot/wayland-demo.elf: tools/wayland-demo.S | build/boot build/64
+	$(CC) $(ARCH64) -c $< -o build/64/wayland-demo.o
+	$(LD) -m elf_x86_64 build/64/wayland-demo.o -o $@

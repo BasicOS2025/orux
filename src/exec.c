@@ -249,6 +249,9 @@ struct elf_address_space {
     uint8_t signal_actions[64][32];
 };
 static struct elf_address_space elf_initial_space;
+enum { STATIC_MEMFD_SLOTS=4, STATIC_MEMFD_BYTES=64*1024 };
+static uint8_t static_memfd[STATIC_MEMFD_SLOTS][STATIC_MEMFD_BYTES];
+static unsigned static_memfd_count;
 enum { RENDER_SLOTS=3 };
 static struct elf_address_space render_spaces[RENDER_SLOTS];
 static struct elf_socket {
@@ -7167,7 +7170,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     uint64_t fd=r[DI];
                     if (elf_stdio(vm,fd)==4) r[AX]=fd>=3&&!(vm->linux_files[fd-3].open_flags&3)?(uint64_t)-9:r[DX];
                     else if (positioned&&(fd<3||fd>=ELF_FD_LIMIT||!vm->linux_files[fd-3].open||
-                                     (!vm->linux_files[fd-3].temporary&&!vm->linux_files[fd-3].ramzip))) r[AX]=(uint64_t)(int64_t)-9;
+                                     (!vm->linux_files[fd-3].temporary&&!vm->linux_files[fd-3].ramzip&&!vm->linux_files[fd-3].memfd))) r[AX]=(uint64_t)(int64_t)-9;
                     else if (positioned&&(int64_t)r[10]<0) r[AX]=(uint64_t)(int64_t)-22;
                     else if (fd>=3&&fd<ELF_FD_LIMIT&&vm->linux_files[fd-3].open&&vm->linux_files[fd-3].socket) {
                         struct elf_socket *socket=&elf_sockets[vm->linux_files[fd-3].socket-1];
@@ -7198,6 +7201,21 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                                 peer->length+=(unsigned)count;
                                 r[AX]=count;
                             }
+                        }
+                    } else if (fd>=3&&fd<ELF_FD_LIMIT&&vm->linux_files[fd-3].open&&vm->linux_files[fd-3].memfd) {
+                        struct elf_file *file=&vm->linux_files[fd-3];
+                        uint64_t start=positioned?r[10]:file->offset;
+                        if (file->readonly) r[AX]=(uint64_t)(int64_t)-9;
+                        else if (file->seals&8) r[AX]=(uint64_t)(int64_t)-1;
+                        else if (r[DX]&&!bytes) r[AX]=(uint64_t)(int64_t)-14;
+                        else if (!r[DX]) r[AX]=0;
+                        else if (start>=file->mem_size||!file->mem_data) r[AX]=(uint64_t)(int64_t)-28;
+                        else {
+                            size_t n=(size_t)(file->mem_size-start);
+                            if(n>r[DX]) n=(size_t)r[DX];
+                            memcpy(file->mem_data+start,bytes,n);
+                            if(!positioned) file->offset=start+n;
+                            r[AX]=n;
                         }
                     } else if (fd>=3&&fd<ELF_FD_LIMIT&&vm->linux_files[fd-3].open&&vm->linux_files[fd-3].ramzip) {
                         struct elf_file *file=&vm->linux_files[fd-3];
@@ -7993,7 +8011,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         print("Unsupported fcntl "); number((uint32_t)command); print("\n");
                         r[AX]=(uint64_t)(int64_t)-22;
                     }
-                } else if (r[AX]==319&&vm->elf_dynamic) {
+                } else if (r[AX]==319) {
                     const char *name=win_string(vm,r[DI],250);
                     if (!name) r[AX]=(uint64_t)(int64_t)-14;
                     else if (r[SI]&~UINT64_C(3)) r[AX]=(uint64_t)(int64_t)-22;
@@ -8054,7 +8072,17 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     else if (vm->linux_files[fd-3].seals&(length<vm->linux_files[fd-3].mem_size?2:4))
                         r[AX]=(uint64_t)(int64_t)-1;
                     else if (vm->linux_files[fd-3].mem_size) r[AX]=(uint64_t)(int64_t)-95;
-                    else {
+                    else if (!vm->elf_space) {
+                        if (length>STATIC_MEMFD_BYTES||static_memfd_count==STATIC_MEMFD_SLOTS)
+                            r[AX]=(uint64_t)(int64_t)-12;
+                        else {
+                            struct elf_file *file=&vm->linux_files[fd-3];
+                            file->mem_data=static_memfd[static_memfd_count++];
+                            memset(file->mem_data,0,(size_t)length);
+                            file->mem_size=file->node.length=length;
+                            r[AX]=0;
+                        }
+                    } else {
                         uint64_t size=(length+4095)&~UINT64_C(4095);
                         if (size>vm->elf_map_limit-vm->elf_map_next) r[AX]=(uint64_t)(int64_t)-12;
                         else {
@@ -9357,6 +9385,9 @@ static void execute_source(const struct executable *source) {
     const struct file *file=source->file;
     if (!file) { print(tr("Program bulunamadi.\n","Program not found.\n")); return; }
     running_elf=source; memset(render_slots,0,sizeof(render_slots));
+    static_memfd_count=0;
+    memset(elf_sockets,0,sizeof(elf_sockets));
+    memset(wayland_connections,0,sizeof(wayland_connections));
 #ifdef ORUX_TRACE_ELF
     elf_trace_count=0;
 #endif

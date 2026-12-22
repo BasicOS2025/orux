@@ -137,3 +137,5 @@ dosyalarını ve Debian 13 alternatif paket adlarını denetler. Eski curl
 paketleri alternatif olarak ele alınır (sahte ABI sembolik bağlantısı yok).
 Yerel paketlerin bulunması ancak ilk adımdır; sürüm ve dinamik bağlama
 ayrıca doğrulanmalıdır.
+
+Native görüntü denemesi: x86_64 kurulu test diskinde `run wayland-demo.elf` gerçek ELF, memfd ve SCM_RIGHTS üzerinden Wayland SHM piksel aktarımını dener. Başarılıysa dört renkli görüntü ve WAYLAND_DEMO_OK iletisi oluşur.
