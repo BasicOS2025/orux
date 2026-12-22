@@ -4,6 +4,9 @@
 import re
 import struct
 import sys
+import mmap
+import shutil
+import tempfile
 from pathlib import Path
 
 SECTOR = 512
@@ -31,21 +34,40 @@ def checksum(data, width):
 
 class Exfat:
     def __init__(self):
-        self.heap = bytearray()
+        self.heap = tempfile.TemporaryFile()
+        self.heap_size = 0
         self.fat = bytearray(FAT_LENGTH * SECTOR)
         struct.pack_into("<II", self.fat, 0, 0xfffffff8, 0xffffffff)
 
-    def add(self, content):
-        count = (len(content) + CLUSTER - 1) // CLUSTER
+    def reserve(self, size):
+        count = (size + CLUSTER - 1) // CLUSTER
         if not count:
-            return 0
-        start = len(self.heap) // CLUSTER + 2
+            return 0, 0
+        start = self.heap_size // CLUSTER + 2
+        if start + count > CLUSTERS + 2:
+            raise ValueError("exFAT guest filesystem exceeds image capacity")
         for i in range(count):
             struct.pack_into("<I", self.fat, 4 * (start + i),
                              start + i + 1 if i + 1 < count else 0xffffffff)
-        self.heap.extend(content)
-        self.heap.extend(bytes(count * CLUSTER - len(content)))
+        self.heap.seek(self.heap_size)
+        self.heap_size += count * CLUSTER
+        return start, count * CLUSTER
+
+    def add(self, content):
+        start, allocated = self.reserve(len(content))
+        if allocated:
+            self.heap.write(content)
+            self.heap.write(bytes(allocated - len(content)))
         return start
+
+    def add_file(self, path):
+        size = path.stat().st_size
+        start, allocated = self.reserve(size)
+        if allocated:
+            with path.open("rb") as source:
+                shutil.copyfileobj(source, self.heap, 1024 * 1024)
+            self.heap.write(bytes(allocated - size))
+        return start, size
 
     def directory(self, path, prefix=b""):
         entries = bytearray(prefix)
@@ -54,8 +76,7 @@ class Exfat:
             if is_dir:
                 start, size = self.directory(item), CLUSTER
             else:
-                content = item.read_bytes()
-                start, size = self.add(content), len(content)
+                start, size = self.add_file(item)
             name = item.name
             assert name.isascii() and len(name) <= 255
             encoded = name.encode("utf-16le")
@@ -80,7 +101,7 @@ class Exfat:
         assert len(entries) < CLUSTER
         return self.add(entries.ljust(CLUSTER, b"\0"))
 
-    def build(self, tree):
+    def build(self, tree, output):
         bitmap_len = (CLUSTERS + 7) // 8
         bitmap = self.add(bytes(bitmap_len))
         upcase = self.add(UPCASE)
@@ -93,10 +114,13 @@ class Exfat:
         struct.pack_into("<I", table, 4, checksum(UPCASE, 32))
         struct.pack_into("<IQ", table, 20, upcase, len(UPCASE))
         root = self.directory(tree, label + alloc + table)
-        used = len(self.heap) // CLUSTER
+        used = self.heap_size // CLUSTER
         assert used < CLUSTERS
+        bitmap_data = bytearray(bitmap_len)
         for i in range(used):
-            self.heap[(bitmap - 2) * CLUSTER + i // 8] |= 1 << (i % 8)
+            bitmap_data[i // 8] |= 1 << (i % 8)
+        self.heap.seek((bitmap - 2) * CLUSTER)
+        self.heap.write(bitmap_data)
         boot = bytearray(SECTOR * 12)
         boot[:11] = b"\xeb\x76\x90EXFAT   "
         struct.pack_into("<QQIIIIIIHH", boot, 64, SYSTEM, VOLUME_SECTORS, FAT_START,
@@ -108,8 +132,11 @@ class Exfat:
         value = checksum((byte for i, byte in enumerate(boot[:11 * SECTOR])
                           if i not in (106, 107, 112)), 32)
         boot[-SECTOR:] = struct.pack("<I", value) * (SECTOR // 4)
-        return (boot + boot + bytes((FAT_START - 24) * SECTOR) + self.fat +
-                bytes((HEAP - FAT_START - FAT_LENGTH) * SECTOR) + self.heap)
+        output.write(boot + boot + bytes((FAT_START - 24) * SECTOR) + self.fat +
+                bytes((HEAP - FAT_START - FAT_LENGTH) * SECTOR))
+        self.heap.seek(0)
+        shutil.copyfileobj(self.heap, output, 1024 * 1024)
+        self.heap.close()
 
 
 directory = Path(sys.argv[1])
@@ -130,16 +157,33 @@ core[488:500] = bytes(12)
 struct.pack_into("<QHH", core, 500, 2, core_sectors - 1, 0x820)
 prefix = (mbr + core).ljust(BOOT * SECTOR, b"\0")
 prefix[(BOOT - 1) * SECTOR:(BOOT - 1) * SECTOR + 8] = b"BASICCFG"
-image = prefix + fat + Exfat().build(directory / "tree")
-language = image.index(b"set orxlang=tr\n") + len(b"set orxlang=")
-keyboard = image.index(b"set orxkeys=us\n") + len(b"set orxkeys=")
-assert language % SECTOR != 511 and keyboard % SECTOR != 511
-assert len(image) % SECTOR == 0 and len(image) <= DISK_SECTORS * SECTOR
-
-with (directory / "system.img").open("wb") as output:
-    output.write(image)
+# Stream large guest files rather than copying the entire image several times in RAM.
+system_image = directory / "system.img"
+with system_image.open("w+b") as output:
+    output.write(prefix)
+    output.write(fat)
+    Exfat().build(directory / "tree", output)
+    image_size = output.tell()
+    assert image_size % SECTOR == 0 and image_size <= DISK_SECTORS * SECTOR
+    output.flush()
+    with mmap.mmap(output.fileno(), image_size, access=mmap.ACCESS_READ) as image:
+        language = image.find(b"set orxlang=tr\n")
+        keyboard = image.find(b"set orxkeys=us\n")
+        assert language >= 0 and keyboard >= 0
+        language += len(b"set orxlang=")
+        keyboard += len(b"set orxkeys=")
+        assert language % SECTOR != 511 and keyboard % SECTOR != 511
     output.truncate(DISK_SECTORS * SECTOR)
 
-# The unwritten tail is the unallocated exFAT heap. Every metadata sector is copied.
-header = struct.pack("<8sIIII", b"ORUXINST", len(image) // SECTOR, language, keyboard, DISK_SECTORS)
-Path(sys.argv[2]).write_bytes(header.ljust(SECTOR, b"\0") + image)
+# Keep the original compact installer payload format by default.
+if len(sys.argv) < 4 or sys.argv[3] != "--system-only":
+    header = struct.pack("<8sIIII", b"ORUXINST", image_size // SECTOR, language, keyboard, DISK_SECTORS)
+    with Path(sys.argv[2]).open("wb") as output, system_image.open("rb") as source:
+        output.write(header.ljust(SECTOR, b"\0"))
+        remaining = image_size
+        while remaining:
+            chunk = source.read(min(remaining, 1024 * 1024))
+            if not chunk:
+                raise OSError("Unexpected end of system image")
+            output.write(chunk)
+            remaining -= len(chunk)
