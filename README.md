@@ -106,3 +106,34 @@ F3 ile Dosyalar açılır. Sol kenar çubuğundan uygulamalara, masaüstüne, in
 - `tools/mines.c` küçük bir Win32 denemesidir. `make build/boot/mines.exe` gerçek PE32 dosyasını üretir. Tahtası sabittir. QEMU'da 11 ve 13 hamleleriyle güvenli kare ve mayın denenebilir.
 
 Medya çözücüsünde stb_image, Ozone görüntü aktarımında zlib puff kullanılır. Lisanslar ilgili kaynak başlıklarındadır.
+
+### Native I/O, bellek sıkıştırması ve Wayland önizlemesi
+
+Bu değişiklikler Orux'un kendi freestanding çekirdeğindedir; Linux çekirdeği
+veya Linux dağıtımı kullanılmaz. x86_64 ELF katmanında çalışma dizini ve
+göreli yol işlemleri, `pipe`, yerel akış/dosya `readv/writev` ve konumlu
+`preadv/pwritev` eklenmiştir (sınırlı soket ve memfd semantiği; tam POSIX
+uyumluluğu değildir). `ramzip` gerçek seyrek ve sıkıştırılmış RAM blok
+deposunu gösterir; `ramzip test` codec doğrulamasıdır. ELF uygulamaları
+`/dev/zram0` üzerinde 1 MiB mantıksal alanı okuyup yazabilir; fiziksel veri
+havuzu 256 KiB, sıkıştırılamaz veri havuzu doldurursa ENOSPC döner. Bu,
+otomatik çekirdek sayfa takası değildir. `drivers ids` PCI donanım kimliğini
+ve Windows INF eşleştirme kimliğini gösterir; Windows SYS/Linux KO dosyalarını
+genel olarak yüklediğini iddia etmez.
+
+Native Wayland önizlemesi `/tmp/orux-wayland-0` UNIX soketine bağlanır:
+`wl_display`, `wl_registry`, `wl_compositor`, `wl_shm` ve sınırlı
+xdg-shell v1, memfd/SCM_RIGHTS, XRGB/ARGB8888 SHM buffer ve commit ile
+BasicOS'un mevcut framebuffer penceresine gerçek piksel aktarımı sağlar.
+Dört bağlantı, sınırlı nesne sayısı, tek görüntü alanı vardır; giriş,
+clipboard, layer-shell, DMA-BUF, çoklu pencere, tam xdg-shell ve güvenli
+çok süreçli compositor henüz tamamlanmadı. Rust tabanlı mevcut LXQt panel
+profilinin gerçek Qt/LXQt uygulamalarıyla çalışması ayrıca doğrulanmalıdır.
+Tam Chromium/Electron, Mach-O ve yabancı kernel sürücüsü uyumluluğu
+henüz doğrulanmış değildir.
+
+`python3 tools/chrome-deps.py <orux-sysroot>` Chrome için verilen ABI
+dosyalarını ve Debian 13 alternatif paket adlarını denetler. Eski curl
+paketleri alternatif olarak ele alınır (sahte ABI sembolik bağlantısı yok).
+Yerel paketlerin bulunması ancak ilk adımdır; sürüm ve dinamik bağlama
+ayrıca doğrulanmalıdır.

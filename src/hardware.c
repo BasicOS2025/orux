@@ -128,3 +128,28 @@ void hardware_delay(unsigned milliseconds) {
     }
     outb(0x61,speaker);
 }
+
+
+/* Read only PCI configuration headers. The exact IDs help locate a native
+ * driver/firmware port; a Windows INF or Linux .ko is not executable here. */
+static void driver_hex(uint32_t value,unsigned digits) {
+    static const char hex[]="0123456789ABCDEF";
+    for (unsigned i=digits;i;i--) printn(hex+((value>>((i-1)*4))&15),1);
+}
+void hardware_driver_ids(void) {
+    for (uint32_t slot=0;slot<65536;++slot) {
+        uint32_t dev=slot<<8,id=pci_read(dev,0);
+        if ((id&65535)==65535) continue;
+        uint32_t cls=pci_read(dev,8)>>8;
+        unsigned major=cls>>16;
+        if (!(major==1||major==2||major==3||major==4||major==0x0c||major==0x0d)) continue;
+        print("PCI\\VEN_"); driver_hex(id&65535,4); print("&DEV_"); driver_hex(id>>16,4);
+        if ((pci_read(dev,0x0c)>>16&0x7f)==0) {
+            uint32_t sub=pci_read(dev,0x2c);
+            print("&SUBSYS_"); driver_hex(sub>>16,4); driver_hex(sub&65535,4);
+        }
+        print(" | Linux PCI ID "); driver_hex(id&65535,4); print(":"); driver_hex(id>>16,4);
+        print(" class "); driver_hex(cls,6); print("\n");
+    }
+    print("Use hardware-specific native driver ports. Foreign .sys/.ko loading is unsupported.\n");
+}

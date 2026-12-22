@@ -24,7 +24,7 @@ if [ -f "$schemas" ] && [ -f "$schema_enums" ] && [ -f "$schema_license" ] && co
     cp "$schema_license" "$schema_dir/LICENSE"
 fi
 cp build/boot/mines.exe "$tree/apps/mines.exe"
-cp build/boot/orux*.elf build/boot/hello*.deb build/boot/hello*.exe build/boot/setup.exe build/boot/cpp*.elf build/boot/*.html "$tree/boot/"
+cp build/boot/orux*.elf build/boot/hello*.deb build/boot/hello*.exe build/boot/setup.exe build/boot/cpp*.elf build/boot/native-abi.elf build/boot/*.html "$tree/boot/"
 cp assets/grub-disk.cfg "$tree/boot/grub/grub.cfg"
 cp /usr/share/grub/unicode.pf2 "$tree/boot/grub/"
 printf 'BasicOS\n' > "$tree/boot/orux.id"

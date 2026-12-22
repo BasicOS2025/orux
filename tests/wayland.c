@@ -1,0 +1,45 @@
+#include "../src/wayland.h"
+#include <assert.h>
+#include <string.h>
+#include <stdio.h>
+static struct orux_wl w;
+static uint8_t pixels[4*4*4],events[4096];
+static size_t event_len;
+static unsigned frames;
+static void put(uint8_t *p,uint32_t n){for(unsigned i=0;i<4;i++)p[i]=(uint8_t)(n>>(8*i));}
+static bool emit(void *ctx,const uint8_t *p,size_t n){(void)ctx;if(n>sizeof(events)-event_len)return false;memcpy(events+event_len,p,n);event_len+=n;return true;}
+static void frame(void *ctx,const uint8_t *p,unsigned width,unsigned height,unsigned stride){
+    (void)ctx;assert(p==pixels&&width==4&&height==4&&stride==16&&p[0]==0x20);++frames;
+}
+static bool request(uint32_t obj,unsigned op,const uint32_t *args,unsigned words,const uint8_t *fd,size_t size) {
+    uint8_t p[128];unsigned n=8+words*4;put(p,obj);put(p+4,n<<16|op);
+    for(unsigned i=0;i<words;i++)put(p+8+4*i,args[i]);
+    return orux_wl_feed(&w,p,n,fd,size,emit,frame,0);
+}
+static void bind(unsigned global,const char *iface,unsigned id) {
+    uint8_t p[64]={0};unsigned sl=(unsigned)strlen(iface)+1,padded=(sl+3)&~3u,sz=24+padded;
+    put(p,2);put(p+4,sz<<16);put(p+8,global);put(p+12,sl);memcpy(p+16,iface,sl);
+    put(p+16+padded,1);put(p+20+padded,id);
+    assert(orux_wl_feed(&w,p,sz,0,0,emit,frame,0));
+}
+int main(void){
+    orux_wl_init(&w);
+    uint8_t first[12]={0};put(first,1);put(first+4,(12<<16)|1);put(first+8,2);
+    assert(orux_wl_feed(&w,first,5,0,0,emit,frame,0));
+    assert(orux_wl_feed(&w,first+5,7,0,0,emit,frame,0));
+    assert(event_len>50);
+    bind(1,"wl_compositor",3);bind(2,"wl_shm",4);bind(3,"xdg_wm_base",5);
+    uint32_t surface[]={6};assert(request(3,0,surface,1,0,0));
+    uint32_t xdg[]={7,6}; assert(request(5,2,xdg,2,0,0));
+    uint32_t top[]={8};assert(request(7,1,top,1,0,0));
+    assert(request(6,6,0,0,0,0)); /* initial xdg configure */
+    uint32_t ack[]={w.serial};assert(request(7,4,ack,1,0,0));
+    memset(pixels,0x20,sizeof pixels);uint32_t pool[]={9,sizeof pixels};
+    assert(request(4,0,pool,2,pixels,sizeof pixels));
+    uint32_t buffer[]={10,0,4,4,16,1};assert(request(9,0,buffer,6,0,0));
+    uint32_t attach[]={10,0,0};assert(request(6,1,attach,3,0,0));
+    uint32_t callback[]={11};assert(request(6,3,callback,1,0,0));
+    assert(request(6,6,0,0,0,0)&&frames==1);
+    uint32_t invalid[]={12,60,4,4,16,1};assert(!request(9,0,invalid,6,0,0));
+    assert(w.failed);puts("WAYLAND_SHM_OK");
+}

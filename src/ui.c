@@ -593,6 +593,16 @@ void ui_guest_frame(const uint8_t *pixels,unsigned w,unsigned h,unsigned channel
     dirty=guest_visible=true;
     ui_draw();
 }
+void ui_guest_wayland_frame(const uint8_t *pixels,unsigned w,unsigned h,unsigned stride) {
+    if (!pixels||!w||!h||w>4096||h>4096||stride<w*4u) return;
+    for (unsigned y=0;y<600;y++)
+        for (unsigned x=0;x<800;x++) {
+            const uint8_t *bgra=pixels+(y*h/600)*stride+(x*w/800)*4;
+            guest_pixels[y*800+x]=((uint32_t)bgra[2]<<16)|((uint32_t)bgra[1]<<8)|bgra[0];
+        }
+    dirty=guest_visible=true;
+    ui_draw();
+}
 static void chrome(struct area window) {
     const struct window_colors *colors=theme();
     rounded((struct area){window.x+3,window.y+6,window.w,window.h},17,0x080f15,116);

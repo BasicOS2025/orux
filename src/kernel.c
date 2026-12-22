@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "os.h"
+#include "ramzip.h"
 
 #define COM1 0x3f8
 static struct file boot_files[40];
@@ -303,10 +304,18 @@ void shell_run(char *cmd) {
         print(tr("Bu komut için sudo kullanın.\n","Use sudo for this command.\n"));
         return;
     }
-    if (eq(cmd,"help")) print("time [sync|UTC|UTC+03:00]  help  uname  free  ls  pwd  echo  cat\napt update | apt list | apt install <paket>\ndpkg -i <dosya.deb>  run <dosya>  rng  drivers\nweb <adres>  ping <host>  ip  proxy <http://host:port|off>  sudo <komut>\ndesktop  lock  reboot\n");
+    if (eq(cmd,"help")) print("time [sync|UTC|UTC+03:00]  help  uname  free  ls  pwd  echo  cat\napt update | apt list | apt install <paket>\ndpkg -i <dosya.deb>  run <dosya>  rng  ramzip  drivers\nweb <adres>  ping <host>  ip  proxy <http://host:port|off>  sudo <komut>\ndesktop  lock  reboot\n");
     else if (eq(cmd,"time")) clock_command(arg);
     else if (eq(cmd,"uname")) { print("BasicOS "); print(arch_name()); print("\n"); }
-    else if (eq(cmd,"drivers")) print_drivers();
+    else if (eq(cmd,"drivers")) { if (eq(arg,"ids")) hardware_driver_ids(); else print_drivers(); }
+    else if (eq(cmd,"ramzip")) {
+        unsigned pages,bytes;
+        ramzip_info(&pages,&bytes);
+        print("RAMZIP /dev/zram0: "); number(RAMZIP_SIZE/1024);
+        print(" KiB logical, "); number(pages); print(" allocated pages, ");
+        number(bytes); print(" / "); number(RAMZIP_POOL); print(" compressed bytes\n");
+        if (eq(arg,"test")) print(ramzip_selftest()?"RAMZIP_OK\n":"RAMZIP_FAIL\n");
+    }
     else if (eq(cmd,"lock")) ui_lock();
     else if (eq(cmd,"ping")) {
         if (*arg) net_ping(arg); else print("ping <host>\n");

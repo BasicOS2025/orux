@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "os.h"
+#include "ramzip.h"
+#include "wayland.h"
 #include "wine_string.h"
 #include "win_security.h"
 #include "win_token.h"
@@ -156,7 +158,7 @@ struct guest_worker {
     bool external;
 };
 struct elf_address_space;
-struct elf_file { struct exfat_node node; uint64_t offset, mem_size; uint8_t *mem_data; char path[256]; unsigned seals, descriptor_flags, socket, stdio, open_flags, temp_slot; bool open, memfd, readonly, temporary, proc_memory; };
+struct elf_file { struct exfat_node node; uint64_t offset, mem_size; uint8_t *mem_data; char path[256]; unsigned seals, descriptor_flags, socket, stdio, open_flags, temp_slot; bool open, memfd, readonly, temporary, proc_memory, ramzip; };
 struct process_ref {
     uint32_t handle,access;
     struct child_process *child;
@@ -252,7 +254,7 @@ static struct elf_address_space render_spaces[RENDER_SLOTS];
 static struct elf_socket {
     unsigned rights_count;
     struct elf_file rights[16];
-    unsigned peer, length, offset, references, flags;
+    unsigned peer, length, offset, references, flags, wayland;
     struct inet_endpoint endpoint;
     bool packet, pass_credentials,event,semaphore,network,netlink;
     bool listening,notify;
@@ -261,6 +263,27 @@ static struct elf_socket {
     uint64_t counter;
     uint8_t data[4096];
 } elf_sockets[ELF_FD_SLOTS];
+enum { ORUX_WL_CONNECTIONS=4 };
+static struct { bool used; struct orux_wl state; } wayland_connections[ORUX_WL_CONNECTIONS];
+static bool elf_wayland_emit(void *context,const uint8_t *data,size_t size) {
+    struct elf_socket *socket=context;
+    if (size>sizeof(socket->data)-socket->length) return false;
+    memcpy(socket->data+socket->length,data,size);
+    socket->length+=(unsigned)size;
+    return true;
+}
+static void elf_wayland_frame(void *context,const uint8_t *pixels,unsigned width,unsigned height,unsigned stride) {
+    (void)context;
+    ui_guest_wayland_frame(pixels,width,height,stride);
+    print("Wayland SHM frame ready\n");
+}
+static int elf_wayland_send(struct elf_socket *socket,const uint8_t *data,size_t size,
+                           const uint8_t *pixels,size_t capacity) {
+    if (!socket->wayland||size>ORUX_WL_WIRE) return -90;
+    if (!orux_wl_feed(&wayland_connections[socket->wayland-1].state,data,size,
+                      pixels,capacity,elf_wayland_emit,elf_wayland_frame,socket)) return -71;
+    return (int)size;
+}
 enum { ELF_TMP_FILES=1024, ELF_TMP_PATH=256, ELF_TMP_CAPACITY=16384 };
 struct elf_tmp_file { char path[ELF_TMP_PATH]; uint8_t local[ELF_TMP_CAPACITY],*data; size_t length,capacity; unsigned refs; bool used,symlink,mapped; };
 /* Keep mapped storage alive after unlink and close, until the ELF process exits. */
@@ -474,7 +497,10 @@ static void elf_socket_close(unsigned id) {
         if (f->socket) elf_socket_close(f->socket);
         if (f->temporary) elf_tmp_release(f->temp_slot);
     }
-    if (socket->peer) elf_sockets[socket->peer-1].peer=0;
+    if (socket->wayland) {
+        wayland_connections[socket->wayland-1].used=false;
+        if (socket->peer) memset(&elf_sockets[socket->peer-1],0,sizeof(elf_sockets[0]));
+    } else if (socket->peer) elf_sockets[socket->peer-1].peer=0;
     if (socket->pending) elf_socket_close(socket->pending);
     memset(socket,0,sizeof(*socket));
 }
@@ -1033,7 +1059,7 @@ static bool elf_load(const struct executable *source,struct vm *vm) {
         vm->elf_space->storage=arena;
         vm->elf_space->stack=arena+image_size;
         vm->elf_space->size=ARENA;
-        if (!vm->elf_child_process) memset(elf_sockets,0,sizeof(elf_sockets));
+        if (!vm->elf_child_process) { memset(elf_sockets,0,sizeof(elf_sockets)); memset(wayland_connections,0,sizeof(wayland_connections)); }
         if (!vm->elf_child_process) memset(elf_watches,0,sizeof(elf_watches));
         vm->elf_space->next_reservation=UINT64_C(1)<<32;
     }
@@ -2229,6 +2255,30 @@ static int elf_message(struct vm *vm,uint64_t fd,uint64_t ptr,unsigned flags,boo
     if (count>1024) return -90;
     const uint8_t *iov=read_memory(vm,disk_le64(msg+16),count*16);
     if (count&&!iov) return -14;
+    if (send&&s->wayland) {
+        uint8_t packet[ORUX_WL_WIRE];
+        unsigned total=0;
+        for (unsigned i=0;i<count;i++) {
+            uint64_t n=disk_le64(iov+16*i+8);
+            if (n>sizeof(packet)-total) return -90;
+            const uint8_t *data=n?read_memory(vm,disk_le64(iov+16*i),n):NULL;
+            if (n&&!data) return -14;
+            if (n) memcpy(packet+total,data,n);
+            total+=(unsigned)n;
+        }
+        const uint8_t *pixels=NULL; size_t size=0;
+        if (capacity) {
+            const uint8_t *c=read_memory(vm,control,capacity);
+            if (!c) return -14;
+            if (capacity<20||disk_le64(c)!=20||le32(c+8)!=1||le32(c+12)!=1) return -22;
+            unsigned from=le32(c+16);
+            if (from<3||from>=ELF_FD_LIMIT||!vm->linux_files[from-3].open) return -9;
+            const struct elf_file *file=&vm->linux_files[from-3];
+            if (!file->memfd||!file->mem_data||!file->mem_size) return -95;
+            pixels=file->mem_data;size=(size_t)file->mem_size;
+        }
+        return elf_wayland_send(s,packet,total,pixels,size);
+    }
     if (send) {
         if (!s->peer) return -32;
         s=&elf_sockets[s->peer-1];
@@ -2448,6 +2498,92 @@ static int inet_mmsg_call(struct vm *vm,struct inet_endpoint *e,uint64_t *r,bool
     }
     return (int)completed;
 }
+static int64_t elf_local_vector(struct vm *vm,const uint64_t *r) {
+    uint64_t fd=r[DI],count=r[DX],total=0;
+    unsigned stream=elf_stdio(vm,fd);
+    bool writing=r[AX]==20||r[AX]==296;
+    bool positioned=r[AX]==295||r[AX]==296;
+    struct elf_file *file=fd>=3&&fd<ELF_FD_LIMIT&&vm->linux_files[fd-3].open?&vm->linux_files[fd-3]:NULL;
+    if (!stream&&!file) return -9;
+    if (count>1024) return -22;
+    if (positioned&&(!file||file->socket||stream)) return -29;
+    uint64_t offset=positioned?(r[10]|(r[8]<<32)):(file?file->offset:0);
+    if (positioned&&(int64_t)offset<0) return -22;
+    struct elf_socket *socket=file&&file->socket?&elf_sockets[file->socket-1]:NULL;
+    if(socket&&(socket->event||socket->notify||socket->packet||socket->netlink||socket->listening)) return -95;
+    if(socket&&((writing&&(socket->flags&3)==0)||(!writing&&(socket->flags&3)==1))) return -9;
+    if(stream&&((writing&&stream==1)||(!writing&&(stream==2||stream==3)))) return -9;
+    if(file&&!socket&&!stream&&((writing&&file->readonly)||(!writing&&(file->open_flags&3)==1))) return -9;
+    uint8_t wlbuf[ORUX_WL_WIRE]; unsigned wlcount=0;
+    for(uint64_t i=0;i<count;i++) {
+        if(r[SI]>UINT64_MAX-16*i) return total?(int64_t)total:-14;
+        const uint8_t *v=read_memory(vm,r[SI]+16*i,16);
+        if(!v) return total?(int64_t)total:-14;
+        uint64_t addr=disk_le64(v),len=disk_le64(v+8);
+        if(!len) continue;
+        if(len>INT32_MAX||total>INT32_MAX-len) return total?(int64_t)total:-22;
+        uint8_t *buf=memory_access(vm,addr,len,!writing,NULL);
+        if(!buf) return total?(int64_t)total:-14;
+        size_t n=(size_t)len;
+        if(socket) {
+            if(socket->wayland&&writing) {
+                if(n>sizeof(wlbuf)-wlcount) return -90;
+                memcpy(wlbuf+wlcount,buf,n);wlcount+=(unsigned)n;continue;
+            }
+            if(writing) {
+                if(!socket->peer) return total?(int64_t)total:-32;
+                struct elf_socket *peer=&elf_sockets[socket->peer-1];
+                if(n>sizeof(peer->data)-peer->length)n=sizeof(peer->data)-peer->length;
+                if(!n) return total?(int64_t)total:-11;
+                memcpy(peer->data+peer->length,buf,n);peer->length+=(unsigned)n;
+            } else {
+                if(!socket->length) return total?(int64_t)total:(socket->peer?-11:0);
+                if(n>socket->length)n=socket->length;
+                memcpy(buf,socket->data,n);socket->length-=(unsigned)n;
+                memmove(socket->data,socket->data+n,socket->length);
+            }
+        } else if(stream) {
+            if(!writing)return (int64_t)total;
+            if(stream!=4)printn(buf,n);
+        } else if(file->ramzip) {
+            if(offset>=RAMZIP_SIZE)n=0;
+            else n=writing?ramzip_write((uint32_t)offset,buf,n):ramzip_read((uint32_t)offset,buf,n);
+            if(writing&&!n)return total?(int64_t)total:-28;
+        } else if(file->temporary) {
+            struct elf_tmp_file *tmp=&elf_tmp_files[file->temp_slot-1];
+            if(writing) {
+                if(file->open_flags&0x400)offset=tmp->length;
+                if(offset>UINT64_MAX-n||!elf_tmp_reserve(vm,tmp,offset+n,false)) return total?(int64_t)total:-28;
+                if(offset>tmp->length)memset(tmp->data+tmp->length,0,offset-tmp->length);
+                memcpy(tmp->data+offset,buf,n);
+                if(tmp->length<offset+n)tmp->length=(size_t)(offset+n);
+                file->node.length=tmp->length;elf_notify(tmp->path,2);
+            } else {
+                uint64_t left=offset<tmp->length?tmp->length-offset:0;
+                if(n>left)n=(size_t)left;
+                if(n)memcpy(buf,tmp->data+offset,n);
+            }
+        } else if(file->memfd) {
+            uint64_t left=offset<file->mem_size?file->mem_size-offset:0;
+            if(writing&&(file->seals&8))return total?(int64_t)total:-1;
+            if(n>left)n=(size_t)left;
+            if(writing&&!n)return total?(int64_t)total:-28;
+            if(n&&writing)memcpy(file->mem_data+offset,buf,n);
+            else if(n)memcpy(buf,file->mem_data+offset,n);
+        } else {
+            if(writing)return total?(int64_t)total:-30;
+            if(file->node.directory)return total?(int64_t)total:-21;
+            uint64_t left=offset<file->node.length?file->node.length-offset:0;
+            if(n>left)n=(size_t)left;
+            if(n&&!exfat_read(&file->node,offset,buf,n))return total?(int64_t)total:-5;
+        }
+        total+=n;
+        if(file&&!socket&&!stream) { offset+=n;if(!positioned)file->offset=offset; }
+        if(n<len)break;
+    }
+    if(socket&&socket->wayland&&writing)return elf_wayland_send(socket,wlbuf,wlcount,NULL,0);
+    return (int64_t)total;
+}
 static int elf_netlink_call(struct vm *vm,struct elf_socket *s,uint64_t *r) {
     unsigned op=(unsigned)r[AX];
     if (op==49||op==42) {
@@ -2580,7 +2716,7 @@ static int elf_unix_socket(struct vm *vm,uint64_t *r) {
         if (r[DX]) return -93;
         if (fd==ELF_FD_SLOTS||id==ELF_FD_SLOTS) return -24;
         flags=r[SI];
-        elf_sockets[id]=(struct elf_socket){.references=1};
+        elf_sockets[id]=(struct elf_socket){.references=1,.flags=2|(flags&0x800)};
     } else {
         if (r[DI]<3||r[DI]>=ELF_FD_LIMIT||!vm->linux_files[r[DI]-3].open) return -9;
         unsigned handle=vm->linux_files[r[DI]-3].socket;
@@ -2629,6 +2765,7 @@ static int elf_unix_socket(struct vm *vm,uint64_t *r) {
                 }
             }
             if (op==49) {
+                if (len==sizeof("/tmp/orux-wayland-0")-1&&!memcmp(name,"/tmp/orux-wayland-0",len)) return -98;
                 if (s->name_len) return -22;
                 if (listener) return -98;
                 memcpy(s->name,name,len);
@@ -2637,6 +2774,18 @@ static int elf_unix_socket(struct vm *vm,uint64_t *r) {
             }
             if (s->peer) return -106;
             if (s->listening) return -22;
+            if (!listener&&len==sizeof("/tmp/orux-wayland-0")-1&&
+                !memcmp(name,"/tmp/orux-wayland-0",len)) {
+                unsigned index=0;
+                while(index<ORUX_WL_CONNECTIONS&&wayland_connections[index].used) ++index;
+                if (index==ORUX_WL_CONNECTIONS||id==ELF_FD_SLOTS) return -24;
+                wayland_connections[index].used=true;
+                orux_wl_init(&wayland_connections[index].state);
+                elf_sockets[id]=(struct elf_socket){.references=1,.peer=handle,.flags=2};
+                s->peer=id+1;s->wayland=index+1;
+                memcpy(s->name,name,len);s->name_len=len;
+                return 0;
+            }
             if (!listener) return *name?-2:-111;
             if (!listener->listening) return -111;
             if (listener->pending) return -11;
@@ -4530,7 +4679,7 @@ static uint64_t initialize_vm(struct vm *vm) {
             argument=end;
         }
         stack[count++]=0; /* argv */
-        const char *env[]={"PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin","LANG=C","TERM=dumb",
+        const char *env[]={"PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin","LANG=C","TERM=dumb","WAYLAND_DISPLAY=/tmp/orux-wayland-0",
                            eq(vm->elf_path,"/opt/google/chrome/chrome")?"HOME=/tmp":
                            security_authorized()?"HOME=/root":"HOME=/home/basic"};
         for (unsigned i=0;i<sizeof(env)/sizeof(*env);++i) {
@@ -7018,11 +7167,14 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     uint64_t fd=r[DI];
                     if (elf_stdio(vm,fd)==4) r[AX]=fd>=3&&!(vm->linux_files[fd-3].open_flags&3)?(uint64_t)-9:r[DX];
                     else if (positioned&&(fd<3||fd>=ELF_FD_LIMIT||!vm->linux_files[fd-3].open||
-                                     !vm->linux_files[fd-3].temporary)) r[AX]=(uint64_t)(int64_t)-9;
+                                     (!vm->linux_files[fd-3].temporary&&!vm->linux_files[fd-3].ramzip))) r[AX]=(uint64_t)(int64_t)-9;
                     else if (positioned&&(int64_t)r[10]<0) r[AX]=(uint64_t)(int64_t)-22;
                     else if (fd>=3&&fd<ELF_FD_LIMIT&&vm->linux_files[fd-3].open&&vm->linux_files[fd-3].socket) {
                         struct elf_socket *socket=&elf_sockets[vm->linux_files[fd-3].socket-1];
-                        if (socket->event) {
+                        if (socket->wayland) {
+                            if (r[DX]&&!bytes) r[AX]=(uint64_t)(int64_t)-14;
+                            else r[AX]=(uint64_t)(int64_t)elf_wayland_send(socket,bytes,(size_t)r[DX],NULL,0);
+                        } else if (socket->event) {
                             uint64_t value=bytes&&r[DX]>=8?read_pointer(bytes,8):0;
                             if (r[DX]<8||value==UINT64_MAX) r[AX]=(uint64_t)(int64_t)-22;
                             else if (!bytes) r[AX]=(uint64_t)(int64_t)-14;
@@ -7046,6 +7198,18 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                                 peer->length+=(unsigned)count;
                                 r[AX]=count;
                             }
+                        }
+                    } else if (fd>=3&&fd<ELF_FD_LIMIT&&vm->linux_files[fd-3].open&&vm->linux_files[fd-3].ramzip) {
+                        struct elf_file *file=&vm->linux_files[fd-3];
+                        uint64_t start=positioned?r[10]:file->offset;
+                        if (file->readonly) r[AX]=(uint64_t)(int64_t)-9;
+                        else if (!bytes&&r[DX]) r[AX]=(uint64_t)(int64_t)-14;
+                        else if (!r[DX]) r[AX]=0;
+                        else if (start>=RAMZIP_SIZE) r[AX]=(uint64_t)(int64_t)-28;
+                        else {
+                            size_t moved=ramzip_write((uint32_t)start,bytes,(size_t)r[DX]);
+                            if (!positioned) file->offset+=moved;
+                            r[AX]=moved?moved:(uint64_t)(int64_t)-28;
                         }
                     } else if (fd>=3&&fd<ELF_FD_LIMIT&&vm->linux_files[fd-3].open&&vm->linux_files[fd-3].temporary) {
                         if (vm->linux_files[fd-3].readonly) r[AX]=(uint64_t)(int64_t)-9;
@@ -7184,6 +7348,18 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                                 .proc_memory=true,.open_flags=flags,
                                 .descriptor_flags=(flags&0x80000u)!=0};
                             vm->linux_files[slot].node.length=vm->elf_map_limit;
+                            r[AX]=slot+3;
+                        }
+                    } else if (path&&eq(path,"/dev/zram0")) {
+                        unsigned slot=0;
+                        while (slot<ELF_FD_SLOTS&&vm->linux_files[slot].open) ++slot;
+                        if ((flags&3)==3||(flags&0x10000u)) r[AX]=(int64_t)-22;
+                        else if (flags&0x240u) r[AX]=(int64_t)-22;
+                        else if (slot==ELF_FD_SLOTS) r[AX]=(int64_t)-24;
+                        else {
+                            vm->linux_files[slot]=(struct elf_file){.open=true,.ramzip=true,
+                                .readonly=(flags&3)==0,.open_flags=flags,.descriptor_flags=!!(flags&0x80000)};
+                            vm->linux_files[slot].node.length=RAMZIP_SIZE;
                             r[AX]=slot+3;
                         }
                     } else if (path&&eq(path,"/dev/null")) {
@@ -7359,7 +7535,23 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     else if (stream) r[AX]=stream!=1?(uint64_t)(int64_t)-9:
                         r[AX]==17?(uint64_t)(int64_t)-29:0;
                     else if (fd<3||fd>=ELF_FD_LIMIT||!vm->linux_files[fd-3].open) r[AX]=(uint64_t)(int64_t)-9;
-                    else if (vm->linux_files[fd-3].socket) {
+                    else if (vm->linux_files[fd-3].ramzip) {
+                        struct elf_file *file=&vm->linux_files[fd-3];
+                        if (file->open_flags%4==1) r[AX]=(uint64_t)(int64_t)-9;
+                        else {
+                            if (r[AX]!=17) offset=file->offset;
+                            size_t count=offset>=RAMZIP_SIZE?0:(size_t)(RAMZIP_SIZE-offset);
+                            if (count>requested) count=(size_t)requested;
+                            uint8_t *out=count?memory(vm,r[SI],count):NULL;
+                            if (requested&&r[AX]==17&&(int64_t)offset<0) r[AX]=(uint64_t)(int64_t)-22;
+                            else if (count&&!out) r[AX]=(uint64_t)(int64_t)-14;
+                            else {
+                                size_t moved=count?ramzip_read((uint32_t)offset,out,count):0;
+                                if (r[AX]!=17) file->offset+=moved;
+                                r[AX]=moved;
+                            }
+                        }
+                    } else if (vm->linux_files[fd-3].socket) {
                         struct elf_socket *socket=&elf_sockets[vm->linux_files[fd-3].socket-1];
                         if (r[AX]==17) r[AX]=(uint64_t)(int64_t)-29;
                         else if (!(socket->flags&0x800)&&vm->linux_thread_count>1&&
@@ -8061,8 +8253,8 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             r[AX]=(uint64_t)(int64_t)pid;
                         }
                     }
-                } else if (r[AX]==293) { /* pipe2 */
-                    uint64_t flags=r[SI];
+                } else if (r[AX]==22||r[AX]==293) { /* pipe / pipe2 */
+                    uint64_t flags=r[AX]==293?r[SI]:0;
                     uint8_t *out=memory(vm,r[DI],8);
                     if (flags&~UINT64_C(0x80800)) r[AX]=(uint64_t)(int64_t)-22;
                     else if (!out) r[AX]=(uint64_t)(int64_t)-14;
@@ -8241,22 +8433,8 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         if (!out) r[AX]=(uint64_t)(int64_t)-14;
                         else { put_pointer(out,vm->linux_fs_base,8); r[AX]=0; }
                     } else r[AX]=(uint64_t)(int64_t)-22;
-                } else if (r[AX]==20) {
-                    if (elf_stdio(vm,r[DI])<2||r[DX]>1024) r[AX]=(uint64_t)(int64_t)-22;
-                    else {
-                        uint64_t total=0;
-                        bool valid=true;
-                        for (uint64_t i=0;i<r[DX];++i) {
-                            const uint8_t *entry=read_memory(vm,r[SI]+16*i,16);
-                            if (!entry) { valid=false; break; }
-                            uint64_t address=read_pointer(entry,8),length=read_pointer(entry+8,8);
-                            const uint8_t *bytes=read_memory(vm,address,length);
-                            if (!bytes||length>SIZE_MAX-total) { valid=false; break; }
-                            if (elf_stdio(vm,r[DI])!=4) printn(bytes,(size_t)length);
-                            total+=length;
-                        }
-                        r[AX]=valid?total:(uint64_t)(int64_t)-14;
-                    }
+                } else if (r[AX]==19||r[AX]==20||r[AX]==295||r[AX]==296) {
+                    r[AX]=(uint64_t)elf_local_vector(vm,r);
                 } else if (r[AX]==9&&vm->elf_space) {
                     uint64_t requested=r[DI],length=r[SI],flags=r[10];
                     uint64_t start=vm->elf_map_next;

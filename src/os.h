@@ -74,6 +74,7 @@ void e1000_send(const uint8_t *data,size_t length);
 size_t e1000_receive(uint8_t *data,size_t capacity);
 uint32_t pci_find_class(uint32_t class_code,uint32_t mask);
 void hardware_scan(void);
+void hardware_driver_ids(void);
 void hardware_delay(unsigned milliseconds);
 const char *wifi_name(void);
 const char *bluetooth_name(void);
@@ -187,6 +188,7 @@ uint32_t resident_kib(void);
 bool rtc_epoch(uint64_t *epoch);
 bool png_present(const uint8_t *,size_t);
 void ui_guest_frame(const uint8_t *,unsigned,unsigned,unsigned,unsigned);
+void ui_guest_wayland_frame(const uint8_t *,unsigned,unsigned,unsigned);
 
 
 struct tcp { uint32_t dest, seq, ack; uint16_t src_port,dst_port; };
