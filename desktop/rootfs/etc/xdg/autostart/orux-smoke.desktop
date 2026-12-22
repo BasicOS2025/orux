@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Orux VM smoke test
+Exec=sh -c "orux-smoke 2>&1 | systemd-cat -t orux-smoke"
+OnlyShowIn=LXQt;
+NoDisplay=true

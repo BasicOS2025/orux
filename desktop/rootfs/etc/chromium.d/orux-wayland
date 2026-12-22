@@ -1,0 +1,2 @@
+# The Linux kernel supplies the actual process and namespace sandbox.
+export CHROMIUM_FLAGS="${CHROMIUM_FLAGS:-} --ozone-platform=wayland"

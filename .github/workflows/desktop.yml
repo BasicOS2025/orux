@@ -1,0 +1,38 @@
+name: Orux LXQt Wayland
+on:
+  push:
+    paths: ['desktop/**', 'tools/build-desktop.sh', 'tests/desktop-smoke.py', 'tests/desktop-manifest.py', 'src/exec.c', '.github/workflows/desktop.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  desktop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate manifest and native interpreter
+        run: |
+          python3 tests/desktop-manifest.py
+          gcc -std=gnu11 -ffreestanding -fno-pie -fno-pic -fno-stack-protector -mno-sse -mno-mmx -msoft-float -Wall -Wextra -Werror -Isrc -Isrc/compat -m64 -mno-red-zone -c src/exec.c -o /tmp/orux-exec64.o
+          gcc -std=gnu11 -ffreestanding -fno-pie -fno-pic -fno-stack-protector -mno-sse -mno-mmx -msoft-float -Wall -Wextra -Werror -Isrc -Isrc/compat -m32 -march=i386 -c src/exec.c -o /tmp/orux-exec32.o
+      - name: Build native Linux desktop ISO in disposable Debian container
+        run: |
+          docker run --rm --privileged -v "$PWD:/src" -w /src debian:trixie-slim sh -ec '
+            apt-get update
+            apt-get install -y live-build debootstrap xorriso squashfs-tools dosfstools syslinux-common isolinux grub-efi-amd64-bin grub-pc-bin ca-certificates curl unzip
+            ./tools/build-desktop.sh
+          '
+      - name: Preserve ISO
+        uses: actions/upload-artifact@v4
+        with:
+          name: Orux-Desktop-amd64
+          path: |
+            build/Orux-Desktop.iso
+            build/Orux-Desktop.iso.sha256
+          compression-level: 0
+      - name: Boot and test LXQt, Chromium, Electron, Rust and drivers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 xorriso
+          python3 tests/desktop-smoke.py build/Orux-Desktop.iso

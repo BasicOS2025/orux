@@ -1,0 +1,58 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+set -eu
+grep -qw orux.smoke=1 /proc/cmdline || exit 0
+# Runs only inside the real desktop user session when explicitly requested at boot.
+exec 2>&1
+tmp=$(mktemp -d)
+chromium_pid=
+cleanup() {
+    if [ -n "$chromium_pid" ]; then kill "$chromium_pid" 2>/dev/null || true; wait "$chromium_pid" 2>/dev/null || true; fi
+    rm -rf "$tmp"
+}
+trap cleanup EXIT
+test "$(id -u)" -ne 0
+test "${XDG_SESSION_TYPE:-}" = wayland
+test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
+wayland-info > "$tmp/wayland"
+grep -q 'wl_compositor' "$tmp/wayland"
+# Wait for the real LXQt panel, not merely a compositor with a blank screen.
+for i in $(seq 1 90); do
+    if pgrep -u "$(id -u)" -x lxqt-panel >/dev/null; then break; fi
+    sleep 1
+done
+pgrep -u "$(id -u)" -x lxqt-session >/dev/null
+pgrep -u "$(id -u)" -x lxqt-panel >/dev/null
+echo LXQT_WAYLAND_OK
+rustc /usr/local/share/orux-smoke/io.rs -o "$tmp/rust-io"
+"$tmp/rust-io" "$tmp"
+# The Chromium launcher uses the real multiprocess sandbox. No --no-sandbox.
+chromium --ozone-platform=wayland --no-first-run --no-default-browser-check \
+    --disable-background-networking --user-data-dir="$tmp/chromium" \
+    --remote-debugging-port=0 'data:text/html,<title>Orux Chromium OK</title><h1>Orux Chromium OK</h1>' &
+chromium_pid=$!
+python3 - "$tmp/chromium/DevToolsActivePort" <<'PY'
+import json, pathlib, sys, time, urllib.request
+port_file = pathlib.Path(sys.argv[1])
+for _ in range(120):
+    try:
+        port = int(port_file.read_text().splitlines()[0])
+        pages = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=2))
+        if any(p.get("type") == "page" and p.get("title") == "Orux Chromium OK" for p in pages):
+            print("CHROMIUM_WAYLAND_OK")
+            break
+    except (OSError, ValueError, IndexError):
+        pass
+    time.sleep(1)
+else:
+    raise SystemExit("Chromium page never rendered")
+PY
+timeout 180 orux-electron /usr/local/share/orux-smoke/main.js
+orux-drivers --json > "$tmp/drivers.json"
+python3 - "$tmp/drivers.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r and any(x["driver"] for x in r)
+print("DRIVERS_OK")
+PY
+echo ORUX_DESKTOP_SMOKE_OK

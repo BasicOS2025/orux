@@ -179,6 +179,7 @@ struct vm {
     uint32_t linux_altstack_flags;
     const char *elf_path;
     char elf_arguments[512];
+    char elf_cwd[GUEST_PATH_MAX];
     uint64_t elf_signal_mask;
     unsigned null_stdio,elf_closed_stdio, linux_thread_serial;
     unsigned linux_thread_count, linux_current_thread;
@@ -4662,6 +4663,7 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
     extra_capacity=capacity;
     memset(task,0,sizeof(*task));
     task->pid=task->cpu.tid=forked->pid;
+    strcopy(task->elf_cwd,forked->elf_cwd,sizeof(task->elf_cwd));
     task->linux_thread_serial=task->pid-1;
     task->elf_child_process=true;
     task->elf_path=parent->elf_path;
@@ -4853,6 +4855,7 @@ static bool elf_resolve_at_path(const struct vm *vm,uint64_t dirfd,const char *p
     if (!path) return false;
     const char *base="/";
     if (*path&&*path!='/') {
+        if (vm->elf_cwd[0]) base=vm->elf_cwd;
         if ((int64_t)dirfd!=-100) {
             if (dirfd<3||dirfd>=ELF_FD_LIMIT||!vm->linux_files[dirfd-3].open||
                 !vm->linux_files[dirfd-3].node.directory||!vm->linux_files[dirfd-3].path[0]) return false;
@@ -7111,13 +7114,44 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             r[AX]=offset;
                         }
                     }
+                } else if (r[AX]==79) { /* getcwd: Linux returns bytes including NUL. */
+                    const char *cwd=vm->elf_cwd[0]?vm->elf_cwd:"/";
+                    size_t length=strlen(cwd)+1;
+                    uint8_t *out=r[SI]>=length?memory(vm,r[DI],length):NULL;
+                    if (!r[SI]) r[AX]=(uint64_t)(int64_t)-22;
+                    else if (r[SI]<length) r[AX]=(uint64_t)(int64_t)-34;
+                    else if (!out) r[AX]=(uint64_t)(int64_t)-14;
+                    else { memcpy(out,cwd,length); r[AX]=length; }
+                } else if (r[AX]==80||r[AX]==81) { /* chdir / fchdir */
+                    char absolute[GUEST_PATH_MAX];
+                    struct exfat_node node;
+                    int result=0;
+                    if (r[AX]==81) {
+                        uint64_t fd=r[DI];
+                        if (fd<3||fd>=ELF_FD_LIMIT||!vm->linux_files[fd-3].open) result=-9;
+                        else if (!vm->linux_files[fd-3].node.directory) result=-20;
+                        else if (!vm->linux_files[fd-3].path[0]) result=-2;
+                        else strcopy(absolute,vm->linux_files[fd-3].path,sizeof(absolute));
+                    } else {
+                        const char *path=win_string(vm,r[DI],4096);
+                        if (!path) result=-14;
+                        else if (!*path) result=-2;
+                        else if (!elf_resolve_at_path(vm,UINT64_MAX-99,path,absolute)) result=-36;
+                    }
+                    if (!result) {
+                        if (eq(absolute,"/")||disk_system_stat(absolute,&node)) {
+                            if (!eq(absolute,"/")&&!node.directory) result=-20;
+                            else strcopy(vm->elf_cwd,absolute,sizeof(vm->elf_cwd));
+                        } else result=-2;
+                    }
+                    r[AX]=(uint64_t)(int64_t)result;
                 } else if (r[AX]==2||r[AX]==85||r[AX]==257) {
                     bool relative=r[AX]==257;
                     const char *path=win_string(vm,r[relative?SI:DI],4096);
                     char resolved[GUEST_PATH_MAX];
-                    if (relative&&path&&*path&&*path!='/') {
-                        if (!elf_resolve_at_path(vm,r[DI],path,resolved)) {
-                            print("Chrome openat relative fail fd "); number((uint32_t)r[DI]);
+                    if (path&&*path&&*path!='/') {
+                        if (!elf_resolve_at_path(vm,relative?r[DI]:UINT64_MAX-99,path,resolved)) {
+                            print("ELF relative open failed, dirfd "); number(relative?(uint32_t)r[DI]:(uint32_t)-100);
                             print(" path "); print(path); print("\n");
                             path=NULL;
                         } else path=resolved;
@@ -7189,6 +7223,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                                ((flags&0x10000u)||(disk_system_stat(path,&node)&&node.directory))) {
                         if (!disk_system_stat(path,&node)) r[AX]=(uint64_t)(int64_t)-2;
                         else if (!node.directory) r[AX]=(uint64_t)(int64_t)-20;
+                        else if (strlen(path)>=sizeof(vm->linux_files[0].path)) r[AX]=(uint64_t)(int64_t)-36;
                         else {
                             unsigned fd=0;
                             while (fd<ELF_FD_SLOTS&&vm->linux_files[fd].open) ++fd;
@@ -7236,6 +7271,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     else if ((flags&3)!=0) r[AX]=(uint64_t)(int64_t)-13;
                     else if (!disk_system_stat(path,&node)) r[AX]=(uint64_t)(int64_t)-2;
                     else if ((flags&0x10000u)&&!node.directory) r[AX]=(uint64_t)(int64_t)-20;
+                    else if (node.directory&&strlen(path)>=sizeof(vm->linux_files[0].path)) r[AX]=(uint64_t)(int64_t)-36;
                     else {
                         unsigned fd=0;
                         while (fd<ELF_FD_SLOTS&&vm->linux_files[fd].open) ++fd;
@@ -7457,9 +7493,14 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     bool at=r[AX]==263;
                     const char *path=win_string(vm,at?r[SI]:r[DI],4096);
                     const char *dest=r[AX]==82?win_string(vm,r[SI],4096):NULL;
-                    if (r[AX]==82&&!dest) r[AX]=(uint64_t)(int64_t)-14;
+                    char source_path[GUEST_PATH_MAX],dest_path[GUEST_PATH_MAX];
+                    if (!path||(r[AX]==82&&!dest)) r[AX]=(uint64_t)(int64_t)-14;
                     else if (at&&r[DX]) r[AX]=(uint64_t)(int64_t)-22;
-                    else r[AX]=(uint64_t)(int64_t)elf_tmp_move(path,dest);
+                    else if (!*path||(dest&&!*dest)) r[AX]=(uint64_t)(int64_t)-2;
+                    else if (!elf_resolve_at_path(vm,at?r[DI]:UINT64_MAX-99,path,source_path)||
+                        (dest&&!elf_resolve_at_path(vm,UINT64_MAX-99,dest,dest_path)))
+                        r[AX]=(uint64_t)(int64_t)-2;
+                    else r[AX]=(uint64_t)(int64_t)elf_tmp_move(source_path,dest?dest_path:NULL);
                 } else if ((r[AX]==137||r[AX]==138)&&vm->elf_dynamic) {
                     struct exfat_node node;
                     bool temporary=false,found=false;

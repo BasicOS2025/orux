@@ -1,0 +1,10 @@
+<?xml version="1.0"?>
+<labwc_config>
+  <core><decoration>server</decoration></core>
+  <theme><name>Clearlooks</name></theme>
+  <keyboard><default/>
+    <keybind key="W-Return"><action name="Execute" command="qterminal"/></keybind>
+    <keybind key="W-e"><action name="Execute" command="pcmanfm-qt"/></keybind>
+  </keyboard>
+  <mouse><default/></mouse>
+</labwc_config>
