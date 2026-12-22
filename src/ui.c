@@ -28,7 +28,7 @@ static bool lxqt_has(uint32_t plugin) {
 }
 
 enum { WIDTH=1024, HEIGHT=768, ROWS=22, COLUMNS=82 };
-/* Orux: restrained monochrome system chrome. Color is reserved for real state. */
+/* BasicOS: restrained monochrome system chrome. Color is reserved for real state. */
 enum { INK=0xf7f7f8, MUTED=0xb6b6bb, ACCENT=0xffffff, DARK=0x202124, SECONDARY=0x64676b };
 enum preference { DARK_WINDOWS=1, PLAIN_WALLPAPER=2, SHOW_CALENDAR=4, SHOW_MEMORY=8, CLOCK_24H=16, OPEN_COMPAT_ON_CLICK=32 };
 enum { DEFAULT_PREFERENCES=SHOW_CALENDAR|SHOW_MEMORY|CLOCK_24H|OPEN_COMPAT_ON_CLICK };
@@ -158,7 +158,9 @@ static void wallpaper(void) {
         unsigned pixel=0x2f5360;
         if (has_image) {
             unsigned c=le16(image+2*(y*WIDTH+x));
-            pixel=((c&0xf800)<<8)|((c&0x07e0)<<5)|((c&31)<<3);
+            unsigned r=(c>>11)&31,g=(c>>5)&63,b=c&31;
+            r=(r<<3)|(r>>2);g=(g<<2)|(g>>4);b=(b<<3)|(b>>2);
+            pixel=(r<<16)|(g<<8)|b;
         } else if (y<386) {
             unsigned shade=(unsigned)(x+y)/15;
             pixel=((38+shade)<<16)|((65+shade)<<8)|(84+shade);
@@ -166,11 +168,8 @@ static void wallpaper(void) {
             unsigned shade=(unsigned)(x+3*y)%19;
             pixel=((31+shade)<<16)|((60+shade)<<8)|(67+shade);
         }
-        /* The existing coast wallpaper remains recognizable, now in neutral tones. */
-        unsigned r=(pixel>>16)&255,g=(pixel>>8)&255,b=pixel&255;
-        unsigned l=(77*r+150*g+29*b)>>8;
-        l=20+(l*205)/255;
-        canvas[y*WIDTH+x]=(l<<16)|(l<<8)|l;
+        /* Keep the wallpaper's natural colors; UI chrome alone is monochrome. */
+        canvas[y*WIDTH+x]=pixel;
     }
 }
 static const char *app_name(enum app app) {
@@ -370,7 +369,7 @@ bad:
     print("time sync | time UTC | time UTC+03:00\n");
 }
 static const char *menu_name(enum menu menu) {
-    if (menu==MENU_APPS) return current==DESKTOP?"Orux":app_name(current);
+    if (menu==MENU_APPS) return current==DESKTOP?"BasicOS":app_name(current);
     if (menu==MENU_VIEW) return tr("Görünüm","View");
     if (menu==MENU_WINDOW) return tr("Pencere","Window");
     if (menu==MENU_HELP) return tr("Yardım","Help");
@@ -1835,7 +1834,7 @@ static void settings_about(struct area window,const struct window_colors *colors
         tr("Açılış türü","Firmware"),tr("Ekran sürücüsü","Display driver")};
     char ram[12],footprint[12],drive[12];
     integer(ram,available_mib()); integer(footprint,resident_kib()); integer(drive,disk_mib());
-    const char *const values[]={cpu_name(),"Orux",arch_name(),ram,footprint,
+    const char *const values[]={cpu_name(),"BasicOS",arch_name(),ram,footprint,
                                disk_mib()?drive:"-",disk_bus()?disk_bus():"-",boot_firmware(),gpu_name()};
     for (unsigned i=0;i<sizeof(labels)/sizeof(*labels);++i) {
         struct area row=settings_row(window,0);

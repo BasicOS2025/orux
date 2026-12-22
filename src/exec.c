@@ -268,7 +268,7 @@ static struct elf_socket {
     unsigned peer, length, offset, references, flags, wayland;
     struct inet_endpoint endpoint;
     bool packet, pass_credentials,event,semaphore,network,netlink;
-    bool listening,notify;
+    bool bound,listening,notify;
     unsigned name_len,pending;
     uint8_t name[108];
     uint64_t counter;
@@ -2824,7 +2824,7 @@ static int elf_unix_socket(struct vm *vm,uint64_t *r) {
             return 0;
         }
         if (op==50) {
-            if (!s->name_len||s->peer) return -22;
+            if (!s->bound||!s->name_len||s->peer) return -22;
             s->listening=true;
             return 0;
         }
@@ -2839,7 +2839,7 @@ static int elf_unix_socket(struct vm *vm,uint64_t *r) {
             struct elf_socket *listener=NULL;
             for (unsigned i=0;i<ELF_FD_SLOTS;i++) {
                 struct elf_socket *other=&elf_sockets[i];
-                if (other->references&&other->name_len==len&&!memcmp(other->name,name,len)) {
+                if (other->references&&other->bound&&other->name_len==len&&!memcmp(other->name,name,len)) {
                     listener=other;
                     break;
                 }
@@ -2849,7 +2849,7 @@ static int elf_unix_socket(struct vm *vm,uint64_t *r) {
                 if (s->name_len) return -22;
                 if (listener) return -98;
                 memcpy(s->name,name,len);
-                s->name_len=len;
+                s->name_len=len;s->bound=true;
                 return 0;
             }
             if (s->peer) return -106;

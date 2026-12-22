@@ -237,6 +237,48 @@ _start:
     jne fail
     cmpl $0,4096(%r12)
     jne fail
+    /* Two clients may connect to the same virtual Wayland listener.
+       A connected client is never a server binding. */
+    mov $41,%eax
+    mov $1,%edi
+    mov $1,%esi
+    xor %edx,%edx
+    syscall
+    test %rax,%rax
+    js fail
+    mov %rax,%r13
+    mov $42,%eax
+    mov %r13,%rdi
+    lea wl_addr(%rip),%rsi
+    mov $wl_addr_end-wl_addr,%edx
+    syscall
+    test %rax,%rax
+    jne fail
+    mov $41,%eax
+    mov $1,%edi
+    mov $1,%esi
+    xor %edx,%edx
+    syscall
+    test %rax,%rax
+    js fail
+    mov %rax,%r14
+    mov $42,%eax
+    mov %r14,%rdi
+    lea wl_addr(%rip),%rsi
+    mov $wl_addr_end-wl_addr,%edx
+    syscall
+    test %rax,%rax
+    jne fail
+    mov $3,%eax
+    mov %r13,%rdi
+    syscall
+    test %rax,%rax
+    jne fail
+    mov $3,%eax
+    mov %r14,%rdi
+    syscall
+    test %rax,%rax
+    jne fail
     mov $157,%eax
     mov $38,%edi
     mov $1,%esi
@@ -295,6 +337,10 @@ ok:.ascii "MEMFD_MMAP_OK\n"
 ok_end:
 bad:.ascii "MEMFD_MMAP_FAIL\n"
 bad_end:
+wl_addr:.short 1
+.asciz "/tmp/orux-wayland-0"
+wl_addr_end:
+.balign 8
 sec_code:
     .short 0x20
     .byte 0,0
