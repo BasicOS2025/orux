@@ -171,6 +171,16 @@ _start:
     sub %ecx,%r15d
     cmp $0,%r15
     jne fail
+    /* Canonical x86-64 TLSGD sequence uses redundant operand prefixes. */
+    .byte 0x66
+    lea loader(%rip),%rdi
+    lea loader(%rip),%rsi
+    cmp %rsi,%rdi
+    jne fail
+    .byte 0x66,0x66,0x48
+    call tls_prefix_probe
+    cmp $0x37,%eax
+    jne fail
     /* High anonymous reservation: discarded pages must read zero even
        after protection was removed, as PartitionAlloc expects. */
     mov $9,%eax
@@ -227,6 +237,33 @@ _start:
     jne fail
     cmpl $0,4096(%r12)
     jne fail
+    mov $157,%eax
+    mov $38,%edi
+    mov $1,%esi
+    xor %edx,%edx
+    xor %r10d,%r10d
+    xor %r8d,%r8d
+    syscall
+    test %rax,%rax
+    jne fail
+    lea sec_code(%rip),%rax
+    mov %rax,sec_prog+8(%rip)
+    movw $4,sec_prog(%rip)
+    mov $317,%eax
+    mov $1,%edi
+    xor %esi,%esi
+    lea sec_prog(%rip),%rdx
+    syscall
+    test %rax,%rax
+    jne fail
+    mov $39,%eax
+    syscall
+    cmp $-1,%rax
+    jne fail
+    mov $102,%eax
+    syscall
+    cmp $1000,%eax
+    jne fail
     mov $1,%eax
     mov $1,%edi
     lea ok(%rip),%rsi
@@ -244,6 +281,9 @@ fail:
 exit:
     mov $60,%eax
     syscall
+tls_prefix_probe:
+    mov $0x37,%eax
+    ret
 .section .rodata
 null:.asciz "/dev/null"
 proc:.asciz "/proc/self/fd/4"
@@ -255,8 +295,23 @@ ok:.ascii "MEMFD_MMAP_OK\n"
 ok_end:
 bad:.ascii "MEMFD_MMAP_FAIL\n"
 bad_end:
+sec_code:
+    .short 0x20
+    .byte 0,0
+    .long 0
+    .short 0x15
+    .byte 0,1
+    .long 39
+    .short 6
+    .byte 0,0
+    .long 0x50001
+    .short 6
+    .byte 0,0
+    .long 0x7fff0000
 .section .bss
 scratch:.skip 64
+.balign 8
+sec_prog:.skip 16
 .balign 4
 futex1:.skip 4
 futex2:.skip 4

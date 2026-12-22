@@ -18,7 +18,7 @@ def main():
     parser.add_argument("chrome_root", type=Path, help="Extracted official Chrome opt/google/chrome directory")
     parser.add_argument("guest_tree", type=Path, help="Existing isolated Orux image tree")
     parser.add_argument("--locale", action="append", default=["en-US", "tr"])
-    parser.add_argument("--lxqt", action="store_true", help="Stage selected real LXQt ELF programs and Qt6 Wayland plugins")
+    parser.add_argument("--lxqt", action="store_true", help="Stage selected real LXQt ELF programs and Qt5/Qt6 Wayland plugins")
     a = parser.parse_args()
     source = a.deps_root.resolve(strict=True)
     chrome = a.chrome_root.resolve(strict=True)
@@ -74,7 +74,12 @@ def main():
                 with real.open("rb") as f:
                     if f.read(4)!=b"\x7fELF":continue
                 safe_copy(real, Path("usr/bin")/name); queue.extend(needed(real))
-        plugins=source/"usr/lib/x86_64-linux-gnu/qt6/plugins"
+    # Chrome's Qt5 and Qt6 shims both exist. Include the matching platform
+    # plugins if available; Qt6 alone cannot be loaded by the Qt5 shim.
+    for version in ("qt5","qt6"):
+        if version=="qt6" and not a.lxqt:
+            continue
+        plugins=source/"usr/lib/x86_64-linux-gnu"/version/"plugins"
         if plugins.is_dir():
             for path in plugins.rglob("*.so"):
                 try: real=resolve_guest(path)

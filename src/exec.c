@@ -160,6 +160,7 @@ struct guest_worker {
     enum worker_phase phase;
     bool external;
 };
+#include "seccomp-bpf.h"
 struct elf_address_space;
 struct elf_file { struct exfat_node node; uint64_t offset, mem_size; uint8_t *mem_data; char path[256]; unsigned seals, descriptor_flags, socket, stdio, open_flags, temp_slot; bool open, memfd, readonly, temporary, proc_memory, ramzip; };
 struct process_ref {
@@ -240,6 +241,7 @@ struct elf_watch {
     bool active,disabled;
 };
 struct elf_address_space {
+    struct orux_seccomp_chain seccomp;
     uint8_t write_blocked[1u<<17];
     struct linux_thread_state threads[ELF_THREADS];
     bool epoll[ELF_FD_SLOTS];
@@ -789,6 +791,36 @@ static uint8_t *memory(struct vm *vm,uint64_t addr,size_t length) {
 }
 static const uint8_t *read_memory(struct vm *vm,uint64_t addr,size_t length) {
     return memory_access(vm,addr,length,false,NULL);
+}
+static int elf_seccomp_install(struct vm *vm,uint64_t address,unsigned flags) {
+    if(!vm->elf_space||!vm->elf_no_new_privs)return -13;
+    /* This process model shares one filter chain across threads. Reject
+       unsynchronized installation in multithreaded processes. */
+    if(flags&~1u||(!flags&&vm->linux_thread_count>1))return -22;
+    struct orux_seccomp_chain *chain=&vm->elf_space->seccomp;
+    if(chain->count==ORUX_SECCOMP_FILTERS)return -12;
+    const uint8_t *program=read_memory(vm,address,16);
+    if(!program)return -14;
+    unsigned count=le16(program);
+    if(!count||count>ORUX_BPF_MAX)return -22;
+    uint64_t pointer=disk_le64(program+8);
+    const uint8_t *code=read_memory(vm,pointer,count*8);
+    if(!code)return -14;
+    struct orux_seccomp_program *p=&chain->filter[chain->count];
+    p->count=count;
+    for(unsigned i=0;i<count;i++){
+        const uint8_t *b=code+i*8;
+        p->insn[i]=(struct orux_bpf_op){le16(b),b[2],b[3],le32(b+4)};
+    }
+    if(!orux_bpf_validate(p)){p->count=0;return -22;}
+    ++chain->count;return 0;
+}
+static uint32_t elf_seccomp_decision(struct vm *vm) {
+    uint64_t *r=vm->cpu.r;
+    uint32_t data[16]={(uint32_t)r[AX],0xc000003eu,(uint32_t)vm->cpu.ip,(uint32_t)(vm->cpu.ip>>32)};
+    const unsigned args[]={DI,SI,DX,10,8,9};
+    for(unsigned i=0;i<6;i++){data[4+i*2]=(uint32_t)r[args[i]];data[5+i*2]=(uint32_t)(r[args[i]]>>32);}
+    return orux_seccomp_eval(&vm->elf_space->seccomp,data);
 }
 static void put_u32(uint8_t *where,uint32_t value);
 static void elf_thread_init(struct vm *vm) {
@@ -4726,7 +4758,9 @@ static uint64_t initialize_vm(struct vm *vm) {
         struct exfat_node locale_data;
         bool utf8_locale=disk_system_stat("/usr/lib/locale/C.utf8/LC_CTYPE",&locale_data)&&!locale_data.directory;
         const char *env[]={"PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",utf8_locale?"LANG=C.UTF-8":"LANG=C","TERM=dumb","WAYLAND_DISPLAY=/tmp/orux-wayland-0","QT_QPA_PLATFORM=wayland",
-                           "QT_PLUGIN_PATH=/usr/lib/x86_64-linux-gnu/qt6/plugins",
+                           "QT_PLUGIN_PATH=/usr/lib/x86_64-linux-gnu/qt5/plugins:/usr/lib/x86_64-linux-gnu/qt6/plugins",
+                           eq(vm->elf_path,"/opt/google/chrome/chrome")?
+                           "QT_QPA_PLATFORM_PLUGIN_PATH=/usr/lib/x86_64-linux-gnu/qt5/plugins/platforms":
                            "QT_QPA_PLATFORM_PLUGIN_PATH=/usr/lib/x86_64-linux-gnu/qt6/plugins/platforms",
                            "XDG_RUNTIME_DIR=/tmp/orux-runtime",
                            starts(vm->elf_path,"/usr/bin/lxqt")?"QT_DEBUG_PLUGINS=1":"QT_DEBUG_PLUGINS=0",
@@ -4880,6 +4914,8 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
         }
         initialize_vm(task);
         if (task->elf_space&&forked->elf_space) {
+            task->elf_no_new_privs=forked->elf_no_new_privs;
+            task->elf_space->seccomp=forked->elf_space->seccomp;
             memset(task->elf_space->epoll,0,sizeof(task->elf_space->epoll));
             memset(task->elf_space->watches,0,sizeof(task->elf_space->watches));
             for (unsigned i=0;i<ELF_FD_SLOTS;i++) {
@@ -4942,6 +4978,7 @@ static int elf_fork(struct vm *parent,uint64_t flags,uint64_t child_tid_address,
     if (index==RENDER_SLOTS) return -11;
     struct render_slot *slot=&render_slots[index];
     const uint64_t set_tid=UINT64_C(0x1000000),clear_tid=UINT64_C(0x200000);
+    if(flags&(UINT64_C(0x7e020000)))return -22; /* no namespace implementation yet */
     if ((flags&~(set_tid|clear_tid))!=17) return -38;
     if (parent->elf_map_next<parent->base||parent->elf_map_limit<parent->elf_map_next) return -12;
     size_t used=(size_t)(parent->elf_map_next-parent->base);
@@ -5527,6 +5564,9 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
         if (vm->long_mode&&op==0x66) {
             uint32_t next,modrm;
             if (!fetch(vm,1,&next)) break;
+            /* GNU TLS general-dynamic ABI pads LEA and CALL with data16;
+               repeated 66 is redundant, and REX.W overrides operand size. */
+            while(next==0x66) if(!fetch(vm,1,&next)) return false;
             bool word_locked=next==0xf0;
             if (word_locked&&!fetch(vm,1,&next)) break;
             unsigned integer_rex=0;
@@ -5534,6 +5574,27 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
             if (next>=0x40&&next<=0x4f) {
                 integer_rex=next&15;
                 if (!fetch(vm,1,&integer_opcode)) break;
+            }
+            if (integer_opcode==0x8d&&!word_locked) {
+                if(!fetch(vm,1,&modrm)||modrm>=192) break;
+                unsigned dest=((modrm>>3)&7)+((integer_rex&4)?8:0);
+                uint64_t address;
+                if(!operand_address(vm,modrm,integer_rex,&address)) break;
+                if(integer_rex&8) r[dest]=address;
+                else r[dest]=(r[dest]&~UINT64_C(65535))|(uint16_t)address;
+                continue;
+            }
+            if(integer_opcode==0xe8&&!word_locked) {
+                uint32_t displacement;
+                if(!fetch(vm,4,&displacement))break;
+                uint64_t target=vm->cpu.ip+(int64_t)(int32_t)displacement;
+                if(vm->windows&&!executable_address(vm,target))break;
+                uint8_t *stack=memory(vm,r[SP]-8,8);
+                if(!stack)break;
+                r[SP]-=8;
+                put_pointer(stack,vm->cpu.ip,8);
+                vm->cpu.ip=target;
+                continue;
             }
             if (integer_opcode==0x0f&&!(integer_rex&8)) {
                 uint32_t ext;
@@ -7005,6 +7066,17 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
             if (vm->windows&&!vm->long_mode&&!(next>=0x80&&next<=0x9f)&&next!=0xa3&&next!=0xbe&&
                 next!=0xbf&&next!=0xb6&&next!=0xb7) break;
             if (next==0x05) {
+                if(vm->elf_space&&vm->elf_space->seccomp.count){
+                    uint32_t result=elf_seccomp_decision(vm),action=result&ORUX_SC_ACTION;
+                    if(action==ORUX_SC_ERRNO){unsigned error=result&65535u;if(error>4095)error=4095;
+                        r[AX]=(uint64_t)(int64_t)-(int)error;continue;}
+                    if(action==ORUX_SC_TRACE||action==ORUX_SC_USER_NOTIF){
+                        r[AX]=(uint64_t)(int64_t)-38;continue;}
+                    /* SIGSYS delivery and user notification broker are not yet
+                       implemented: kill conservatively instead of allowing. */
+                    if(action!=ORUX_SC_ALLOW&&action!=ORUX_SC_LOG){vm->cpu.exit_code=159;return true;}
+                    if(action==ORUX_SC_LOG){print("ELF seccomp audit syscall ");number((uint32_t)r[AX]);print("\n");}
+                }
                 uint64_t fd_trace_nr=r[AX],fd_trace_a0=r[DI],fd_trace_a1=r[SI];
 #ifdef ORUX_TRACE_ELF
                 if (vm->elf_dynamic&&elf_trace_count<20000) {
@@ -8365,10 +8437,19 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         if(r[SI]!=1||r[DX]||r[10]||r[8])r[AX]=(uint64_t)(int64_t)-22;
                         else {vm->elf_no_new_privs=true;r[AX]=0;}
                     } else if(option==39)r[AX]=vm->elf_no_new_privs;
-                    else if(option==22||option==21)r[AX]=(uint64_t)(int64_t)-22; /* no seccomp filter yet */
+                    else if(option==21)r[AX]=vm->elf_space&&vm->elf_space->seccomp.count?2:0;
+                    else if(option==22)r[AX]=r[SI]==2?(uint64_t)(int64_t)elf_seccomp_install(vm,r[DX],0):(uint64_t)(int64_t)-22;
                     else if (option==0x59616d61||option==0x53564d41||option==1||option==8||option==24||option==29||option==36)
                         r[AX]=0;
                     else r[AX]=(uint64_t)(int64_t)-22;
+                } else if(r[AX]==317) { /* seccomp */
+                    if(r[DI]==1)r[AX]=(uint64_t)(int64_t)elf_seccomp_install(vm,r[DX],(unsigned)r[SI]);
+                    else if(r[DI]==2&&!r[SI]){
+                        const uint8_t *query=read_memory(vm,r[DX],4);
+                        if(!query)r[AX]=(uint64_t)(int64_t)-14;
+                        else {uint32_t action=le32(query);r[AX]=(action==ORUX_SC_ALLOW||action==ORUX_SC_ERRNO||
+                            action==ORUX_SC_KILL_PROCESS||action==ORUX_SC_LOG)?0:(uint64_t)(int64_t)-95;}
+                    }else r[AX]=(uint64_t)(int64_t)-22;
                 } else if (r[AX]==112) {
                     /* Crashpad starts a detached helper after fork. */
                     r[AX]=vm->pid;
