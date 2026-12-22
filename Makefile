@@ -163,6 +163,8 @@ verify-native:
 	build/check/futex-op-test
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/seccomp-bpf.c -o build/check/seccomp-bpf-test
 	build/check/seccomp-bpf-test
+	$(CC) -std=c11 -Wall -Wextra -Werror tests/userns.c -o build/check/userns-test
+	build/check/userns-test
 
 
 build/boot/wayland-demo.elf: tools/wayland-demo.S | build/boot build/64

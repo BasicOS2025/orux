@@ -131,7 +131,7 @@ def main():
                     "usr/share/glib-2.0/schemas","usr/share/X11/xkb","usr/share/mime","usr/share/ca-certificates")
     if a.lxqt:
         runtime_assets+=("usr/share/lxqt","etc/xdg/lxqt","usr/share/applications",
-                         "usr/share/desktop-directories","usr/share/dbus-1","etc/dbus-1")
+                         "usr/share/desktop-directories","usr/share/dbus-1","etc/dbus-1","usr/share/icons","usr/share/themes")
     for rel in runtime_assets:
         path = source/rel
         paths = [path] if path.is_file() else path.rglob("*")

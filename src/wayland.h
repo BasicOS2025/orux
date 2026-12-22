@@ -18,6 +18,7 @@ struct orux_wl {
     struct orux_wl_object objects[ORUX_WL_OBJECTS];
     uint8_t pending[ORUX_WL_WIRE];
     unsigned length,serial;
+    unsigned error_object,error_type,error_opcode,error_size;
     const uint8_t *fd_pixels;
     size_t fd_size;
     bool failed;

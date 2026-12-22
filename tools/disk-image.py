@@ -74,7 +74,7 @@ class Exfat:
         for item in sorted(path.iterdir()):
             is_dir = item.is_dir()
             if is_dir:
-                start, size = self.directory(item), CLUSTER
+                start, size = self.directory(item)
             else:
                 start, size = self.add_file(item)
             name = item.name
@@ -98,8 +98,10 @@ class Exfat:
                 entry[offset + 2:offset + 2 + len(piece)] = piece
             struct.pack_into("<H", entry, 2, checksum(entry[:2] + entry[4:], 16))
             entries.extend(entry)
-        assert len(entries) < CLUSTER
-        return self.add(entries.ljust(CLUSTER, b"\0"))
+        # A directory spans as many linked clusters as needed. Reserve a
+        # terminating zero entry even when its final live entry fills a cluster.
+        allocated = ((len(entries) + 32 + CLUSTER - 1) // CLUSTER) * CLUSTER
+        return self.add(entries.ljust(allocated, b"\0")), allocated
 
     def build(self, tree, output):
         bitmap_len = (CLUSTERS + 7) // 8
@@ -113,7 +115,7 @@ class Exfat:
         struct.pack_into("<IQ", alloc, 20, bitmap, bitmap_len)
         struct.pack_into("<I", table, 4, checksum(UPCASE, 32))
         struct.pack_into("<IQ", table, 20, upcase, len(UPCASE))
-        root = self.directory(tree, label + alloc + table)
+        root, _ = self.directory(tree, label + alloc + table)
         used = self.heap_size // CLUSTER
         assert used < CLUSTERS
         bitmap_data = bytearray(bitmap_len)

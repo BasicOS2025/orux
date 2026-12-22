@@ -210,7 +210,12 @@ bool orux_wl_feed(struct orux_wl *w,const uint8_t *data,size_t size,
         unsigned n=u32(w->pending+4)>>16;
         if(n<8||n%4||n>ORUX_WL_WIRE) {w->failed=true;return false;}
         if(n>w->length) break;
-        if(!message(w,w->pending,n,emit,frame,ctx)) {w->failed=true;return false;}
+        if(!message(w,w->pending,n,emit,frame,ctx)) {
+            struct orux_wl_object *bad=find(w,u32(w->pending));
+            w->error_object=u32(w->pending);w->error_type=bad?bad->type:0;
+            w->error_opcode=u32(w->pending+4)&65535;w->error_size=n;
+            w->failed=true;return false;
+        }
         w->length-=n;bytes(w->pending,w->pending+n,w->length);
     }
     return true;

@@ -263,6 +263,27 @@ _start:
     syscall
     test %rax,%rax
     jne fail
+    /* CPUID exposes no CET; RDSSPQ must preserve the destination. */
+    movabs $0x1122334455667788,%rax
+    .byte 0xf3,0x48,0x0f,0x1e,0xc8
+    movabs $0x1122334455667788,%rdi
+    cmp %rdi,%rax
+    jne fail
+    /* LXQt uses operand-size-prefixed MOVSX/MOVZX with extended registers. */
+    movabs $0x1122334455667788,%r8
+    lea signed_byte(%rip),%rsi
+    movsbw (%rsi),%r8w
+    movabs $0x112233445566ff80,%rax
+    cmp %rax,%r8
+    jne fail
+    movzbw (%rsi),%r8w
+    movabs $0x1122334455660080,%rax
+    cmp %rax,%r8
+    jne fail
+    mov $0x12348000,%eax
+    movsbw %ah,%bx
+    cmpw $0xff80,%bx
+    jne fail
     /* glibc uses operand-size-prefixed TEST AX,imm16. */
     mov $0x12340003,%eax
     testw $0x7f8,%ax
@@ -343,6 +364,142 @@ _start:
     syscall
     cmp $1000,%eax
     jne fail
+    /* A genuine /proc mount view contains self and the current task list. */
+    mov $2,%eax
+    lea proc_root(%rip),%rdi
+    mov $0x90000,%esi
+    xor %edx,%edx
+    syscall
+    test %rax,%rax
+    js fail
+    mov %rax,%r14
+    mov $257,%eax
+    mov %r14,%rdi
+    lea proc_task_rel(%rip),%rsi
+    mov $0x90000,%edx
+    xor %r10d,%r10d
+    syscall
+    test %rax,%rax
+    js fail
+    mov %rax,%r13
+    mov $217,%eax
+    mov %r13,%rdi
+    lea scratch(%rip),%rsi
+    mov $64,%edx
+    syscall
+    test %rax,%rax
+    jle fail
+    mov $3,%eax
+    mov %r13,%rdi
+    syscall
+    test %rax,%rax
+    jne fail
+    mov $3,%eax
+    mov %r14,%rdi
+    syscall
+    test %rax,%rax
+    jne fail
+    /* A private user namespace maps only its parent identity. */
+    mov $272,%eax
+    mov $0x10000000,%edi
+    syscall
+    test %rax,%rax
+    jne fail
+    mov $102,%eax
+    syscall
+    cmp $65534,%eax
+    jne fail
+    mov $2,%eax
+    lea uid_map(%rip),%rdi
+    mov $1,%esi
+    xor %edx,%edx
+    syscall
+    test %rax,%rax
+    js fail
+    mov %rax,%r12
+    mov $1,%eax
+    mov %r12,%rdi
+    lea uid_data(%rip),%rsi
+    mov $uid_data_end-uid_data,%edx
+    syscall
+    cmp $uid_data_end-uid_data,%rax
+    jne fail
+    mov $102,%eax
+    syscall
+    cmp $0,%eax
+    jne fail
+    /* GID mapping requires permanent setgroups deny. */
+    mov $2,%eax
+    lea setgroups_path(%rip),%rdi
+    mov $1,%esi
+    xor %edx,%edx
+    syscall
+    test %rax,%rax
+    js fail
+    mov %rax,%r13
+    mov $1,%eax
+    mov %r13,%rdi
+    lea deny_data(%rip),%rsi
+    mov $5,%edx
+    syscall
+    cmp $5,%rax
+    jne fail
+    mov $2,%eax
+    lea gid_map(%rip),%rdi
+    mov $1,%esi
+    xor %edx,%edx
+    syscall
+    test %rax,%rax
+    js fail
+    mov %rax,%r13
+    mov $1,%eax
+    mov %r13,%rdi
+    lea uid_data(%rip),%rsi
+    mov $uid_data_end-uid_data,%edx
+    syscall
+    cmp $uid_data_end-uid_data,%rax
+    jne fail
+    mov $104,%eax
+    syscall
+    cmp $0,%eax
+    jne fail
+    mov $272,%eax
+    mov $0x40000000,%edi
+    syscall
+    test %rax,%rax
+    jne fail
+    mov $41,%eax
+    mov $2,%edi
+    mov $1,%esi
+    xor %edx,%edx
+    syscall
+    cmp $-101,%rax
+    jne fail
+    /* Drop all namespace-local capabilities then enter a nested user ns. */
+    movl $0x20080522,cap_header(%rip)
+    mov $126,%eax
+    lea cap_header(%rip),%rdi
+    lea caps_zero(%rip),%rsi
+    syscall
+    test %rax,%rax
+    jne fail
+    mov $272,%eax
+    mov $0x10000000,%edi
+    syscall
+    test %rax,%rax
+    jne fail
+    mov $102,%eax
+    syscall
+    cmp $65534,%eax
+    jne fail
+    /* Network restriction remains in the nested namespace. */
+    mov $41,%eax
+    mov $2,%edi
+    mov $1,%esi
+    xor %edx,%edx
+    syscall
+    cmp $-101,%rax
+    jne fail
     mov $1,%eax
     mov $1,%edi
     lea ok(%rip),%rsi
@@ -374,6 +531,15 @@ ok:.ascii "MEMFD_MMAP_OK\n"
 ok_end:
 bad:.ascii "MEMFD_MMAP_FAIL\n"
 bad_end:
+proc_root:.asciz "/proc"
+proc_task_rel:.asciz "self/task"
+setgroups_path:.asciz "/proc/self/setgroups"
+gid_map:.asciz "/proc/self/gid_map"
+deny_data:.ascii "deny\n"
+uid_map:.asciz "/proc/self/uid_map"
+uid_data:.ascii "0 1000 1\n"
+uid_data_end:
+signed_byte:.byte 0x80
 proc_dir:.asciz "/proc/self/fd"
 wl_addr:.short 1
 .asciz "/tmp/orux-wayland-0"
@@ -396,6 +562,9 @@ sec_code:
 scratch:.skip 64
 .balign 8
 sec_prog:.skip 16
+.balign 8
+cap_header:.skip 8
+caps_zero:.skip 24
 .balign 4
 futex1:.skip 4
 futex2:.skip 4
