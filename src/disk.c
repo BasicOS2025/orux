@@ -39,7 +39,7 @@ static size_t sector_pack(const uint8_t in[SECTOR],uint8_t out[COMPRESSED_CACHE_
         unsigned literal=pos-(unsigned)anchor;
         while (literal) {
             unsigned n=literal>128?128:literal;
-            if (used+1+n>COMPRESSED_CACHE_BYTES) return 0;
+            if (used>=COMPRESSED_CACHE_BYTES||n>COMPRESSED_CACHE_BYTES-used-1) return 0;
             out[used++]=(uint8_t)(n-1);
             memcpy(out+used,in+anchor,n);
             used+=n; anchor+=n; literal-=n;
@@ -47,7 +47,7 @@ static size_t sector_pack(const uint8_t in[SECTOR],uint8_t out[COMPRESSED_CACHE_
         unsigned length=3,source=previous-1;
         while (pos+length<SECTOR&&in[pos+length]==in[source+length]) ++length;
         if (length>130) length=130;
-        if (used+3>COMPRESSED_CACHE_BYTES) return 0;
+        if (used>COMPRESSED_CACHE_BYTES-3) return 0;
         out[used++]=(uint8_t)(0x80u|(length-3));
         unsigned distance=pos-source;
         out[used++]=(uint8_t)distance;
@@ -61,7 +61,7 @@ static size_t sector_pack(const uint8_t in[SECTOR],uint8_t out[COMPRESSED_CACHE_
     while (anchor<SECTOR) {
         unsigned n=SECTOR-(unsigned)anchor;
         if (n>128) n=128;
-        if (used+1+n>COMPRESSED_CACHE_BYTES) return 0;
+        if (used>=COMPRESSED_CACHE_BYTES||n>COMPRESSED_CACHE_BYTES-used-1) return 0;
         out[used++]=(uint8_t)(n-1);
         memcpy(out+used,in+anchor,n);
         used+=n; anchor+=n;
