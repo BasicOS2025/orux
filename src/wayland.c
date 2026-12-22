@@ -35,7 +35,7 @@ static bool destroy(struct orux_wl_object *obj,orux_wl_emit emit,void *ctx) {
 /* Core Wayland XML and wlr-layer-shell-unstable-v1.xml, versioned to implemented requests. */
 static const char *const globals[]={"wl_compositor","wl_shm","xdg_wm_base","wl_output","zwlr_layer_shell_v1"};
 static const unsigned types[]={COMPOSITOR,SHM,XDG_BASE,OUTPUT,LAYER_SHELL};
-static const unsigned versions[]={4,1,1,2,1};
+static const unsigned versions[]={4,1,1,2,4};
 static bool output_info(struct orux_wl_object *o,orux_wl_emit emit,void *ctx) {
     uint8_t g[48]={0},mode[16]={0};
     put(g+8,280);put(g+12,210);put(g+20,5);bytes(g+24,(const uint8_t *)"Orux",5);
@@ -99,7 +99,7 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
             if(!width||!height||width>4096||height>4096||stride<width*4u||format>1||
                off>o->capacity||stride>(o->capacity-off)/height) return false;
             struct orux_wl_object *b=create(w,id,BUFFER); if(!b) return false;
-            b->pixels=o->pixels+off;b->width=width;b->height=height;b->stride=stride;b->capacity=o->capacity-off;return true;
+            b->pixels=o->pixels+off;b->width=width;b->height=height;b->stride=stride;b->capacity=o->capacity-off;b->format=format;return true;
         }
         /* Native memfd currently has immutable capacity after ftruncate. */
         if(op==2&&argc==4) return id==o->capacity;
@@ -143,7 +143,12 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
                         int posy=(role->anchor&1)?role->margins[0]:(role->anchor&2)?(int)(600-height)-role->margins[2]:(int)(600-height)/2;
                         x=placement(posx,800-width);y=placement(posy,600-height);
                     }
-                    frame(ctx,b->pixels,b->width,b->height,b->stride,x,y,width,height,layer);
+                    clear(w->frame_title,sizeof(w->frame_title));
+                    if(!layer&&role&&role->type==XDG_SURFACE){
+                        struct orux_wl_object *top=find(w,role->parent);
+                        if(top)bytes((uint8_t *)w->frame_title,(const uint8_t *)top->title,sizeof(w->frame_title));
+                    }
+                    frame(ctx,b->pixels,b->width,b->height,b->stride,x,y,width,height,layer,b->format==1);
                 }
                 if(!event(emit,ctx,b->id,0,0,0)) return false;
                 o->attached=0;
@@ -157,6 +162,8 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
         if(op==7&&argc==4&&o->version>=2)return id==0; /* normal transform */
         if(op==8&&argc==4&&o->version>=3&&id>=1&&id<=4){o->scale=id;return true;}
         if(op==9&&argc==16&&o->version>=4)return true;
+    } else if(o->type==LAYER_SHELL&&op==1&&!argc&&o->version>=3) {
+        return destroy(o,emit,ctx);
     } else if(o->type==LAYER_SHELL&&op==0&&argc>=24) {
         struct orux_wl_object *surface=find(w,u32(a+4));
         struct orux_wl_object *out=find(w,u32(a+8));
@@ -164,18 +171,22 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
         if(!surface||surface->type!=SURFACE||surface->parent||l>3||
            (u32(a+8)&&(!out||out->type!=OUTPUT))||!sl||sl>128||argc!=20+((sl+3)&~3u)||a[20+sl-1])return false;
         struct orux_wl_object *role=create(w,id,LAYER_SURFACE);if(!role)return false;
-        role->attached=surface->id;role->parent=u32(a+8);surface->parent=id;return true;
+        role->attached=surface->id;role->parent=u32(a+8);role->version=o->version;
+        role->layer=l;surface->parent=id;return true;
     } else if(o->type==LAYER_SURFACE) {
         struct orux_wl_object *surface=find(w,o->attached);
         if(!surface||surface->type!=SURFACE)return false;
         if(op==0&&argc==8){o->width=id;o->height=u32(a+4);surface->configured=0;return true;}
         if(op==1&&argc==4&&id<=15){o->anchor=id;return true;}
-        if(op==2&&argc==4)return true; /* No workspace exclusion yet. */
+        if(op==2&&argc==4){int32_t zone=(int32_t)id;if(zone< -1)return false;o->exclusive_zone=zone;return true;} /* workarea reservation is not yet applied */
         if(op==3&&argc==16){
             for(unsigned i=0;i<4;i++){int32_t m=(int32_t)u32(a+i*4);if(m< -4096||m>4096)return false;o->margins[i]=m;}
             return true;
         }
-        if(op==4&&argc==4)return id==0; /* No keyboard seat yet. */
+        /* v4 adds on-demand keyboard policy; it is stored even if no seat
+           exists, in which case no keyboard events can be delivered. */
+        if(op==4&&argc==4&&id<=(o->version>=4?2u:1u)){o->keyboard_interactivity=(uint8_t)id;return true;}
+        if(op==8&&argc==4&&o->version>=2&&id<=3){o->layer=id;surface->configured=0;return true;}
         if(op==6&&argc==4)return id&&id==o->callback;
         if(op==7&&!argc){surface->parent=0;return destroy(o,emit,ctx);}
     } else if(o->type==XDG_BASE) {
@@ -194,7 +205,13 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
         if(op==4&&argc==4) return id&&id<=w->serial;
     } else if(o->type==TOPLEVEL) {
         if(op==0&&!argc) {struct orux_wl_object *xdg=find(w,o->parent);if(xdg)xdg->parent=0;return destroy(o,emit,ctx);}
-        if((op==2||op==3)&&argc>=8) {unsigned sl=id;return sl&&sl<=argc-4&&argc==4+((sl+3)&~3u)&&a[4+sl-1]==0;}
+        if((op==2||op==3)&&argc>=8) {
+            unsigned sl=id;if(!sl||sl>argc-4||argc!=4+((sl+3)&~3u)||a[4+sl-1])return false;
+            if(op==2){unsigned count=sl-1;if(count>=sizeof(o->title))count=sizeof(o->title)-1;
+                while(count&&(a[4+count]&0xc0)==0x80)--count;
+                bytes((uint8_t *)o->title,a+4,count);o->title[count]=0;}
+            return true;
+        }
         if(op==1&&argc==4) return id==0||(find(w,id)&&find(w,id)->type==TOPLEVEL);
         if((op==7||op==8)&&argc==8) return true;
         if((op==9||op==10||op==12||op==13)&&!argc) return true;

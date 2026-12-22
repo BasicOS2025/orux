@@ -583,7 +583,12 @@ static void dock(void) {
     }
 }
 static uint32_t guest_pixels[800*600];
-static bool guest_visible;
+static bool guest_visible,guest_layer_visible;
+static uint32_t guest_layer[800*600];
+static char guest_title[96]="Guest application";
+void ui_guest_title(const char *title){strcopy(guest_title,title&&*title?title:tr("Uygulama","Application"),sizeof(guest_title));}
+void ui_guest_reset(void){guest_visible=guest_layer_visible=false;dirty=true;}
+
 void ui_guest_frame(const uint8_t *pixels,unsigned w,unsigned h,unsigned channels,unsigned stride) {
     for (unsigned y=0;y<600;y++)
         for (unsigned x=0;x<800;x++) {
@@ -604,14 +609,27 @@ void ui_guest_wayland_frame(const uint8_t *pixels,unsigned w,unsigned h,unsigned
     ui_draw();
 }
 void ui_guest_wayland_layer(const uint8_t *pixels,unsigned w,unsigned h,unsigned stride,
-                            unsigned x,unsigned y,unsigned dw,unsigned dh) {
+                            unsigned x,unsigned y,unsigned dw,unsigned dh,bool opaque) {
     if(!pixels||!w||!h||w>4096||h>4096||stride<w*4u||!dw||!dh||
        x>800||y>600||dw>800-x||dh>600-y)return;
+    memset(guest_layer,0,sizeof(guest_layer));
     for(unsigned row=0;row<dh;row++)for(unsigned col=0;col<dw;col++){
         const uint8_t *p=pixels+(row*h/dh)*stride+(col*w/dw)*4;
-        guest_pixels[(y+row)*800+x+col]=((uint32_t)p[2]<<16)|((uint32_t)p[1]<<8)|p[0];
+        guest_layer[(y+row)*800+x+col]=((uint32_t)(opaque?255:p[3])<<24)|((uint32_t)p[2]<<16)|((uint32_t)p[1]<<8)|p[0];
     }
-    guest_visible=dirty=true;ui_draw();
+    guest_layer_visible=dirty=true;ui_draw();
+}
+static void draw_guest_layer(void){
+    if(!guest_layer_visible)return;
+    for(unsigned y=0;y<HEIGHT;y++)for(unsigned x=0;x<WIDTH;x++){
+        uint32_t p=guest_layer[(y*600/HEIGHT)*800+x*800/WIDTH];
+        unsigned a=p>>24;if(!a)continue;
+        if(a==255){canvas[y*WIDTH+x]=p&0xffffff;continue;}
+        uint32_t behind=canvas[y*WIDTH+x];unsigned out[3];
+        /* wl_shm ARGB color channels are already premultiplied. */
+        for(unsigned i=0;i<3;i++){unsigned v=((p>>(8*i))&255)+(((behind>>(8*i))&255)*(255-a)+127)/255;out[i]=v>255?255:v;}
+        canvas[y*WIDTH+x]=out[0]|(out[1]<<8)|(out[2]<<16);
+    }
 }
 static void chrome(struct area window) {
     const struct window_colors *colors=theme();
@@ -636,7 +654,7 @@ static void chrome(struct area window) {
         box(window.x+1,window.y+49,window.w-2,16,0x191a1c,255);
         box(window.x+1,window.y+42,window.w-2,6,colors->bar,255);
     }
-    centered(window,window.y+15,guest_visible?"Google Chrome":app_name(current),small,colors->ink);
+    centered(window,window.y+15,guest_visible?guest_title:app_name(current),small,colors->ink);
     for (int i=0;i<3;++i) {
         struct area r=control(window,i);
         bool over=hovered(r);
@@ -2413,6 +2431,7 @@ void ui_draw(void) {
         }
         menu_bar();
         dock();
+        draw_guest_layer();
         start_surface();
         if (open_menu) dropdown();
         if (context_open) context_draw();

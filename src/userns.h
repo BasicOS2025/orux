@@ -9,7 +9,7 @@
 #define ORUX_NS_SUPPORTED (ORUX_NS_ADMIN|ORUX_NS_CHROOT)
 struct orux_userns {
     unsigned depth;
-    uint32_t parent_uid,parent_gid,uid,gid,effective,permitted;
+    uint32_t parent_uid,parent_gid,uid,gid,effective,permitted,namespace_id,network_id;
     bool uid_mapped,gid_mapped,groups_denied,network_isolated;
 };
 static inline uint32_t orux_ns_id(const struct orux_userns *ns,bool group,uint32_t initial){
@@ -21,9 +21,9 @@ static inline int orux_ns_new(struct orux_userns *ns,uint32_t initial_uid,uint32
     if(ns->depth&&(!ns->uid_mapped||!ns->gid_mapped))return -1;
     unsigned depth=ns->depth+1;
     uint32_t uid=orux_ns_id(ns,false,initial_uid),gid=orux_ns_id(ns,true,initial_gid);
-    bool isolated=ns->network_isolated;
+    bool isolated=ns->network_isolated;uint32_t net=ns->network_id;
     *ns=(struct orux_userns){.depth=depth,.parent_uid=uid,.parent_gid=gid,
-        .effective=ORUX_NS_SUPPORTED,.permitted=ORUX_NS_SUPPORTED,.network_isolated=isolated};
+        .effective=ORUX_NS_SUPPORTED,.permitted=ORUX_NS_SUPPORTED,.network_isolated=isolated,.network_id=net};
     return 0;
 }
 static inline bool orux_ns_space(uint8_t ch){return ch==' '||ch=='\t'||ch=='\n'||ch=='\r';}

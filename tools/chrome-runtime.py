@@ -74,6 +74,13 @@ def main():
                 with real.open("rb") as f:
                     if f.read(4)!=b"\x7fELF":continue
                 safe_copy(real, Path("usr/bin")/name); queue.extend(needed(real))
+        # The panel loads separate backend and accessory ELF libraries at runtime.
+        panel_plugins=source/"usr/lib/x86_64-linux-gnu/lxqt-panel"
+        if panel_plugins.is_dir():
+            for path in panel_plugins.rglob("*.so"):
+                try: real=resolve_guest(path)
+                except (OSError,ValueError):continue
+                safe_copy(real,path.relative_to(source));queue.extend(needed(real))
     # Chrome's Qt5 and Qt6 shims both exist. Include the matching platform
     # plugins if available; Qt6 alone cannot be loaded by the Qt5 shim.
     for version in ("qt5","qt6"):
@@ -143,6 +150,16 @@ def main():
             except (OSError, ValueError):
                 continue
             safe_copy(resolved, p.relative_to(source))
+    if a.lxqt:
+        profile=Path(__file__).resolve().parents[1]/"assets/lxqt-panel.conf"
+        safe_copy(profile,Path("usr/share/lxqt/panel.conf"))
+        safe_copy(profile,Path("etc/xdg/lxqt/panel.conf"))
+        default_lxqt=target/"usr/share/lxqt/lxqt.conf"
+        if default_lxqt.is_file():
+            content=default_lxqt.read_text()
+            content=re.sub(r"(?m)^theme=.*$","theme=dark",content)
+            content=re.sub(r"(?m)^icon_theme=.*$","icon_theme=Adwaita",content)
+            default_lxqt.write_text(content)
     certs = sorted((target/"usr/share/ca-certificates").rglob("*.crt"))
     if certs:
         bundle = target/"etc/ssl/certs/ca-certificates.crt"

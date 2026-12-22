@@ -9,7 +9,8 @@ static unsigned frames, layers;
 static void put(uint8_t *p,uint32_t n){for(unsigned i=0;i<4;i++)p[i]=(uint8_t)(n>>(8*i));}
 static bool emit(void *ctx,const uint8_t *p,size_t n){(void)ctx;if(n>sizeof(events)-event_len)return false;memcpy(events+event_len,p,n);event_len+=n;return true;}
 static void frame(void *ctx,const uint8_t *p,unsigned width,unsigned height,unsigned stride,
-                  unsigned x,unsigned y,unsigned dw,unsigned dh,bool layer){
+                  unsigned x,unsigned y,unsigned dw,unsigned dh,bool layer,bool opaque){
+    (void)opaque;
     (void)ctx;assert(p==pixels&&width==4&&height==4&&stride==16&&p[0]==0x20);
     if(layer){assert(x==0&&y==596&&dw==800&&dh==4);++layers;}
     ++frames;

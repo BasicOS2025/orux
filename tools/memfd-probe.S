@@ -337,6 +337,66 @@ _start:
     syscall
     test %rax,%rax
     jne fail
+    /* Real namespace object exists and has a process-specific inode link. */
+    mov $21,%eax
+    lea user_ns_path(%rip),%rdi
+    xor %esi,%esi
+    syscall
+    test %rax,%rax
+    jne fail
+    mov $89,%eax
+    lea user_ns_path(%rip),%rdi
+    lea scratch(%rip),%rsi
+    mov $64,%edx
+    syscall
+    cmp $8,%rax
+    jne fail
+    cmpl $0x72657375,scratch(%rip)
+    jne fail
+    cmpb $49,scratch+6(%rip)
+    jne fail
+    /* Namespace init sees PID 1, no parent, and no network sockets. */
+    mov $56,%eax
+    mov $0x70000011,%edi
+    lea ns_child_stack_end(%rip),%rsi
+    xor %edx,%edx
+    xor %r10d,%r10d
+    xor %r8d,%r8d
+    syscall
+    test %rax,%rax
+    js fail
+    jnz pid_parent
+    mov $39,%eax
+    syscall
+    cmp $1,%eax
+    jne fail
+    mov $110,%eax
+    syscall
+    test %eax,%eax
+    jne fail
+    mov $41,%eax
+    mov $2,%edi
+    mov $1,%esi
+    xor %edx,%edx
+    syscall
+    cmp $-101,%rax
+    jne fail
+    xor %edi,%edi
+    mov $60,%eax
+    syscall
+pid_parent:
+    cmp $2,%eax
+    jl fail
+    mov %eax,%edi
+    mov $61,%eax
+    lea child_status(%rip),%rsi
+    xor %edx,%edx
+    xor %r10d,%r10d
+    syscall
+    test %rax,%rax
+    jle fail
+    cmpl $0,child_status(%rip)
+    jne fail
     mov $157,%eax
     mov $38,%edi
     mov $1,%esi
@@ -373,6 +433,16 @@ _start:
     test %rax,%rax
     js fail
     mov %rax,%r14
+    mov $262,%eax
+    mov %r14,%rdi
+    lea proc_task_rel_slash(%rip),%rsi
+    lea task_stat(%rip),%rdx
+    xor %r10d,%r10d
+    syscall
+    test %rax,%rax
+    jne fail
+    cmpq $3,task_stat+16(%rip)
+    jne fail
     mov $257,%eax
     mov %r14,%rdi
     lea proc_task_rel(%rip),%rsi
@@ -399,6 +469,35 @@ _start:
     syscall
     test %rax,%rax
     jne fail
+    /* Chrome's ForkWithFlags(CLONE_NEWUSER) gives the child a private stack. */
+    mov $56,%eax
+    mov $0x10000011,%edi
+    lea ns_child_stack_end(%rip),%rsi
+    xor %edx,%edx
+    xor %r10d,%r10d
+    xor %r8d,%r8d
+    syscall
+    test %rax,%rax
+    js fail
+    jnz ns_parent
+    mov $102,%eax
+    syscall
+    cmp $65534,%eax
+    jne fail
+    xor %edi,%edi
+    mov $60,%eax
+    syscall
+ns_parent:
+    mov %eax,%edi
+    mov $61,%eax
+    lea child_status(%rip),%rsi
+    xor %edx,%edx
+    xor %r10d,%r10d
+    syscall
+    test %rax,%rax
+    jle fail
+    cmpl $0,child_status(%rip)
+    jne fail
     /* A private user namespace maps only its parent identity. */
     mov $272,%eax
     mov $0x10000000,%edi
@@ -409,6 +508,18 @@ _start:
     syscall
     cmp $65534,%eax
     jne fail
+    mov $89,%eax
+    lea user_ns_path(%rip),%rdi
+    lea scratch(%rip),%rsi
+    mov $64,%edx
+    syscall
+    cmp $8,%rax
+    jl fail
+    cmpq $8,%rax
+    jne uid_namespace_changed
+    cmpb $49,scratch+6(%rip)
+    je fail
+uid_namespace_changed:
     mov $2,%eax
     lea uid_map(%rip),%rdi
     mov $1,%esi
@@ -492,6 +603,48 @@ _start:
     syscall
     cmp $65534,%eax
     jne fail
+    /* A real shared-FS vfork helper seals the parent's root to empty fdinfo. */
+    mov $56,%eax
+    mov $0x4311,%edi
+    lea ns_child_stack_end(%rip),%rsi
+    xor %edx,%edx
+    xor %r10d,%r10d
+    xor %r8d,%r8d
+    syscall
+    test %rax,%rax
+    js fail
+    jnz sealed_parent
+    mov $161,%eax
+    lea fdinfo_root(%rip),%rdi
+    syscall
+    test %rax,%rax
+    jne fail
+    mov $80,%eax
+    lea root_path(%rip),%rdi
+    syscall
+    test %rax,%rax
+    jne fail
+    xor %edi,%edi
+    mov $60,%eax
+    syscall
+sealed_parent:
+    mov %rax,%rdi
+    mov $61,%eax
+    lea child_status(%rip),%rsi
+    xor %edx,%edx
+    xor %r10d,%r10d
+    syscall
+    test %rax,%rax
+    jle fail
+    cmpl $0,child_status(%rip)
+    jne fail
+    mov $2,%eax
+    lea loader(%rip),%rdi
+    xor %esi,%esi
+    xor %edx,%edx
+    syscall
+    cmp $-2,%rax
+    jne fail
     /* Network restriction remains in the nested namespace. */
     mov $41,%eax
     mov $2,%edi
@@ -531,8 +684,12 @@ ok:.ascii "MEMFD_MMAP_OK\n"
 ok_end:
 bad:.ascii "MEMFD_MMAP_FAIL\n"
 bad_end:
-proc_root:.asciz "/proc"
+user_ns_path:.asciz "/proc/self/ns/user"
+fdinfo_root:.asciz "/proc/self/fdinfo/"
+root_path:.asciz "/"
+proc_root:.asciz "/proc/"
 proc_task_rel:.asciz "self/task"
+proc_task_rel_slash:.asciz "self/task/"
 setgroups_path:.asciz "/proc/self/setgroups"
 gid_map:.asciz "/proc/self/gid_map"
 deny_data:.ascii "deny\n"
@@ -565,6 +722,13 @@ sec_prog:.skip 16
 .balign 8
 cap_header:.skip 8
 caps_zero:.skip 24
+.balign 16
+child_status:.skip 4
+.balign 8
+task_stat:.skip 144
+.balign 16
+ns_child_stack:.skip 8192
+ns_child_stack_end:
 .balign 4
 futex1:.skip 4
 futex2:.skip 4
