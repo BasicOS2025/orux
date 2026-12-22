@@ -3,6 +3,7 @@
 #include "ramzip.h"
 #include "wayland.h"
 #include "va_range.h"
+#include "x87_env.h"
 #include "wine_string.h"
 #include "win_security.h"
 #include "win_token.h"
@@ -6388,6 +6389,15 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
             }
             if (load||pop) { fx[3]=(fx[3]&~0x38)|(top<<3); continue; }
             if (op!=0xd9||modrm>=192) break;
+            if (group==4||group==6) { /* FLDENV / FNSTENV, protected-mode 28-byte image */
+                if(!operand_address(vm,modrm,rex,&address))break;
+                if(fs_override)address+=vm->linux_fs_base;
+                uint8_t *env=memory_access(vm,address,ORUX_X87_ENV32_BYTES,group==6,NULL);
+                if(!env)break;
+                if(group==6)orux_x87_save32(fx,env);
+                else orux_x87_load32(fx,env);
+                continue;
+            }
             if ((group!=5&&group!=7)||!operand_address(vm,modrm,rex,&address)) break;
             if (fs_override) address+=vm->linux_fs_base;
             uint8_t *ptr=memory_access(vm,address,2,group==7,NULL);
@@ -8124,21 +8134,33 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             r[AX]=0;
                         }
                     }
-                } else if (r[AX]==89) {
-                    const char *path=win_string(vm,r[DI],4096);
-                    int slot=elf_tmp_find(path,false);
-                    const char *target=slot&&elf_tmp_files[slot-1].symlink?
-                        (const char *)elf_tmp_files[slot-1].data:NULL;
-                    if (path&&strlen(path)==14&&!memcmp(path,"/proc/self/exe",14)) target=vm->elf_path;
-                    if (!r[DX]) r[AX]=(uint64_t)(int64_t)-22;
+                } else if (r[AX]==89||r[AX]==267) { /* readlink / readlinkat */
+                    bool at=r[AX]==267;
+                    const char *path=win_string(vm,r[at?SI:DI],4096);
+                    char absolute[GUEST_PATH_MAX];
+                    uint64_t destination=r[at?DX:SI],count=r[at?10:DX];
+                    if (!count) r[AX]=(uint64_t)(int64_t)-22;
                     else if (!path) r[AX]=(uint64_t)(int64_t)-14;
-                    else if (!target) r[AX]=(uint64_t)(int64_t)(slot?-22:-2);
+                    else if (!*path||!elf_resolve_at_path(vm,at?r[DI]:UINT64_MAX-99,path,absolute))
+                        r[AX]=(uint64_t)(int64_t)-2;
                     else {
-                        size_t length=strlen(target);
-                        if (r[DX]<length) length=(size_t)r[DX];
-                        uint8_t *out=memory(vm,r[SI],length);
-                        if (!out) r[AX]=(uint64_t)(int64_t)-14;
-                        else { memcpy(out,target,length); r[AX]=length; }
+                        path=absolute;
+                        int slot=elf_tmp_find(path,false);
+                        const char *target=slot&&elf_tmp_files[slot-1].symlink?(const char *)elf_tmp_files[slot-1].data:NULL;
+                        if (eq(path,"/proc/self/exe")) target=vm->elf_path;
+                        if (!target) {
+                            struct exfat_node node;
+                            /* POSIX requires EINVAL, not ENOENT, for an existing non-link.
+                             * realpath()/Qt canonical paths depend on this distinction. */
+                            bool exists=slot||eq(path,"/")||disk_system_stat(path,&node);
+                            r[AX]=(uint64_t)(int64_t)(exists?-22:-2);
+                        } else {
+                            size_t length=strlen(target);
+                            if(count<length)length=(size_t)count;
+                            uint8_t *out=memory(vm,destination,length);
+                            if(!out&&length)r[AX]=(uint64_t)(int64_t)-14;
+                            else {if(length)memcpy(out,target,length);r[AX]=length;}
+                        }
                     }
                 } else if (r[AX]==202) {
                     uint64_t address=r[DI], operation=r[SI]&~UINT64_C(128);

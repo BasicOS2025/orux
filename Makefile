@@ -157,6 +157,8 @@ verify-native:
 	build/check/wayland-test
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/va-range.c -o build/check/va-range-test
 	build/check/va-range-test
+	$(CC) -std=c11 -Wall -Wextra -Werror tests/x87-env.c -o build/check/x87-env-test
+	build/check/x87-env-test
 
 
 build/boot/wayland-demo.elf: tools/wayland-demo.S | build/boot build/64

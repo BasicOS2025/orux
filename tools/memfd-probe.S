@@ -58,6 +58,23 @@ _start:
     mov (%rax),%eax
     cmp $0x5845524f,%eax
     jne fail
+    /* Existing regular file: readlink must be EINVAL, including readlinkat with
+       a zero-extended negative AT_FDCWD. Qt canonicalizes plugin paths this way. */
+    mov $89,%eax
+    lea loader(%rip),%rdi
+    lea scratch(%rip),%rsi
+    mov $64,%edx
+    syscall
+    cmp $-22,%rax
+    jne fail
+    mov $267,%eax
+    mov $-100,%edi
+    lea relative_loader(%rip),%rsi
+    lea scratch(%rip),%rdx
+    mov $64,%r10d
+    syscall
+    cmp $-22,%rax
+    jne fail
     mov $1,%eax
     mov $1,%edi
     lea ok(%rip),%rsi
@@ -79,9 +96,13 @@ exit:
 null:.asciz "/dev/null"
 proc:.asciz "/proc/self/fd/4"
 name:.asciz "orux-shared"
+loader:.asciz "/lib64/ld-linux-x86-64.so.2"
+relative_loader:.asciz "lib64/ld-linux-x86-64.so.2"
 data:.long 0x5845524f
 ok:.ascii "MEMFD_MMAP_OK\n"
 ok_end:
 bad:.ascii "MEMFD_MMAP_FAIL\n"
 bad_end:
+.section .bss
+scratch:.skip 64
 .section .note.GNU-stack,"",@progbits
