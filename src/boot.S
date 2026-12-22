@@ -23,19 +23,23 @@ _start:
 #ifdef __x86_64__
     mov %eax, %esi
     mov %ebx, %edi
-    /* Identity map the first four GiB, including PCI framebuffer MMIO. */
+    /* x86_64 identity maps 16 GiB. Only Multiboot usable RAM is
+       allocator-owned; mapping PCI apertures is not allocating them. */
     mov $pd, %ebx
     mov $0x83, %eax
-    mov $2048, %ecx
+    xor %edx, %edx
+    mov $8192, %ecx
 1:
     mov %eax, (%ebx)
+    mov %edx, 4(%ebx)
     add $8, %ebx
     add $0x200000, %eax
+    adc $0, %edx
     loop 1b
     mov $pdpt, %ebx
     mov $pd, %eax
     or $3, %eax
-    mov $4, %ecx
+    mov $16, %ecx
 2:
     mov %eax, (%ebx)
     add $8, %ebx
@@ -97,7 +101,7 @@ gdt_ptr:
 .global pml4
 pml4: .skip 4096
 pdpt: .skip 4096
-pd:   .skip 16384
+pd:   .skip 65536
 #endif
 .align 16
 stack_bottom: .skip 262144

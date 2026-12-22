@@ -115,11 +115,27 @@ static void find_executable_memory(const uint8_t *map,uint64_t reserved) {
     if (stride<24) return;
     uintptr_t best=0;
     size_t capacity=0;
+#ifdef __x86_64__
+    const uint64_t high_ceiling=0x400000000ull;
+    uintptr_t high_best=0;
+    size_t high_capacity=0;
+#endif
     for (uint32_t off=16;stride<=size-off;off+=stride) {
         const uint8_t *e=map+off;
         if (le32(e+16)!=1) continue;
         uint64_t begin=le32(e)|(uint64_t)le32(e+4)<<32;
         uint64_t length=le32(e+8)|(uint64_t)le32(e+12)<<32;
+#ifdef __x86_64__
+        if(begin<high_ceiling){
+            uint64_t high_end=begin+(length>high_ceiling-begin?high_ceiling-begin:length);
+            uint64_t high_begin=begin<ceiling?ceiling:begin;
+            high_begin=(high_begin+4095)&~4095ull;
+            high_end&=~4095ull;
+            if(high_begin<high_end&&high_end-high_begin>high_capacity){
+                high_best=(uintptr_t)high_begin;high_capacity=(size_t)(high_end-high_begin);
+            }
+        }
+#endif
         if (begin>=ceiling) continue;
         uint64_t end=begin+(length>ceiling-begin?ceiling-begin:length);
         if (begin<reserved) begin=reserved;
@@ -129,6 +145,9 @@ static void find_executable_memory(const uint8_t *map,uint64_t reserved) {
         capacity=(size_t)(end-begin);
     }
     if (best) executable_memory((void *)best,capacity);
+#ifdef __x86_64__
+    if(high_best)executable_memory_high((void *)high_best,high_capacity);
+#endif
 }
 static struct framebuffer boot_info(uintptr_t addr) {
     struct framebuffer fb={0};

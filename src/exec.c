@@ -28,12 +28,17 @@ static uint8_t output[65536] WIN_PROCESS_STATE;
 static uint8_t image_mode[1u<<20] WIN_PROCESS_STATE;
 static uint8_t *arena=legacy_arena, *extra_arena;
 static size_t arena_size=LEGACY_SIZE, arena_capacity=LEGACY_SIZE, extra_capacity;
+static uint8_t *high_arena;
+static size_t high_capacity,high_remaining;
 #define ARENA arena_size
 #define STACK (arena_size-STACK_BYTES)
 
 void executable_memory(void *base,size_t capacity) {
     extra_arena=base;
     extra_capacity=capacity;
+}
+void executable_memory_high(void *base,size_t capacity){
+    high_arena=base;high_capacity=capacity;high_remaining=capacity;
 }
 /* Package installation runs in the shell, between guest executions. Scratch
  * starts at the bottom; committed package storage grows down from the top. */
@@ -5048,13 +5053,21 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
     if (capacity<448u*1024*1024&&room>=896u*1024*1024)
         capacity=448u*1024*1024;
     capacity&=~(size_t)4095;
-    print("ELF child "); number(forked->pid); print(" capacity MiB "); number(capacity>>20); print("\n");
+    /* Allocate from actual >4GiB usable RAM when available. Each arena is
+       disjoint, and remains reserved until the entire root execution ends. */
+    size_t high_slice=(high_remaining/(RENDER_SLOTS-active?RENDER_SLOTS-active:1u))&~(size_t)4095;
+    bool upper=high_arena&&high_slice>=448u*1024*1024&&high_slice>=ELF_STACK_BYTES+parent->elf_interp_base-parent->base;
+    if(upper)capacity=high_slice;
+    print("ELF child "); number(forked->pid); print(" capacity MiB "); number(capacity>>20);
+    if(upper)print(" (high physical RAM)");
+    print("\n");
     if (capacity<ELF_STACK_BYTES+parent->elf_interp_base-parent->base) return false;
     uint64_t previous_limit=parent->elf_map_limit;
-    parent->elf_map_limit-=capacity;
+    size_t previous_high=high_remaining;
     uint8_t *saved_extra=extra_arena,*saved_arena=arena;
     size_t saved_capacity=extra_capacity,saved_size=arena_size,saved_max=arena_capacity;
-    extra_arena=parent->elf_space->storage+(parent->elf_map_limit-parent->base);
+    if(upper){high_remaining-=capacity;extra_arena=high_arena+high_remaining;}
+    else {parent->elf_map_limit-=capacity;extra_arena=parent->elf_space->storage+(parent->elf_map_limit-parent->base);}
     extra_capacity=capacity;
     memset(task,0,sizeof(*task));
     task->pid=forked->pid;task->pid_namespace=forked->pid_namespace;
@@ -5110,7 +5123,7 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
         security_nonce((uint8_t *)stack+4000);
         slot->stack=task->cpu.r[SP]=base;
         print("ELF renderer launched\n");
-    } else parent->elf_map_limit=previous_limit;
+    } else {parent->elf_map_limit=previous_limit;high_remaining=previous_high;}
     extra_arena=saved_extra; extra_capacity=saved_capacity;
     arena=saved_arena; arena_size=saved_size; arena_capacity=saved_max;
     return ok;
@@ -5157,16 +5170,30 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
     size_t room=(size_t)(root->elf_map_limit-root->elf_map_next);
     if(used>SIZE_MAX-high||high+used>SIZE_MAX-(64u<<20))return -12;
     size_t need=used+high+(64u<<20);
-    if(need>room)return -12;
-    /* All nested processes receive disjoint physical backing from the root
-       process arena; page sharing happens only through existing shared mappings. */
+    /* Nested children use disjoint backing from either validated RAM arena;
+       page sharing happens only through existing shared mappings. */
     unsigned available=0;for(unsigned i=0;i<RENDER_SLOTS;i++)available+=render_slots[i].pid==0;
-    size_t capacity=room/(available?available:1);
-    if(capacity<need)capacity=need;
-    capacity=(capacity+4095)&~(size_t)4095;if(capacity>room)return -12;
+    /* The root browser is a live process too. Never hand the remaining
+       entire arena to a last child: preserve its future thread/heap space. */
+    const size_t reserve=128u<<20;
+    bool upper=high_arena&&need<=high_remaining;
+    size_t capacity;
+    if(upper){
+        capacity=high_remaining/(available?available:1u);
+        if(capacity<need)capacity=need;
+        capacity=(capacity+4095)&~(size_t)4095;if(capacity>high_remaining)return -12;
+    }else{
+        if(room<=reserve||need>room-reserve)return -12;
+        capacity=room/(available+1u);
+        if(capacity<need)capacity=need;
+        capacity=(capacity+4095)&~(size_t)4095;if(capacity>room-reserve)return -12;
+    }
     if((flags&0x1000000u)&&!memory(parent,child_tid,4))return -14;
     uint64_t prior_limit=root->elf_map_limit;
-    root->elf_map_limit-=capacity;
+    size_t prior_high=high_remaining;
+    uint8_t *storage;
+    if(upper){high_remaining-=capacity;storage=high_arena+high_remaining;print("ELF nested high physical RAM MiB ");number(capacity>>20);print("\n");}
+    else {root->elf_map_limit-=capacity;storage=root->elf_space->storage+(root->elf_map_limit-root->base);}
     struct vm *child=&slot->task;*child=*parent;*space=*old;child->elf_space=space;
     child->elf_fs_sealed=guest_fs_sealed(parent);child->elf_shared_seal=NULL;child->elf_shared_cwd=NULL;
     strcopy(child->elf_cwd,guest_cwd_const(parent),sizeof(child->elf_cwd));
@@ -5177,7 +5204,7 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
     child->linux_thread_count=child->linux_current_thread=0;
     memset(space->threads,0,sizeof(space->threads));
     child->linux_clear_tid=(flags&0x200000u)?child_tid:0;
-    space->storage=root->elf_space->storage+(root->elf_map_limit-root->base);
+    space->storage=storage;
     size_t low=capacity-high;child->elf_map_limit=child->base+low;
     space->stack=space->storage+low;
     memcpy(space->storage,old->storage,used);memcpy(space->stack,old->stack,ELF_STACK_BYTES);
@@ -5186,7 +5213,7 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
         struct elf_backing *b=&space->backing[i];if(b->shared)continue;
         size_t count=(size_t)(b->end-b->start);memcpy(next,b->bytes,count);b->bytes=next;next+=count;
     }
-    if(flags&0x1000000u){uint8_t *at=memory(child,child_tid,4);if(!at){root->elf_map_limit=prior_limit;return -14;}put_u32(at,child->cpu.tid);}
+    if(flags&0x1000000u){uint8_t *at=memory(child,child_tid,4);if(!at){root->elf_map_limit=prior_limit;high_remaining=prior_high;return -14;}put_u32(at,child->cpu.tid);}
     for(unsigned i=0;i<ELF_FD_SLOTS;i++){
         struct elf_file *f=&child->linux_files[i];if(!f->open)continue;
         if(f->socket)++elf_sockets[f->socket-1].references;
@@ -10180,7 +10207,7 @@ static void execute_source(const struct executable *source) {
     if (!file) { print(tr("Program bulunamadi.\n","Program not found.\n")); return; }
     ui_guest_reset();
     next_namespace_id=1;
-    running_elf=source; memset(render_slots,0,sizeof(render_slots));
+    running_elf=source; high_remaining=high_capacity; memset(render_slots,0,sizeof(render_slots));
     static_memfd_count=0;
     memset(elf_sockets,0,sizeof(elf_sockets));
     memset(wayland_connections,0,sizeof(wayland_connections));
