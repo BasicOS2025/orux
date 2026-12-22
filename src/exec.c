@@ -4,6 +4,7 @@
 #include "wayland.h"
 #include "va_range.h"
 #include "x87_env.h"
+#include "futex_op.h"
 #include "wine_string.h"
 #include "win_security.h"
 #include "win_token.h"
@@ -8163,15 +8164,33 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         }
                     }
                 } else if (r[AX]==202) {
-                    uint64_t address=r[DI], operation=r[SI]&~UINT64_C(128);
+                    uint64_t address=r[DI], operation=(uint32_t)r[SI]&~UINT64_C(128);
                     const uint8_t *word=read_memory(vm,address,4);
-                    if ((address&3)||r[SI]>UINT32_MAX)
+                    if (address&3)
                         r[AX]=(uint64_t)(int64_t)-22;
                     else if (!word) r[AX]=(uint64_t)(int64_t)-14;
                     else if (operation==1||operation==10) {
                         uint32_t mask=operation==10?(uint32_t)r[9]:UINT32_MAX;
                         if ((int32_t)r[DX]<0||!mask) r[AX]=(uint64_t)(int64_t)-22;
                         else r[AX]=elf_thread_wake(vm,address,r[DX]>ELF_THREADS?ELF_THREADS:(unsigned)r[DX],mask);
+                    } else if (operation==5) { /* FUTEX_WAKE_OP */
+                        uint64_t second=r[8];
+                        uint8_t *other=memory_access(vm,second,4,true,NULL);
+                        if((second&3)||(int32_t)r[DX]<0||(int32_t)r[10]<0)
+                            r[AX]=(uint64_t)(int64_t)-22;
+                        else if(!other)r[AX]=(uint64_t)(int64_t)-14;
+                        else {
+                            uint32_t value;bool condition;
+                            int result=orux_futex_op((uint32_t)r[9],le32(other),&value,&condition);
+                            if(result)r[AX]=(uint64_t)(int64_t)result;
+                            else {
+                                put_u32(other,value);
+                                unsigned first_count=(uint32_t)r[DX],second_count=(uint32_t)r[10];
+                                unsigned woke=elf_thread_wake(vm,address,first_count>ELF_THREADS?ELF_THREADS:first_count,UINT32_MAX);
+                                if(condition)woke+=elf_thread_wake(vm,second,second_count>ELF_THREADS?ELF_THREADS:second_count,UINT32_MAX);
+                                r[AX]=woke;
+                            }
+                        }
                     } else if (operation==0||operation==9||operation==265) {
                         if (le32(word)!=(uint32_t)r[DX]||(operation!=0&&!(uint32_t)r[9]))
                             r[AX]=(uint64_t)(int64_t)-11;

@@ -75,6 +75,20 @@ _start:
     syscall
     cmp $-22,%rax
     jne fail
+    /* Futex wake-op atomic ADD(1), compare old word == 5. */
+    mov $5,futex2(%rip)
+    mov $202,%eax
+    lea futex1(%rip),%rdi
+    mov $133,%esi
+    mov $1,%edx
+    mov $1,%r10d
+    lea futex2(%rip),%r8
+    mov $0x10001005,%r9d
+    syscall
+    test %rax,%rax
+    jne fail
+    cmpl $6,futex2(%rip)
+    jne fail
     mov $1,%eax
     mov $1,%edi
     lea ok(%rip),%rsi
@@ -105,4 +119,7 @@ bad:.ascii "MEMFD_MMAP_FAIL\n"
 bad_end:
 .section .bss
 scratch:.skip 64
+.balign 4
+futex1:.skip 4
+futex2:.skip 4
 .section .note.GNU-stack,"",@progbits
