@@ -28,7 +28,8 @@ static bool lxqt_has(uint32_t plugin) {
 }
 
 enum { WIDTH=1024, HEIGHT=768, ROWS=22, COLUMNS=82 };
-enum { INK=0xe5f1f3, MUTED=0xa7c0c7, ACCENT=0x9ee3cf, DARK=0x1c343e, SECONDARY=0x4d656d };
+/* Orux: restrained monochrome system chrome. Color is reserved for real state. */
+enum { INK=0xf7f7f8, MUTED=0xb6b6bb, ACCENT=0xffffff, DARK=0x202124, SECONDARY=0x64676b };
 enum preference { DARK_WINDOWS=1, PLAIN_WALLPAPER=2, SHOW_CALENDAR=4, SHOW_MEMORY=8, CLOCK_24H=16, OPEN_COMPAT_ON_CLICK=32 };
 enum { DEFAULT_PREFERENCES=SHOW_CALENDAR|SHOW_MEMORY|CLOCK_24H|OPEN_COMPAT_ON_CLICK };
 static unsigned preferences=DEFAULT_PREFERENCES;
@@ -46,10 +47,10 @@ struct window_colors {
 };
 static const struct window_colors *theme(void) {
     static const struct window_colors light={
-        0xf3f5f4,0xe4eaeb,0xc8d4d6,DARK,SECONDARY,0xd3dfe1,0xffffff,0xffffff,0x668489
+        0xffffff,0xf0f0f2,0xd5d5d9,DARK,SECONDARY,0xe5e5e8,0xe9e9eb,0xffffff,0x626367
     };
     static const struct window_colors dark={
-        0x1c313b,0x233e48,0x3d5962,INK,MUTED,0x385761,0x41616a,0x172b34,0xe5f1f3
+        0x1b1c1e,0x252629,0x444548,INK,MUTED,0x38393d,0x414246,0x131416,0xf7f7f8
     };
     return preferences&DARK_WINDOWS?&dark:&light;
 }
@@ -148,7 +149,7 @@ static void integer(char *out, unsigned value) {
 }
 static void wallpaper(void) {
     if (preferences&PLAIN_WALLPAPER) {
-        box(0,0,WIDTH,HEIGHT,0x214651,255);
+        box(0,0,WIDTH,HEIGHT,0x27282b,255);
         return;
     }
     const uint8_t *image=_binary_coast_rgb_start;
@@ -165,7 +166,11 @@ static void wallpaper(void) {
             unsigned shade=(unsigned)(x+3*y)%19;
             pixel=((31+shade)<<16)|((60+shade)<<8)|(67+shade);
         }
-        canvas[y*WIDTH+x]=pixel;
+        /* The existing coast wallpaper remains recognizable, now in neutral tones. */
+        unsigned r=(pixel>>16)&255,g=(pixel>>8)&255,b=pixel&255;
+        unsigned l=(77*r+150*g+29*b)>>8;
+        l=20+(l*205)/255;
+        canvas[y*WIDTH+x]=(l<<16)|(l<<8)|l;
     }
 }
 static const char *app_name(enum app app) {
@@ -232,7 +237,7 @@ static void rounded(struct area area,int radius,uint32_t color,unsigned alpha) {
     }
 }
 static void surface(struct area area,int radius,uint32_t color,unsigned alpha) {
-    rounded(area,radius,0xf4fbfd,170);
+    rounded(area,radius,0xb9b9bd,180);
     rounded((struct area){area.x+1,area.y+1,area.w-2,area.h-2},radius-1,color,alpha);
 }
 static void centered(struct area area,int y,const char *s,struct font font,uint32_t color) {
@@ -365,7 +370,7 @@ bad:
     print("time sync | time UTC | time UTC+03:00\n");
 }
 static const char *menu_name(enum menu menu) {
-    if (menu==MENU_APPS) return current==DESKTOP?"BasicOS":app_name(current);
+    if (menu==MENU_APPS) return current==DESKTOP?"Orux":app_name(current);
     if (menu==MENU_VIEW) return tr("Görünüm","View");
     if (menu==MENU_WINDOW) return tr("Pencere","Window");
     if (menu==MENU_HELP) return tr("Yardım","Help");
@@ -386,17 +391,17 @@ static enum menu menu_at_pointer(void) {
     return MENU_NONE;
 }
 static void menu_bar(void) {
-    box(0,0,WIDTH,BAR_H,0xe5ecee,240);
-    box(0,BAR_H-1,WIDTH,1,0x6a828a,120);
+    box(0,0,WIDTH,BAR_H,0x191a1c,255);
+    box(0,BAR_H-1,WIDTH,1,0x626368,255);
     for (enum menu menu=MENU_SYSTEM;menu<=MENU_HELP;++menu) {
         struct area heading=menu_heading(menu);
-        if (open_menu==menu||hovered(heading)) rounded(heading,5,0xb9ced2,255);
-        if (menu==MENU_SYSTEM) brand(heading.x+8,7,0x245867);
-        else centered(heading,6,menu_name(menu),menu==MENU_APPS?bold:small,DARK);
+        if (open_menu==menu||hovered(heading)) rounded(heading,5,0x414246,255);
+        if (menu==MENU_SYSTEM) brand(heading.x+8,7,INK);
+        else centered(heading,6,menu_name(menu),menu==MENU_APPS?bold:small,INK);
     }
     if (lxqt_has(LXQT_STATUS_NOTIFIER)) {
-        if (hovered(bar_network)) rounded(bar_network,5,0xb9ced2,255);
-        centered(bar_network,6,tr("Ağ","Network"),small,DARK);
+        if (hovered(bar_network)) rounded(bar_network,5,0x414246,255);
+        centered(bar_network,6,tr("Ağ","Network"),small,INK);
     }
     char time[9]="--:--";
     if (clock.day) {
@@ -410,7 +415,7 @@ static void menu_bar(void) {
     }
     if (lxqt_has(LXQT_WORLD_CLOCK)) {
         int start=WIDTH-20-text_width(time,mono);
-        paint_text(start,6,time,mono,DARK);
+        paint_text(start,6,time,mono,INK);
     }
 }
 enum menu_action { MENU_ABOUT=COMPAT+1, MENU_THEME, MENU_WALLPAPER, MENU_HIDE, MENU_RESIZE, MENU_CLOSE, MENU_GUIDE, MENU_LOCK };
@@ -461,12 +466,12 @@ static void dropdown(void) {
     unsigned count=menu_items(items);
     struct area first=menu_item_area(items,0), last=menu_item_area(items,count-1);
     struct area panel={first.x-6, BAR_H+3,238,last.y+last.h-BAR_H+3};
-    rounded((struct area){panel.x+3,panel.y+5,panel.w,panel.h},9,0x0b252d,82);
-    surface(panel,9,0xf2f6f6,249);
+    rounded((struct area){panel.x+2,panel.y+4,panel.w,panel.h},9,0x08090a,90);
+    surface(panel,9,0xffffff,255);
     for (unsigned i=0;i<count;++i) {
         struct area row=menu_item_area(items,i);
-        if (items[i].separator) box(row.x+8,row.y-4,row.w-16,1,0xc5d2d4,255);
-        if (hovered(row)||(menu_keyboard&&menu_focus==i)) rounded(row,5,0xd2e3e5,255);
+        if (items[i].separator) box(row.x+8,row.y-4,row.w-16,1,0xd7d7da,255);
+        if (hovered(row)||(menu_keyboard&&menu_focus==i)) rounded(row,5,0xe5e5e8,255);
         paint_text(row.x+10,row.y+7,items[i].label,small,DARK);
         if (items[i].hint)
             paint_text(row.x+row.w-11-text_width(items[i].hint,small),row.y+7,items[i].hint,small,SECONDARY);
@@ -475,86 +480,82 @@ static void dropdown(void) {
 static void widgets(void) {
     static const char *const months[]={"Ocak","Şubat","Mart","Nisan","Mayıs","Haziran",
                                       "Temmuz","Ağustos","Eylül","Ekim","Kasım","Aralık"};
+    static const char *const english_months[]={"January","February","March","April","May","June",
+                                             "July","August","September","October","November","December"};
+    bool date=(preferences&SHOW_CALENDAR)!=0, memory=(preferences&SHOW_MEMORY)!=0;
+    if (!date&&!memory) return;
+    struct area strip={36,62,date&&memory?368:date?154:202,126};
+    rounded(strip,12,0x191a1c,230);
     char value[12];
-    if (preferences&SHOW_CALENDAR) {
-        static const char *const english_months[]={"January","February","March","April","May","June",
-                                                    "July","August","September","October","November","December"};
-        struct area date={36,62,154,132};
-        surface(date,16,0x182e3a,232);
-        paint_text(date.x+15,date.y+14,tr("TAKVİM","CALENDAR"),small,ACCENT);
+    if (date) {
+        paint_text(52,77,tr("Takvim","Calendar"),small,MUTED);
         integer(value,clock.day);
-        paint_text(date.x+14,date.y+39,clock.day?value:"--",title,INK);
-        if (clock.month) paint_text(date.x+15,date.y+86,tr(months[clock.month-1],english_months[clock.month-1]),small,INK);
+        paint_text(51,98,clock.day?value:"--",title,INK);
+        if (clock.month) paint_text(52,145,tr(months[clock.month-1],english_months[clock.month-1]),small,INK);
         integer(value,clock.year);
-        paint_text(date.x+15,date.y+105,clock.year?value:"----",small,MUTED);
+        paint_text(52,164,clock.year?value:"----",small,MUTED);
     }
-    if (preferences&SHOW_MEMORY) {
-        struct area system={preferences&SHOW_CALENDAR?204:36,62,202,132};
-        surface(system,16,0x182e3a,232);
-        paint_text(system.x+15,system.y+14,tr("BELLEK","MEMORY"),small,ACCENT);
+    if (memory) {
+        int x=date?204:36;
+        if (date) box(x-8,78,1,94,0x626368,255);
+        paint_text(x+15,77,tr("Bellek","Memory"),small,MUTED);
         integer(value,available_mib());
-        paint_text(system.x+14,system.y+39,value,title,INK);
-        paint_text(system.x+20+text_width(value,title),system.y+58,"MiB",small,INK);
-        paint_text(system.x+15,system.y+86,tr("Kullanılabilir RAM","Available RAM"),small,INK);
+        paint_text(x+14,98,value,title,INK);
+        int units=x+20+text_width(value,title);
+        if (units+30<x+202) paint_text(units,117,"MiB",small,INK);
+        paint_text(x+15,145,tr("Kullanılabilir RAM","Available RAM"),small,INK);
         integer(value,resident_kib()/1024);
-        paint_text(system.x+15,system.y+105,tr("Çekirdek","Kernel"),small,MUTED);
-        paint_text(system.x+75,system.y+105,value,small,MUTED);
-        paint_text(system.x+79+text_width(value,small),system.y+105,"MiB",small,MUTED);
+        paint_text(x+15,164,tr("Çekirdek","Kernel"),small,MUTED);
+        paint_text(x+75,164,value,small,MUTED);
+        paint_text(x+79+text_width(value,small),164,"MiB",small,MUTED);
     }
 }
 static struct area trash_item(void) {
     return (struct area){DOCK_X+DOCK_W-81,DOCK_Y+5,70,58};
 }
 static void dock_icon(int x,int y,enum app app) {
-    static const uint32_t colors[]={0,0x20232c,0xf8fbff,0x289afa,0xbac4d0,0x7951e8};
-    rounded((struct area){x,y+3,48,48},12,0x081227,90);
-    surface((struct area){x,y,48,48},12,colors[app],255);
-    rounded((struct area){x+3,y+2,42,20},10,0xffffff,31);
-    if (app==FILES) {
-        rounded((struct area){x+23,y+1,24,46},10,0xe0f5ff,255);
-        box(x+23,y+1,11,46,0xe0f5ff,255);
-        for (int i=0;i<2;i++) box(x+12+22*i,y+12,2,6,0x112b52,255);
-        line(x+24,y+4,-4,21,0x112b52);
-        box(x+20,y+25,7,1,0x112b52,255);
-        line(x+26,y+25,1,19,0x112b52);
-        for(int i=-15;i<=15;i++) box(x+24+i,y+35-i*i/38,1,2,0x112b52,255);
+    /* Original monochrome pictograms instead of imitations of branded OS icons. */
+    uint32_t bg=0xf0f0f2, fg=0x252629;
+    if (app==TERMINAL) { bg=0x35363a; fg=0xf7f7f8; }
+    rounded((struct area){x,y,48,48},11,bg,255);
+    if (app==TERMINAL) {
+        line(x+10,y+12,10,11,fg); line(x+20,y+23,-10,11,fg);
+        box(x+25,y+31,13,2,fg,255);
+    } else if (app==FILES) {
+        rounded((struct area){x+8,y+12,17,9},3,fg,255);
+        rounded((struct area){x+8,y+17,32,23},3,fg,255);
+        box(x+11,y+21,26,16,bg,255);
+        box(x+13,y+25,20,2,fg,255);
     } else if (app==BROWSER) {
-        rounded((struct area){x+3,y+3,42,42},21,0x0987ef,255);
-        for(int i=-18;i<=18;i+=3) {
-            int j=19;
-            while(i*i+j*j>361) --j;
-            for(int d=-1;d<=1;d+=2) box(x+24+i,y+24+d*j,1,2,0xedffff,235);
-        }
-        for(int i=-13;i<=13;i++) {
-            int w=(13-(i<0?-i:i))/3;
-            box(x+24+i-w,y+24-i,2*w+1,1,i>0?0xff413e:0xffffff,255);
+        rounded((struct area){x+7,y+7,34,34},17,fg,255);
+        rounded((struct area){x+9,y+9,30,30},15,bg,255);
+        box(x+10,y+23,28,2,fg,255);
+        for (int i=-13;i<=13;i++) {
+            int w=7-i*i/28;
+            if (w<2) w=2;
+            box(x+23-w,y+24+i,2,1,fg,255);
+            box(x+23+w,y+24+i,2,1,fg,255);
         }
     } else if (app==SETTINGS) {
-        for(int i=0;i<4;i++) {
-            int r=20-i*4;
-            rounded((struct area){x+24-r,y+24-r,2*r,2*r},r,i%2?0xcdd3db:0x4e5868,255);
+        for(int row=0;row<3;row++) {
+            int ry=y+12+12*row, knob=x+(row==1?30:18);
+            box(x+10,ry,28,2,fg,255);
+            rounded((struct area){knob-4,ry-3,8,8},4,fg,255);
         }
-        for(int i=0;i<8;i++) {
-            static const int dx[]={0,11,16,11,0,-11,-16,-11};
-            rounded((struct area){x+22+dx[i],y+22+dx[(i+2)%8],5,5},2,0x4e5868,255);
-        }
-        rounded((struct area){x+19,y+19,10,10},5,0x495468,255);
-    } else if(app==TERMINAL) {
-        for(int i=0;i<3;i++) {
-            line(x+10+i,y+12,9,9,0xffffff);
-            line(x+19+i,y+21,-9,9,0xffffff);
-        }
-        box(x+23,y+30,14,3,0xffffff,255);
     } else {
-        for(int i=0;i<4;i++) rounded((struct area){x+9+16*(i%2),y+9+16*(i/2),14,14},3,0xffffff,255-i*28);
+        rounded((struct area){x+8,y+10,32,28},5,fg,255);
+        box(x+11,y+16,26,19,bg,255);
+        box(x+13,y+12,2,2,bg,255);
+        line(x+17,y+24,6,6,fg); line(x+23,y+24,-6,6,fg);
+        box(x+26,y+29,7,2,fg,255);
     }
 }
 static void dock(void) {
     if (!lxqt_has(LXQT_QUICK_LAUNCH|LXQT_TASKBAR|LXQT_SHOW_DESKTOP)) return;
-    rounded((struct area){DOCK_X,DOCK_Y+4,DOCK_W,DOCK_H},21,0x051322,92);
-    rounded((struct area){DOCK_X,DOCK_Y,DOCK_W,DOCK_H},21,0xffffff,155);
-    rounded((struct area){DOCK_X+1,DOCK_Y+1,DOCK_W-2,DOCK_H-2},20,0x405069,125);
-    box(DOCK_X+DOCK_W-87,DOCK_Y+11,1,46,0x142030,100);
+    rounded((struct area){DOCK_X,DOCK_Y+3,DOCK_W,DOCK_H},16,0x000000,95);
+    rounded((struct area){DOCK_X,DOCK_Y,DOCK_W,DOCK_H},16,0x929297,255);
+    rounded((struct area){DOCK_X+1,DOCK_Y+1,DOCK_W-2,DOCK_H-2},15,0x191a1c,235);
+    box(DOCK_X+DOCK_W-87,DOCK_Y+11,1,46,0x66676b,255);
     for(int i=TERMINAL;i<=COMPAT+1;i++) {
         bool trash=i==COMPAT+1;
         struct area item=trash?trash_item():dock_item(i);
@@ -563,21 +564,21 @@ static void dock(void) {
         if (trash) {
             for(int j=0;j<36;j++) {
                 int inset=j/10;
-                box(x+6+inset,y+9+j,36-2*inset,1,0xeaf2fa,220);
-                for(int k=-2;k<=2;k++) box(x+23+k*(6-inset/2),y+9+j,2,1,0x657890,96);
+                box(x+6+inset,y+9+j,36-2*inset,1,0xe5e5e8,255);
+                for(int k=-2;k<=2;k++) box(x+23+k*(6-inset/2),y+9+j,2,1,0x727378,140);
             }
-            rounded((struct area){x+9,y+42,30,5},2,0xc3cedb,255);
+            rounded((struct area){x+9,y+42,30,5},2,0xc1c1c5,255);
             rounded((struct area){x+3,y+4,42,9},4,0xffffff,255);
-            rounded((struct area){x+6,y+6,36,5},2,0x78899e,255);
+            rounded((struct area){x+6,y+6,36,5},2,0x77787c,255);
         } else {
             dock_icon(x,y,i);
-            if ((int)current==i) rounded((struct area){x+22,DOCK_Y+59,5,5},2,0x182232,255);
+            if ((int)current==i) rounded((struct area){x+15,DOCK_Y+59,18,3},1,0xffffff,255);
         }
         if(over) {
             const char *name=trash?tr("Çöp Kutusu","Trash"):app_name(i);
             int width=text_width(name,small)+22;
             struct area tip={item.x+(item.w-width)/2,DOCK_Y-39,width,27};
-            rounded(tip,8,0x142c35,245);
+            rounded(tip,6,0x191a1c,255);
             centered(tip,tip.y+5,name,small,INK);
         }
     }
@@ -615,25 +616,25 @@ void ui_guest_wayland_layer(const uint8_t *pixels,unsigned w,unsigned h,unsigned
 }
 static void chrome(struct area window) {
     const struct window_colors *colors=theme();
-    rounded((struct area){window.x+3,window.y+6,window.w,window.h},17,0x080f15,116);
-    surface(window,17,colors->body,255);
+    rounded((struct area){window.x+2,window.y+5,window.w,window.h},12,0x000000,110);
+    surface(window,12,colors->body,255);
     if (current==FILES&&!guest_visible) {
-        rounded((struct area){window.x+1,window.y+1,197,window.h-2},16,colors->bar,255);
+        rounded((struct area){window.x+1,window.y+1,197,window.h-2},11,colors->bar,255);
         box(window.x+176,window.y+1,22,window.h-2,colors->bar,255);
         box(window.x+197,window.y+1,1,window.h-2,colors->rule,255);
         for (int i=0;i<3;i++) {
             struct area r=control(window,i);
-            rounded((struct area){r.x+2,r.y+2,14,14},7,i==2?0xff6059:i?0x28c840:0xffbd44,255);
-            if (hovered(r)) box(r.x+5,r.y+8,8,2,0x514344,200);
+            rounded((struct area){r.x+2,r.y+2,14,14},7,i==2?colors->ink:colors->rule,255);
+            if (hovered(r)) box(r.x+5,r.y+8,8,2,i==2?colors->body:colors->ink,255);
         }
         return;
     }
-    rounded((struct area){window.x+1,window.y+1,window.w-2,48},16,colors->bar,255);
+    rounded((struct area){window.x+1,window.y+1,window.w-2,48},11,colors->bar,255);
     box(window.x+1,window.y+31,window.w-2,18,colors->bar,255);
     box(window.x+1,window.y+48,window.w-2,1,colors->rule,255);
     if (current==TERMINAL) {
-        rounded((struct area){window.x+1,window.y+42,window.w-2,window.h-43},15,0x142833,255);
-        box(window.x+1,window.y+49,window.w-2,16,0x142833,255);
+        rounded((struct area){window.x+1,window.y+42,window.w-2,window.h-43},15,0x191a1c,255);
+        box(window.x+1,window.y+49,window.w-2,16,0x191a1c,255);
         box(window.x+1,window.y+42,window.w-2,6,colors->bar,255);
     }
     centered(window,window.y+15,guest_visible?"Google Chrome":app_name(current),small,colors->ink);
@@ -692,7 +693,7 @@ static void web_view(struct area window) {
     rounded((struct area){url.x+1,url.y+1,url.w-2,url.h-2},6,colors->input,255);
     size_t address_len=strlen(address), columns=(unsigned)(url.w-24)/9;
     paint_text(url.x+12,url.y+7,address+(address_len>columns?address_len-columns:0),mono,colors->ink);
-    rounded(go,7,hovered(go)?0x396c78:0x275461,255);
+    rounded(go,7,hovered(go)?0x4a4b4f:0x252629,255);
     centered(go,go.y+7,tr("Git","Go"),small,INK);
     const char *const tools[]={tr("Geçmiş","History"),tr("İndir","Download"),tr("İndirilenler","Downloads")};
     for (unsigned i=0;i<3;++i) {
@@ -1141,9 +1142,9 @@ static struct area desktop_item(unsigned index) {
 static void desktop_files(void) {
     for (unsigned i=0;i<desktop_count;++i) {
         struct area tile=desktop_item(i);
-        if (hovered(tile)) rounded(tile,8,0x223d47,205);
-        rounded((struct area){tile.x+12,tile.y+13,30,39},4,0xf7fbff,255);
-        for(int j=0;j<4;j++) box(tile.x+18,tile.y+23+5*j,18,2,0x8aa8c0,255);
+        if (hovered(tile)) rounded(tile,7,0x242529,205);
+        rounded((struct area){tile.x+12,tile.y+13,30,39},4,0xf7f7f8,255);
+        for(int j=0;j<4;j++) box(tile.x+18,tile.y+23+5*j,18,2,0x929398,255);
         char label[64];
         strcopy(label,desktop_names[i],sizeof(label));
         for (size_t length=strlen(label);text_width(label,small)>138;) {
@@ -1380,7 +1381,7 @@ static void masked_text(char *masked,const char *secret,size_t capacity) {
 }
 static void input_box(struct area field,const char *label,const char *value,bool focused,bool mask,
                       const struct window_colors *colors) {
-    rounded(field,7,focused?0x569ca1:colors->rule,255);
+    rounded(field,7,focused?colors->ink:colors->rule,255);
     rounded((struct area){field.x+1,field.y+1,field.w-2,field.h-2},6,colors->input,255);
     char hidden[64];
     if (mask) { masked_text(hidden,value,sizeof(hidden)); value=hidden; }
@@ -1588,7 +1589,7 @@ static void compat_view(struct area window) {
     }
 }
 static const struct area start_button={DOCK_X+20,DOCK_Y+6,DOCK_STEP,57};
-static struct area start_panel={DOCK_X,345,308,320};
+static struct area start_panel={DOCK_X,321,360,344};
 static unsigned start_focus;
 static char start_query[32];
 
@@ -1623,7 +1624,7 @@ static void start_launch(unsigned id) {
     else manager_open((unsigned)index);
 }
 static struct area start_row(unsigned row) {
-    return (struct area){start_panel.x+12,start_panel.y+72+(int)row*34,start_panel.w-24,32};
+    return (struct area){start_panel.x+12,start_panel.y+96+(int)row*34,start_panel.w-24,32};
 }
 static struct area start_lock_button(void) {
     return (struct area){start_panel.x+start_panel.w-121,start_panel.y+start_panel.h-45,109,33};
@@ -1632,33 +1633,32 @@ static void start_surface(void) {
     const struct window_colors *colors=theme();
     int x=start_button.x+(start_button.w-48)/2;
     int y=start_button.y+(hovered(start_button)||start_open?-4:2);
-    rounded((struct area){x,y+3,48,48},12,0x081227,90);
-    surface((struct area){x,y,48,48},12,start_open?0x1859c6:0x293b58,255);
-    rounded((struct area){x+3,y+2,42,20},10,0xffffff,27);
+    rounded((struct area){x,y,48,48},11,start_open?0xffffff:0x38393d,255);
     for (int row=0;row<3;row++)
         for (int col=0;col<3;col++)
             for (int dy=-3;dy<=3;dy++)
                 for (int dx=-3;dx<=3;dx++) {
                     int r2=dx*dx+dy*dy;
-                    if (r2<=13) box(x+13+11*col+dx,y+13+11*row+dy,1,1,0xffffff,r2<=9?255:140);
+                    if (r2<=13) box(x+13+11*col+dx,y+13+11*row+dy,1,1,start_open?0x252629:0xf7f7f8,r2<=9?255:140);
                 }
     if (hovered(start_button)&&!start_open) {
         struct area tip={x-15,DOCK_Y-39,78,27};
-        rounded(tip,8,0x142c35,245);
+        rounded(tip,6,0x191a1c,255);
         centered(tip,tip.y+5,tr("Başlat","Start"),small,INK);
     }
     if (!start_open) return;
     unsigned pins_used=0;
     for (unsigned i=0;i<PIN_COUNT;i++) if (pins[i][0]) ++pins_used;
-    start_panel.h=320+34*pins_used;
+    start_panel.h=344+34*pins_used;
     start_panel.y=DOCK_Y-10-start_panel.h;
-    rounded((struct area){start_panel.x+4,start_panel.y+6,start_panel.w,start_panel.h},15,0x132a34,121);
-    surface(start_panel,15,colors->body,255);
-    struct area search={start_panel.x+12,start_panel.y+14,start_panel.w-24,42};
+    rounded((struct area){start_panel.x+2,start_panel.y+4,start_panel.w,start_panel.h},12,0x000000,120);
+    surface(start_panel,12,colors->body,255);
+    paint_text(start_panel.x+18,start_panel.y+14,tr("Uygulamalar","Applications"),bold,colors->ink);
+    struct area search={start_panel.x+12,start_panel.y+40,start_panel.w-24,42};
     input_box(search,tr("Uygulama ara","Search apps"),start_query,true,false,colors);
     unsigned matches[START_ROWS];
     unsigned count=start_matches(matches);
-    if (!count) paint_text(start_panel.x+21,start_panel.y+77,tr("Uygulama bulunamadı.","No apps found."),small,colors->subtle);
+    if (!count) paint_text(start_panel.x+21,start_panel.y+101,tr("Uygulama bulunamadı.","No apps found."),small,colors->subtle);
     for (unsigned i=0;i<count;++i) {
         struct area row=start_row(i);
         if (hovered(row)||i==start_focus) rounded(row,7,colors->hover,255);
@@ -1895,7 +1895,7 @@ static void settings_view(struct area window) {
         } else {
             struct area toggle={choice.x+choice.w-36,choice.y+6,36,20};
             centered((struct area){toggle.x-69,toggle.y,62,20},toggle.y+1,on?tr("Açık","On"):tr("Kapalı","Off"),small,colors->subtle);
-            rounded(toggle,10,on?0x28765f:colors->control,255);
+            rounded(toggle,10,on?0x606166:colors->control,255);
             rounded((struct area){toggle.x+(on?19:3),toggle.y+3,14,14},7,colors->knob,255);
         }
     }
@@ -2352,14 +2352,14 @@ static struct area context_row(int i) {
 }
 static void context_draw(void) {
     struct area a={context_x,context_y,230,context_count*31+10};
-    rounded((struct area){a.x+2,a.y+4,a.w,a.h},10,0x142035,72);
-    rounded(a,10,0xadb3bd,255);
-    rounded((struct area){a.x+1,a.y+1,a.w-2,a.h-2},9,0xf7f7fa,251);
+    rounded((struct area){a.x+2,a.y+4,a.w,a.h},8,0x0a0a0b,72);
+    rounded(a,8,0xb1b2b6,255);
+    rounded((struct area){a.x+1,a.y+1,a.w-2,a.h-2},7,0xffffff,255);
     for (int i=0;i<context_count;i++) {
         struct area row=context_row(i);
         bool active=hovered(row);
         if (i&&context_ops[i]==FM_DELETE) box(row.x+7,row.y-1,206,1,0xd8d9df,255);
-        if (active) rounded(row,6,0x1266da,255);
+        if (active) rounded(row,6,0x252629,255);
         paint_text(row.x+12,row.y+6,context_labels[i],small,active?0xffffff:0x20232a);
     }
 }

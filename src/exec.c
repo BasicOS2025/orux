@@ -294,7 +294,11 @@ static int elf_wayland_send(struct elf_socket *socket,const uint8_t *data,size_t
                            const uint8_t *pixels,size_t capacity) {
     if (!socket->wayland||size>ORUX_WL_WIRE) return -90;
     if (!orux_wl_feed(&wayland_connections[socket->wayland-1].state,data,size,
-                      pixels,capacity,elf_wayland_emit,elf_wayland_frame,socket)) return -71;
+                      pixels,capacity,elf_wayland_emit,elf_wayland_frame,socket)) {
+        print("Wayland rejected wire request object=");
+        if(size>=8){number(le32(data));print(" opcode=");number(le32(data+4)&65535);}
+        print("\n");return -71;
+    }
     return (int)size;
 }
 enum { ELF_TMP_FILES=1024, ELF_TMP_PATH=256, ELF_TMP_CAPACITY=16384 };
@@ -2860,6 +2864,7 @@ static int elf_unix_socket(struct vm *vm,uint64_t *r) {
                 elf_sockets[id]=(struct elf_socket){.references=1,.peer=handle,.flags=2};
                 s->peer=id+1;s->wayland=index+1;
                 memcpy(s->name,name,len);s->name_len=len;
+                print("Wayland client connected\n");
                 return 0;
             }
             if (!listener) return *name?-2:-111;
@@ -8113,6 +8118,25 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         if (old) put_pointer(old,previous,8);
                         r[AX]=0;
                     }
+                } else if (r[AX]==16) { /* ioctl */
+                    uint64_t fd=r[DI],request=(uint32_t)r[SI];
+                    bool valid=fd<3?elf_stdio(vm,fd)!=0:
+                        fd<ELF_FD_LIMIT&&vm->linux_files[fd-3].open;
+                    if(!valid)r[AX]=(uint64_t)(int64_t)-9;
+                    else if(fd>=3&&vm->linux_files[fd-3].socket&&(request==0x541b||request==0x5421)){
+                        struct elf_socket *sock=&elf_sockets[vm->linux_files[fd-3].socket-1];
+                        if(request==0x541b){ /* FIONREAD: actual queued bytes */
+                            uint8_t *out=memory(vm,r[DX],4);
+                            if(!out)r[AX]=(uint64_t)(int64_t)-14;
+                            else {unsigned count=sock->network?sock->endpoint.used:
+                                sock->event?(sock->counter?8:0):sock->length-sock->offset;
+                                put_u32(out,count);r[AX]=0;}
+                        }else { /* FIONBIO */
+                            const uint8_t *in=read_memory(vm,r[DX],4);
+                            if(!in)r[AX]=(uint64_t)(int64_t)-14;
+                            else{if(le32(in))sock->flags|=0x800;else sock->flags&=~0x800u;r[AX]=0;}
+                        }
+                    }else r[AX]=(uint64_t)(int64_t)-25; /* unsupported device ioctl, ENOTTY */
                 } else if (r[AX]==72) {
                     uint64_t fd=r[DI],command=r[SI];
                     if (command==0||command==1030)
@@ -8817,7 +8841,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     r[AX]=vm->image_used;
                 } else { print("syscall "); number((uint32_t)r[AX]); print("\n"); r[AX]=(uint64_t)(int64_t)-38; }
                 if (vm->elf_path&&eq(vm->elf_path,"/opt/google/chrome/chrome")&&
-                    (fd_trace_nr==3||fd_trace_nr==32||fd_trace_nr==33||fd_trace_nr==41||
+                    (fd_trace_nr==3||fd_trace_nr==16||fd_trace_nr==32||fd_trace_nr==33||fd_trace_nr==41||
                      fd_trace_nr==42||fd_trace_nr==43||fd_trace_nr==44||fd_trace_nr==45||
                      fd_trace_nr==46||fd_trace_nr==47||fd_trace_nr==48||fd_trace_nr==49||
                      fd_trace_nr==50||fd_trace_nr==51||fd_trace_nr==52||fd_trace_nr==53||
