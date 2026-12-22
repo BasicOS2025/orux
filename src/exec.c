@@ -163,7 +163,7 @@ struct guest_worker {
 #include "seccomp-bpf.h"
 #include "userns.h"
 struct elf_address_space;
-struct elf_file { struct exfat_node node; uint64_t offset, mem_size; uint8_t *mem_data; char path[256]; unsigned seals, descriptor_flags, socket, stdio, open_flags, temp_slot; unsigned proc_map_kind,proc_dir_kind; bool open, memfd, readonly, temporary, proc_memory, ramzip; };
+struct elf_file { struct exfat_node node; uint64_t offset, mem_size; uint8_t *mem_data; char path[256]; unsigned seals, descriptor_flags, socket, stdio, open_flags, temp_slot; unsigned proc_map_kind,proc_dir_kind; bool open, memfd, readonly, temporary, proc_memory, ramzip, random_device; };
 struct process_ref {
     uint32_t handle,access;
     struct child_process *child;
@@ -343,6 +343,8 @@ static struct elf_socket {
     unsigned rights_count;
     struct elf_file rights[16];
     unsigned peer, length, offset, references, flags, wayland;
+    unsigned sender_pid,sender_pidns,sender_local_pid;
+    bool sender_valid;
     struct inet_endpoint endpoint;
     bool packet, pass_credentials,event,semaphore,network,netlink;
     bool bound,listening,notify;
@@ -2436,6 +2438,17 @@ static int elf_inotify(struct vm *vm,uint64_t *r) {
 
 /* Local socketpair IPC. Keep passed handles alive until recvmsg or close.
  * Backpressure preserves the boundary of the pending control message. */
+/* UNIX credentials come from the sending task, never from guest data.
+   The kernel presently exposes just one underlying unprivileged UID/GID;
+   translate that identity and PID into the receiver's namespace. */
+static void elf_record_sender(struct elf_socket *peer,const struct vm *vm){
+    if(peer->length){
+        if(peer->sender_pid!=vm->pid||peer->sender_pidns!=vm->pid_namespace)peer->sender_valid=false;
+        return;
+    }
+    peer->sender_pid=vm->pid;peer->sender_pidns=vm->pid_namespace;
+    peer->sender_local_pid=guest_pid(vm);peer->sender_valid=true;
+}
 static int elf_message(struct vm *vm,uint64_t fd,uint64_t ptr,unsigned flags,bool send) {
     fd=(uint32_t)fd;
     if (fd<3||fd>=ELF_FD_LIMIT||!vm->linux_files[fd-3].open) return -9;
@@ -2523,6 +2536,7 @@ static int elf_message(struct vm *vm,uint64_t fd,uint64_t ptr,unsigned flags,boo
             }
             s->rights_count=num;
         }
+        elf_record_sender(s,vm);
         if (prefix) put_u32(s->data,n);
         s->length=n+prefix;
     } else {
@@ -2549,9 +2563,24 @@ static int elf_message(struct vm *vm,uint64_t fd,uint64_t ptr,unsigned flags,boo
             }
             s->rights_count=0;
         }
+        unsigned out_flags=prefix&&n<limit?32u:0u;
+        if(s->pass_credentials){
+            unsigned start=(used+7u)&~7u;
+            if(!s->sender_valid||capacity<start+28u)out_flags|=8u; /* MSG_CTRUNC */
+            else {
+                unsigned span=capacity>=start+32u?32u:28u;
+                uint8_t *c=memory(vm,control+start,span);
+                if(!c)return -14;
+                memset(c,0,span);put_pointer(c,28,8);put_u32(c+8,1);put_u32(c+12,2);
+                unsigned pid=!vm->pid_namespace?s->sender_pid:
+                    vm->pid_namespace==s->sender_pidns?s->sender_local_pid:0;
+                put_u32(c+16,pid);put_u32(c+20,guest_uid(vm));put_u32(c+24,guest_gid(vm));
+                used=start+span;
+            }
+        }
         put_u32(msg+8,0);
         put_pointer(msg+40,used,8);
-        put_u32(msg+48,prefix&&n<limit?32:0);
+        put_u32(msg+48,out_flags);
         if (!(flags&2)) {
             unsigned consumed=prefix?prefix+limit:n;
             s->length-=consumed;
@@ -2734,6 +2763,8 @@ static int64_t elf_local_vector(struct vm *vm,const uint64_t *r) {
                 struct elf_socket *peer=&elf_sockets[socket->peer-1];
                 if(n>sizeof(peer->data)-peer->length)n=sizeof(peer->data)-peer->length;
                 if(!n) return total?(int64_t)total:-11;
+                if(peer->pass_credentials&&peer->length&&peer->sender_pid!=vm->pid)return total?(int64_t)total:-11;
+                elf_record_sender(peer,vm);
                 memcpy(peer->data+peer->length,buf,n);peer->length+=(unsigned)n;
             } else {
                 if(!socket->length) return total?(int64_t)total:(socket->peer?-11:0);
@@ -7466,9 +7497,13 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                        regular scheduler to run. MSG_DONTWAIT and O_NONBLOCK
                        preserve immediate EAGAIN. Never invent an EOF. */
                     if(rc==-11&&sid&&!(r[DX]&0x40)&&!(elf_sockets[sid-1].flags&0x800)&&
-                       (!vm->elf_child_process||(vm->pid>=2&&vm->pid<2+RENDER_SLOTS&&vm==&render_slots[vm->pid-2].task)))
+                       (!vm->elf_child_process||(vm->pid>=2&&vm->pid<2+RENDER_SLOTS&&vm==&render_slots[vm->pid-2].task))){
                         vm->cpu.ip-=2;
-                    else r[AX]=(int64_t)rc;
+                        if(vm->linux_thread_count>1)(void)elf_thread_schedule(vm);
+                        if(vm->elf_child_process){renderer_yield=true;return true;}
+                        for(unsigned k=0;k<RENDER_SLOTS;k++)if(render_slots[k].active)renderer_step(&render_slots[k]);
+                        continue;
+                    }else r[AX]=(int64_t)rc;
                 } else if (r[AX]==41||r[AX]==42||r[AX]==43||(r[AX]>=49&&r[AX]<=52)||r[AX]==288) {
                     r[AX]=(uint64_t)(int64_t)elf_unix_socket(vm,r);
                 } else if (r[AX]==290&&vm->elf_dynamic) {
@@ -7668,8 +7703,10 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             struct elf_socket *peer=&elf_sockets[socket->peer-1];
                             size_t room=sizeof(peer->data)-peer->length;
                             if (peer->packet&&r[DX]>sizeof(peer->data)-4) r[AX]=(uint64_t)(int64_t)-90;
-                            else if (!room||(peer->packet&&room<r[DX]+4)) r[AX]=(uint64_t)(int64_t)-11;
+                            else if (!room||(peer->packet&&room<r[DX]+4)||
+                                (peer->pass_credentials&&peer->length)) r[AX]=(uint64_t)(int64_t)-11;
                             else {
+                                elf_record_sender(peer,vm);
                                 size_t count=r[DX]<room?(size_t)r[DX]:room;
                                 if (peer->packet) {
                                     put_u32(peer->data+peer->length,(uint32_t)count);
@@ -7890,6 +7927,13 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             vm->linux_files[slot].node.length=RAMZIP_SIZE;
                             r[AX]=slot+3;
                         }
+                    } else if(path&&(eq(path,"/dev/urandom")||eq(path,"/dev/random"))){
+                        unsigned slot=0;while(slot<ELF_FD_SLOTS&&vm->linux_files[slot].open)++slot;
+                        if(flags&0x10000u)r[AX]=(int64_t)-20;
+                        else if((flags&3u)||(flags&0x240u))r[AX]=(int64_t)-13;
+                        else if(slot==ELF_FD_SLOTS)r[AX]=(int64_t)-24;
+                        else {vm->linux_files[slot]=(struct elf_file){.open=true,.readonly=true,.random_device=true,
+                            .open_flags=flags,.descriptor_flags=(flags&0x80000u)!=0};r[AX]=slot+3;}
                     } else if (path&&eq(path,"/dev/null")) {
                         unsigned slot=0;
                         while (slot<ELF_FD_SLOTS&&vm->linux_files[slot].open) ++slot;
@@ -8105,7 +8149,14 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     else if (stream) r[AX]=stream!=1?(uint64_t)(int64_t)-9:
                         r[AX]==17?(uint64_t)(int64_t)-29:0;
                     else if (fd<3||fd>=ELF_FD_LIMIT||!vm->linux_files[fd-3].open) r[AX]=(uint64_t)(int64_t)-9;
-                    else if (vm->linux_files[fd-3].ramzip) {
+                    else if(vm->linux_files[fd-3].random_device){
+                        unsigned count=requested>256?256:(unsigned)requested;
+                        uint8_t *out=count?memory(vm,r[SI],count):NULL;
+                        if(r[AX]==17)r[AX]=(int64_t)-29;
+                        else if(!count)r[AX]=0;
+                        else if(!out)r[AX]=(int64_t)-14;
+                        else r[AX]=rng_read(out,count)?count:(uint64_t)(int64_t)-11;
+                    }else if (vm->linux_files[fd-3].ramzip) {
                         struct elf_file *file=&vm->linux_files[fd-3];
                         if (file->open_flags%4==1) r[AX]=(uint64_t)(int64_t)-9;
                         else {
@@ -8238,7 +8289,9 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             symlink=r[AX]==6||(at&&(r[10]&0x100));
                             if (!symlink) path=(const char *)elf_tmp_files[slot-1].data;
                         }
-                        if(proc_fd_target(vm,path,&temporary,&virtual_mode)){node=&temporary;}
+                        if(path&&(eq(path,"/dev/urandom")||eq(path,"/dev/random"))){
+                            memset(&temporary,0,sizeof(temporary));node=&temporary;virtual_mode=0020444;
+                        }else if(proc_fd_target(vm,path,&temporary,&virtual_mode)){node=&temporary;}
                         else if(proc_ns_kind(path)){
                             memset(&temporary,0,sizeof(temporary));char data[64];
                             symlink=r[AX]==6||(at&&(r[10]&0x100));
@@ -8256,6 +8309,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             node=&vm->linux_files[r[DI]-3].node;
                     } else if (r[DI]>=3&&r[DI]<ELF_FD_LIMIT&&vm->linux_files[r[DI]-3].open){
                         node=&vm->linux_files[r[DI]-3].node;virtual_dir=vm->linux_files[r[DI]-3].proc_dir_kind;
+                        if(vm->linux_files[r[DI]-3].random_device)virtual_mode=0020444;
                     }
                     uint8_t *out=memory(vm,output_address,144);
                     if (!node) r[AX]=(uint64_t)(int64_t)(path_based?-2:-9);
@@ -8274,6 +8328,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         }
                         put_u32(out+28,guest_owned?ELF_GUEST_UID:0);
                         put_u32(out+32,guest_owned?ELF_GUEST_GID:0);
+                        if(virtual_mode==0020444)put_pointer(out+40,0x109,8);
                         put_pointer(out+48,node->length,8);
                         put_pointer(out+56,4096,8);
                         put_pointer(out+64,(node->length>>9)+((node->length&511)!=0),8);
@@ -8383,7 +8438,10 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         r[AX]=(uint64_t)(int64_t)-2;
                     else {
                         path=absolute;
-                        if(proc_ns_kind(path)){
+                        if(eq(path,"/dev/urandom")||eq(path,"/dev/random")){
+                            unsigned mode=(unsigned)r[at?DX:SI];
+                            r[AX]=(mode&~7u)?(uint64_t)(int64_t)-22:(mode&3u)?(uint64_t)(int64_t)-13:0;
+                        }else if(proc_ns_kind(path)){
                             unsigned mode=(unsigned)r[at?DX:SI];
                             r[AX]=(mode&~7u)?(uint64_t)(int64_t)-22:((mode&3u)?(uint64_t)(int64_t)-13:0);
                         }else if(proc_map_kind(path)){

@@ -5,6 +5,38 @@
 _start:
     cmpq $2,(%rsp)
     jae renderer
+    mov $257,%eax
+    mov $-100,%edi
+    lea urandom(%rip),%rsi
+    xor %edx,%edx
+    syscall
+    test %rax,%rax
+    js fail
+    mov %eax,%ebx
+    mov %ebx,%edi
+    lea entropy_a(%rip),%rsi
+    mov $16,%edx
+    xor %eax,%eax
+    syscall
+    cmp $16,%rax
+    jne fail
+    mov %ebx,%edi
+    lea entropy_b(%rip),%rsi
+    mov $16,%edx
+    xor %eax,%eax
+    syscall
+    cmp $16,%rax
+    jne fail
+    mov entropy_a(%rip),%rax
+    cmp entropy_b(%rip),%rax
+    jne entropy_ok
+    mov entropy_a+8(%rip),%rax
+    cmp entropy_b+8(%rip),%rax
+    je fail
+entropy_ok:
+    mov %ebx,%edi
+    mov $3,%eax
+    syscall
     mov $56,%eax
     mov $17,%edi
     xor %esi,%esi
@@ -52,6 +84,15 @@ renderer:
     syscall
     test %rax,%rax
     jne fail
+    mov $54,%eax
+    mov pair(%rip),%edi
+    mov $1,%esi
+    mov $16,%edx
+    lea one(%rip),%r10
+    mov $4,%r8d
+    syscall
+    test %rax,%rax
+    jne fail
     mov $39,%eax
     syscall
     mov %eax,%r12d
@@ -89,6 +130,9 @@ inner_wait:
     lea iov(%rip),%rax
     mov %rax,msg+16(%rip)
     movq $1,msg+24(%rip)
+    lea control(%rip),%rax
+    mov %rax,msg+32(%rip)
+    movq $32,msg+40(%rip)
     mov $47,%eax
     mov pair(%rip),%edi
     lea msg(%rip),%rsi
@@ -97,6 +141,18 @@ inner_wait:
     cmp $1,%rax
     jne fail
     cmpb $0x42,receive_byte(%rip)
+    jne fail
+    cmpq $28,control(%rip)
+    jne fail
+    cmpl $1,control+8(%rip)
+    jne fail
+    cmpl $2,control+12(%rip)
+    jne fail
+    cmpl %r13d,control+16(%rip)
+    jne fail
+    cmpl $1000,control+20(%rip)
+    jne fail
+    cmpl $1000,control+24(%rip)
     jne fail
     mov %r13,%rdi
     mov $61,%eax
@@ -122,7 +178,9 @@ fail:
     mov $60,%eax
     syscall
 .section .rodata
+urandom:.asciz "/dev/urandom"
 self:.asciz "/proc/self/exe"
+one:.long 1
 token:.byte 0x42
 mode:.asciz "--type=renderer"
 success_text:.ascii "NESTED_FORK_OK\n"
@@ -137,4 +195,7 @@ pair:.skip 8
 receive_byte:.skip 8
 iov:.skip 16
 msg:.skip 56
+control:.skip 32
+entropy_a:.skip 16
+entropy_b:.skip 16
 .section .note.GNU-stack,"",@progbits
