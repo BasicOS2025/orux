@@ -12,7 +12,7 @@ _start:
     jne fail
     mov $319,%eax
     lea name(%rip),%rdi
-    mov $3,%esi
+    mov $11,%esi
     syscall
     cmp $4,%rax
     jne fail
@@ -48,9 +48,9 @@ _start:
     mov $9,%eax
     xor %edi,%edi
     mov $0x10020,%esi
-    mov $1,%edx
+    mov $3,%edx
     mov $1,%r10d
-    mov $5,%r8d
+    movabs $0x0000000500000004,%r8
     xor %r9d,%r9d
     syscall
     test %rax,%rax

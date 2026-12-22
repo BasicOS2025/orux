@@ -630,12 +630,14 @@ static int elf_unreserve(struct vm *vm,uint64_t start,uint64_t length) {
 }
 
 static unsigned elf_stdio(const struct vm *vm,uint64_t fd) {
+    fd=(uint32_t)fd;
     if (fd<3&&(vm->null_stdio&(1u<<fd))) return 4;
     if (fd<3) return (vm->elf_closed_stdio&(1u<<fd))?0:(unsigned)fd+1;
     return fd<ELF_FD_LIMIT&&vm->linux_files[fd-3].open?vm->linux_files[fd-3].stdio:0;
 }
 
 static int elf_dup(struct vm *vm,uint64_t fd,uint64_t minimum,bool cloexec) {
+    fd=(uint32_t)fd;
     unsigned stream=elf_stdio(vm,fd);
     bool valid_file=fd>=3&&fd<ELF_FD_LIMIT&&vm->linux_files[fd-3].open;
     unsigned socket=valid_file?vm->linux_files[fd-3].socket:0;
@@ -2246,6 +2248,7 @@ static int elf_inotify(struct vm *vm,uint64_t *r) {
 /* Local socketpair IPC. Keep passed handles alive until recvmsg or close.
  * Backpressure preserves the boundary of the pending control message. */
 static int elf_message(struct vm *vm,uint64_t fd,uint64_t ptr,unsigned flags,bool send) {
+    fd=(uint32_t)fd;
     if (fd<3||fd>=ELF_FD_LIMIT||!vm->linux_files[fd-3].open) return -9;
     unsigned id=vm->linux_files[fd-3].socket;
     if (!id) return -88;
@@ -2501,7 +2504,7 @@ static int inet_mmsg_call(struct vm *vm,struct inet_endpoint *e,uint64_t *r,bool
     return (int)completed;
 }
 static int64_t elf_local_vector(struct vm *vm,const uint64_t *r) {
-    uint64_t fd=r[DI],count=r[DX],total=0;
+    uint64_t fd=(uint32_t)r[DI],count=r[DX],total=0;
     unsigned stream=elf_stdio(vm,fd);
     bool writing=r[AX]==20||r[AX]==296;
     bool positioned=r[AX]==295||r[AX]==296;
@@ -4681,8 +4684,13 @@ static uint64_t initialize_vm(struct vm *vm) {
             argument=end;
         }
         stack[count++]=0; /* argv */
-        const char *env[]={"PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin","LANG=C","TERM=dumb","WAYLAND_DISPLAY=/tmp/orux-wayland-0","QT_QPA_PLATFORM=wayland",
+        struct exfat_node locale_data;
+        bool utf8_locale=disk_system_stat("/usr/lib/locale/C.utf8/LC_CTYPE",&locale_data)&&!locale_data.directory;
+        const char *env[]={"PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",utf8_locale?"LANG=C.UTF-8":"LANG=C","TERM=dumb","WAYLAND_DISPLAY=/tmp/orux-wayland-0","QT_QPA_PLATFORM=wayland",
                            "QT_PLUGIN_PATH=/usr/lib/x86_64-linux-gnu/qt6/plugins",
+                           "QT_QPA_PLATFORM_PLUGIN_PATH=/usr/lib/x86_64-linux-gnu/qt6/plugins/platforms",
+                           "XDG_RUNTIME_DIR=/tmp/orux-runtime",
+                           starts(vm->elf_path,"/usr/bin/lxqt")?"QT_DEBUG_PLUGINS=1":"QT_DEBUG_PLUGINS=0",
                            eq(vm->elf_path,"/opt/google/chrome/chrome")?"HOME=/tmp":
                            security_authorized()?"HOME=/root":"HOME=/home/basic"};
         for (unsigned i=0;i<sizeof(env)/sizeof(*env);++i) {
@@ -5006,9 +5014,10 @@ static int64_t elf_mkdir_path(const char *path) {
 static bool elf_resolve_at_path(const struct vm *vm,uint64_t dirfd,const char *path,char out[GUEST_PATH_MAX]) {
     if (!path) return false;
     const char *base="/";
+    dirfd=(uint32_t)dirfd;
     if (*path&&*path!='/') {
         if (vm->elf_cwd[0]) base=vm->elf_cwd;
-        if ((int64_t)dirfd!=-100) {
+        if ((int32_t)dirfd!=-100) {
             if (dirfd<3||dirfd>=ELF_FD_LIMIT||!vm->linux_files[dirfd-3].open||
                 !vm->linux_files[dirfd-3].node.directory||!vm->linux_files[dirfd-3].path[0]) return false;
             base=vm->linux_files[dirfd-3].path;
@@ -8014,7 +8023,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                 } else if (r[AX]==319) {
                     const char *name=win_string(vm,r[DI],250);
                     if (!name) r[AX]=(uint64_t)(int64_t)-14;
-                    else if (r[SI]&~UINT64_C(3)) r[AX]=(uint64_t)(int64_t)-22;
+                    else if (r[SI]&~UINT64_C(11)) r[AX]=(uint64_t)(int64_t)-22;
                     else {
                         unsigned slot=0;
                         while (slot<ELF_FD_SLOTS&&vm->linux_files[slot].open) ++slot;
@@ -8025,7 +8034,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             vm->linux_files[slot].memfd=true;
                             vm->linux_files[slot].open_flags=2;
                             vm->linux_files[slot].descriptor_flags=(unsigned)r[SI]&1;
-                            vm->linux_files[slot].seals=(r[SI]&2)?0:1;
+                            vm->linux_files[slot].seals=((r[SI]&2)?0:1)|((r[SI]&8)?32:0);
                             r[AX]=slot+3;
                         }
                     }
@@ -8466,7 +8475,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                 } else if (r[AX]==9&&vm->elf_space) {
                     uint64_t requested=r[DI],length=r[SI],flags=r[10];
                     uint64_t start=vm->elf_map_next;
-                    uint64_t fd=r[8],offset=r[9];
+                    uint64_t fd=(uint32_t)r[8],offset=r[9];
                     bool fixed=(flags&0x10)!=0,anonymous=(flags&0x20)!=0;
                     if (fixed) start=requested;
                     uint64_t size=length>UINT64_MAX-4095?0:(length+4095)&~UINT64_C(4095);
@@ -9418,6 +9427,12 @@ static void execute_source(const struct executable *source) {
         limit->data[limit->length++]='\n';
     }
     memset(elf_dir_modes,0,sizeof(elf_dir_modes));
+    (void)disk_system_mkdir("/tmp");
+    (void)disk_system_mkdir("/tmp/orux-runtime");
+    struct exfat_node runtime_dir;
+    if(disk_system_stat("/tmp/orux-runtime",&runtime_dir)&&runtime_dir.directory) {
+        elf_dir_modes[0].cluster=runtime_dir.cluster;elf_dir_modes[0].mode=0700;
+    }
     struct vm vm={.pid=1,.elf_path=file->name,.cpu={.tid=1},.installer=same_library(file->name,"setup.exe")};
     if (source->arguments) strcopy(vm.elf_arguments,source->arguments,sizeof(vm.elf_arguments));
     put_pointer(vm.cpu.fx_legacy,0x037f,2);
