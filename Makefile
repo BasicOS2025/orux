@@ -142,11 +142,3 @@ build/boot/mines.exe: tools/mines.c tools/mines.ld tools/sample_pe.py | build/bo
 	$(CC) $(CFLAGS) $(ARCH32) -Os -fno-builtin -c tools/mines.c -o build/mines.o
 	$(LD) -m elf_i386 -T tools/mines.ld --oformat binary build/mines.o -o build/mines.bin
 	$(PYTHON) tools/sample_pe.py 32 $@ mines build/mines.bin
-
-# Full Linux userspace profile; legacy Orux Multiboot ISO remains independently buildable.
-.PHONY: desktop-iso run-desktop
-desktop-iso:
-	./tools/build-desktop.sh
-
-run-desktop:
-	$(QEMU) -m 4096 -smp 4 -machine q35 -device virtio-vga -device virtio-rng-pci -nic user,model=virtio-net-pci -cdrom build/Orux-Desktop.iso -boot d -serial stdio -snapshot

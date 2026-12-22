@@ -2,20 +2,6 @@
 
 Orux, BasicOS için C ve x86 assembly ile sıfırdan yazılmış bağımsız çekirdektir. GNU GRUB, Multiboot2 üzerinden 32 bit x86 veya 64 bit x86_64 çekirdeğini başlatır. İki çekirdek aynı kurulum ISO'sunda ve kurulan diskte bulunur. 32 bit işlemcide GRUB otomatik olarak 32 bit seçeneğini seçer.
 
-## LXQt + Wayland masaüstü profili (64 bit)
-
-Gerçek Chromium/Electron/Rust uygulamaları için ayrı bir Debian 13 Linux
-çekirdeği ve kullanıcı alanı hedefi eklendi: `make desktop-iso` ve
-`make run-desktop`. LXQt oturumu labwc Wayland üzerinde çalışır. Orux'un
-özgün 32/64 bit çekirdeği ve kurucusu `make iso` ile korunur. Bu iki hedef
-aynı çekirdek değildir. Chrome bağımlılıkları, firmware, gerçek Linux
-sürücüleri ve Wine64, yeni masaüstü imajında kurulur. Windows donanım kimliği
-ve Linux modalias bilgisi `orux-drivers` ile görülebilir; yabancı çekirdek
-sürücülerinin doğrudan yüklenmesi desteklenmez. Mach-O/IOKit de henüz yoktur.
-
-Derleme, bağımlılıklar, testler ve Windows QEMU komutu:
-[Desktop profili](desktop/README.md).
-
 ## Derleme ve çalıştırma
 
 Debian tabanlı bir derleme makinesinde gereken araçlar:

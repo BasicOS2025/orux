@@ -1,5 +1,0 @@
-#!/bin/sh
-# SPDX-License-Identifier: GPL-2.0-only
-set -eu
-[ "$(id -u)" -ne 0 ] || { echo "Electron must run as a normal user." >&2; exit 1; }
-exec /opt/orux/electron/electron --ozone-platform=wayland "$@"

@@ -1,6 +1,0 @@
-[Desktop Entry]
-Name=Orux LXQt (Wayland)
-Comment=LXQt desktop with the labwc Wayland compositor
-Exec=/usr/local/bin/orux-wayland
-Type=Application
-DesktopNames=LXQt

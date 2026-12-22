@@ -1,3 +1,0 @@
-#!/bin/sh
-# Update the session bus and systemd activation environment after labwc opens its socket.
-dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE DISPLAY
