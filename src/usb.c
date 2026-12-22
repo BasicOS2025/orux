@@ -1,13 +1,14 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-#include "os.h"
+#include "storage.h"
 
 enum { SETUP=0x2d, IN=0x69, OUT=0xe1, TERMINATE=1, TD_ACTIVE=1u<<23, TD_NAK=1u<<19,
        TD_ERROR=0x00760000u, MAX_USB_DATA=256 };
-enum usb_role { USB_UNKNOWN, USB_KEYBOARD, USB_MOUSE, USB_BLUETOOTH };
+enum usb_role { USB_UNKNOWN, USB_KEYBOARD, USB_MOUSE, USB_STORAGE, USB_BLUETOOTH };
 struct td { uint32_t link, status, token, buffer; };
 struct queue_head { uint32_t next, element; };
 struct usb_device {
     uint8_t address, packet, iface, endpoint, interval, toggle, port;
+    uint8_t bulk_ep[2],bulk_size[2],bulk_toggle[2];
     bool slow;
     enum usb_role role;
     uint8_t previous[8];
@@ -110,6 +111,7 @@ static bool port_connect(unsigned port,struct usb_device *dev) {
     return false;
 }
 static enum usb_role interface_role(const uint8_t *desc) {
+    if (desc[5]==8&&desc[6]==6&&desc[7]==0x50) return USB_STORAGE;
     if (desc[5]==3&&desc[6]==1) {
         if (desc[7]==1) return USB_KEYBOARD;
         if (desc[7]==2) return USB_MOUSE;
@@ -149,7 +151,18 @@ static bool enumerate(unsigned port,struct usb_device *dev) {
         if (d[1]==4&&len>=9) {
             role=d[3]?USB_UNKNOWN:interface_role(d);
             iface=d[2];
-        } else if (d[1]==5&&len>=7&&role!=USB_UNKNOWN&&
+            memset(dev->bulk_ep,0,sizeof(dev->bulk_ep));
+        } else if (d[1]==5&&len>=7&&role==USB_STORAGE&&!dev->slow&&
+                   (d[3]&3)==2&&le16(d+4)==64) {
+            unsigned dir=d[2]>>7;
+            dev->bulk_ep[dir]=d[2]&15;
+            dev->bulk_size[dir]=64;
+            if (dev->bulk_ep[0]&&dev->bulk_ep[1]) {
+                dev->role=role;
+                dev->iface=iface;
+                break;
+            }
+        } else if (d[1]==5&&len>=7&&role!=USB_UNKNOWN&&role!=USB_STORAGE&&
                    (d[2]&0x80)&&(d[3]&3)==3&&le16(d+4)>0&&le16(d+4)<=64) {
             dev->role=role;
             dev->iface=iface; dev->endpoint=d[2]&15; dev->interval=d[6]?d[6]:8;
@@ -244,7 +257,7 @@ void usb_poll(void) {
             pending->toggle^=1;
             if (pending->role==USB_KEYBOARD&&len>=8) keyboard_report(pending);
             else if (pending->role==USB_MOUSE&&len>=3)
-                ui_mouse((int8_t)report[1],-(int8_t)report[2],report[0]&1);
+                ui_mouse((int8_t)report[1],-(int8_t)report[2],report[0]&3);
         }
         pending=NULL;
         last_frame=now;
@@ -261,4 +274,64 @@ void usb_poll(void) {
         return;
     }
     last_frame=now;
+}
+
+/* USB Mass Storage Bulk-Only Transport, transparent SCSI, LUN 0. */
+static bool bulk(struct usb_device *dev,bool input,uint8_t *data,unsigned length) {
+    unsigned packets=0;
+    if (!length||length>512||!dev->bulk_size[input]) return false;
+    while (length) {
+        unsigned n=length>64?64:length;
+        td_prepare(packets++,dev,input?IN:OUT,dev->bulk_ep[input],dev->bulk_toggle[input],
+                   data,n,n==length);
+        dev->bulk_toggle[input]^=1;
+        length-=n; data+=n;
+    }
+    if (!run_sync(packets-1)) return false;
+    for (unsigned i=0;i<packets;i++)
+        if ((descriptors[i].status&0x7ff)!=(descriptors[i].token>>21)) return false;
+    return true;
+}
+static bool scsi(unsigned unit,uint8_t opcode,uint32_t lba,uint8_t *data,unsigned size) {
+    static uint32_t sequence;
+    struct usb_device *dev=&devices[unit];
+    if (pending) { stop_queue(); pending=NULL; }
+    uint32_t tag=++sequence;
+    bool input=opcode!=0x2a;
+    uint8_t cbw[31]={'U','S','B','C'},csw[13];
+    memcpy(cbw+4,&tag,4);
+    memcpy(cbw+8,&size,4);
+    cbw[12]=input?128:0;
+    cbw[14]=opcode<0x20?6:10;
+    cbw[15]=opcode;
+    if (opcode==0x28||opcode==0x2a) {
+        uint32_t be=__builtin_bswap32(lba);
+        memcpy(cbw+17,&be,4);
+        cbw[23]=1;
+    } else if (opcode==3||opcode==0x12) cbw[19]=size;
+    if (!bulk(dev,false,cbw,sizeof(cbw))||(size&&!bulk(dev,input,data,size))||
+        !bulk(dev,true,csw,sizeof(csw))) return false;
+    return !memcmp(csw,"USBS",4)&&le32(csw+4)==tag&&!le32(csw+8)&&!csw[12];
+}
+static bool usb_sector(unsigned unit,uint64_t lba,void *data,bool write) {
+    return lba<=UINT32_MAX&&scsi(unit,write?0x2a:0x28,(uint32_t)lba,data,512);
+}
+static bool usb_flush(unsigned unit) { return scsi(unit,0x35,0,NULL,0); }
+bool usb_disk_probe(unsigned unit,struct block_device *disk) {
+    if (unit>=device_count||devices[unit].role!=USB_STORAGE) return false;
+    uint8_t id[36],capacity[8],sense[18];
+    if (!scsi(unit,0x12,0,id,sizeof(id))||(id[0]&31)!=0) return false;
+    for (unsigned i=0;i<4;i++) {
+        if (scsi(unit,0,0,NULL,0)) break;
+        if (!scsi(unit,3,0,sense,sizeof(sense))) return false;
+        hardware_delay(40);
+    }
+    if (!scsi(unit,0x25,0,capacity,8)||__builtin_bswap32(le32(capacity+4))!=512) return false;
+    uint32_t last=__builtin_bswap32(le32(capacity));
+    if (last==UINT32_MAX) return false;
+    *disk=(struct block_device){.bus="USB",.unit=unit,.sectors=(uint64_t)last+1,
+                               .transfer=usb_sector,.flush=usb_flush};
+    for (unsigned i=0;i<24;i++) disk->model[i]=id[8+i]>=32&&id[8+i]<127?id[8+i]:' ';
+    for (unsigned i=24;i&&disk->model[i-1]==' ';i--) disk->model[i-1]=0;
+    return true;
 }

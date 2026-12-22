@@ -5,7 +5,7 @@
 static struct file boot_files[40];
 static size_t boot_count;
 static uint32_t ram_mib, ram_kib;
-static char line[160];
+static char line[1024];
 static unsigned line_len;
 extern char kernel_start[], kernel_end[];
 
@@ -107,11 +107,35 @@ void files_list(void) {
     package_list();
 }
 
+static void find_executable_memory(const uint8_t *map,uint64_t reserved) {
+    if (!map) return;
+    const uint64_t ceiling=0x100000000ull;
+    uint32_t size=le32(map+4), stride=le32(map+8);
+    if (stride<24) return;
+    uintptr_t best=0;
+    size_t capacity=0;
+    for (uint32_t off=16;stride<=size-off;off+=stride) {
+        const uint8_t *e=map+off;
+        if (le32(e+16)!=1) continue;
+        uint64_t begin=le32(e)|(uint64_t)le32(e+4)<<32;
+        uint64_t length=le32(e+8)|(uint64_t)le32(e+12)<<32;
+        if (begin>=ceiling) continue;
+        uint64_t end=begin+(length>ceiling-begin?ceiling-begin:length);
+        if (begin<reserved) begin=reserved;
+        begin=(begin+4095)&~4095ull;
+        if (begin>=end||end-begin<=capacity) continue;
+        best=(uintptr_t)begin;
+        capacity=(size_t)(end-begin);
+    }
+    if (best) executable_memory((void *)best,capacity);
+}
 static struct framebuffer boot_info(uintptr_t addr) {
     struct framebuffer fb={0};
     const uint8_t *tag=(const uint8_t *)addr+8;
     const uint8_t *end=(const uint8_t *)addr+le32((void *)addr);
-    uint64_t usable=0;
+    uint64_t usable=0, reserved=(uintptr_t)kernel_end;
+    if ((uintptr_t)end>reserved) reserved=(uintptr_t)end;
+    const uint8_t *map=NULL;
     ram_kib=(uint32_t)(kernel_end-kernel_start+1023)/1024;
     while (tag+8<=end) {
         uint32_t type=le32(tag), size=le32(tag+4);
@@ -130,6 +154,7 @@ static struct framebuffer boot_info(uintptr_t addr) {
         if (type==11||type==12||type==17) efi_boot=true;
         if (type==4 && size>=16) ram_mib=(le32(tag+12)+1024)/1024;
         if (type==6&&size>=16) {
+            map=tag;
             uint32_t entry_size=le32(tag+8);
             if (entry_size>=24) for (uint32_t off=16;entry_size<=size-off;off+=entry_size) {
                 const uint8_t *entry=tag+off;
@@ -137,6 +162,7 @@ static struct framebuffer boot_info(uintptr_t addr) {
                     usable+=(uint64_t)le32(entry+12)<<32 | le32(entry+8);
             }
         }
+        if (type==3&&size>=16&&le32(tag+12)>reserved) reserved=le32(tag+12);
         if (type==3 && size>=17 && boot_count<40 && tag[size-1]==0) {
             uint32_t start=le32(tag+8), stop=le32(tag+12);
             if (stop>=start) {
@@ -152,27 +178,37 @@ static struct framebuffer boot_info(uintptr_t addr) {
         tag+=(size+7u)&~7u;
     }
     if (usable) ram_mib=(uint32_t)(usable>>20);
+    if (!installing) find_executable_memory(map,reserved);
     return fb;
 }
-static void apt_command(const char *arg) {
-    if (eq(arg,"list")||eq(arg,"update")) {
-        if (eq(arg,"update")) print("BasicOS disk deposu hazir.\n");
-        for (size_t i=0;i<boot_count;++i) {
-            const char *name=boot_files[i].name;
-            size_t len=strlen(name);
-            if (len>4&&eq(name+len-4,".deb")) {
-                printn(name,len-4); print("/yerel\n");
-            }
+#include "apt.inc"
+
+/* Read the optional, credential-free QEMU fw_cfg proxy supplied by the host. */
+static void boot_proxy(void) {
+    if (pci_find(0x1234,0x1111)==UINT32_MAX) return;
+    outw(0x510,0);
+    for (unsigned i=0;i<4;i++) if (inb(0x511)!="QEMU"[i]) return;
+    outw(0x510,0x19);
+    uint32_t count=0;
+    for (unsigned i=0;i<4;i++) count=(count<<8)|inb(0x511);
+    if (count>4096) return;
+    while (count--) {
+        uint8_t entry[64];
+        for (unsigned i=0;i<64;i++) entry[i]=inb(0x511);
+        bool gateway=!memcmp(entry+8,"opt/basicos/gateway",sizeof("opt/basicos/gateway"));
+        if (!gateway&&memcmp(entry+8,"opt/basicos/proxy",sizeof("opt/basicos/proxy"))) continue;
+        if (entry[0]||entry[1]||entry[2]||!entry[3]||entry[3]>=160) return;
+        char value[160]={0};
+        outw(0x510,entry[4]*256+entry[5]);
+        for (unsigned i=0;i<entry[3];i++) value[i]=inb(0x511);
+        if (set_web_proxy(value)) {
+            if (gateway) enable_proxy_https();
+#ifdef __x86_64__
+            strcopy(apt_proxy,value,sizeof(apt_proxy));
+#endif
         }
-    } else if (starts(arg,"install ")) {
-        const char *name=arg+8;
-        size_t len=strlen(name);
-        if (!len||len>=80) { print("Gecersiz paket adi.\n"); return; }
-        char file[84];
-        memcpy(file,name,len);
-        memcpy(file+len,".deb",5);
-        package_install(file_find(file));
-    } else print("Kullanim: apt update | apt list | apt install <paket>\n");
+        return;
+    }
 }
 static void entropy(void) {
     uint8_t value[16];
@@ -192,7 +228,7 @@ static void print_drivers(void) {
     print("USB: "); print(usb_name()); print(" | "); number(usb_device_count()); print("\n");
     print("GPU: "); print(gpu_name()); print("\n");
 }
-static char sudo_command[160], sudo_input[64];
+static char sudo_command[sizeof(line)], sudo_input[64];
 static unsigned sudo_length;
 static bool sudo_asking;
 void shell_cancel_sudo(void) {
@@ -214,6 +250,46 @@ static void sudo_run(const char *command) {
     shell_run(sudo_command);
     secure_clear(sudo_command,sizeof(sudo_command));
 }
+static bool run_program(const char *name,const char *arg) {
+    if (*name=='/'&&!*arg&&execute_system_path(name)) return true;
+    if (starts(name,"./")) name+=2;
+    if (*name=='/'&&*arg) {
+        char full[1536];
+        size_t n=strlen(name),m=strlen(arg);
+        if (n+m+2>sizeof(full)) return false;
+        memcpy(full,name,n);
+        full[n]=' ';
+        memcpy(full+n+1,arg,m+1);
+        if (execute_system_path(full)) return true;
+    }
+    for (size_t i=0;i<boot_count;++i) if (eq(name,boot_files[i].name)) {
+        execute_args(&boot_files[i],arg);
+        return true;
+    }
+    for (unsigned i=0;disk_file_at(i);++i) if (eq(name,disk_file_at(i)->name)&&!disk_is_directory(i)) {
+        if (*arg&&file_kind(name)!=FILE_EXE) execute_args(disk_open_file(i),arg);
+        else execute_disk(i);
+        return true;
+    }
+    const struct file *installed=installed_find(name);
+    if (!installed) {
+        static const char *dirs[]={"/usr/local/bin/","/usr/bin/","/bin/","/usr/sbin/","/sbin/"};
+        for (const char *s=name;*s;s++) if (*s=='/') return false;
+        for (unsigned i=0;i<sizeof(dirs)/sizeof(*dirs);i++) {
+            char full[1536];
+            size_t d=strlen(dirs[i]),n=strlen(name),m=strlen(arg);
+            if (d+n+m+2>sizeof(full)) return false;
+            memcpy(full,dirs[i],d);
+            memcpy(full+d,name,n);
+            full[d+n]=' ';
+            memcpy(full+d+n+1,arg,m+1);
+            if (execute_system_path(full)) return true;
+        }
+        return false;
+    }
+    execute_args(installed,arg);
+    return true;
+}
 void shell_run(char *cmd) {
     while (*cmd==' ') ++cmd;
     char *arg=cmd;
@@ -222,17 +298,21 @@ void shell_run(char *cmd) {
     while (*arg==' ') ++arg;
     if (!*cmd||ui_locked()) return;
     if (eq(cmd,"sudo")) { sudo_run(arg); return; }
-    if (!security_authorized()&&(eq(cmd,"reboot")||(eq(cmd,"apt")&&starts(arg,"install "))||
+    if (!security_authorized()&&(eq(cmd,"reboot")||((eq(cmd,"apt")||eq(cmd,"apt-get"))&&starts(arg,"install "))||
         (eq(cmd,"dpkg")&&starts(arg,"-i ")))) {
         print(tr("Bu komut için sudo kullanın.\n","Use sudo for this command.\n"));
         return;
     }
-    if (eq(cmd,"help")) print("help  uname  free  ls  pwd  echo  cat\napt update | apt list | apt install <paket>\ndpkg -i <dosya.deb>  run <dosya>  rng  drivers\nweb <adres>  ping <host>  ip  sudo <komut>\ndesktop  lock  reboot\n");
+    if (eq(cmd,"help")) print("time [sync|UTC|UTC+03:00]  help  uname  free  ls  pwd  echo  cat\napt update | apt list | apt install <paket>\ndpkg -i <dosya.deb>  run <dosya>  rng  drivers\nweb <adres>  ping <host>  ip  proxy <http://host:port|off>  sudo <komut>\ndesktop  lock  reboot\n");
+    else if (eq(cmd,"time")) clock_command(arg);
     else if (eq(cmd,"uname")) { print("BasicOS "); print(arch_name()); print("\n"); }
     else if (eq(cmd,"drivers")) print_drivers();
     else if (eq(cmd,"lock")) ui_lock();
     else if (eq(cmd,"ping")) {
         if (*arg) net_ping(arg); else print("ping <host>\n");
+    } else if (eq(cmd,"proxy")) {
+        if (!security_authorized()) print("sudo proxy <http://host:port|off>\n");
+        else print(set_web_proxy(arg)?"Basic Web proxy OK\n":"proxy <http://host:port|off>\n");
     } else if (eq(cmd,"ip")||eq(cmd,"ifconfig")) {
         net_configure();
         const char *address=net_address(false);
@@ -243,8 +323,12 @@ void shell_run(char *cmd) {
         } else print(tr("IPv4 bağlantısı yok.\n","No IPv4 connection.\n"));
     }
     else if (eq(cmd,"free")) {
+        unsigned cached=0,encoded=0;
+        disk_cache_info(&cached,&encoded);
         print("RAM "); number(available_mib()); print(" MiB | Cekirdek + moduller ~");
-        number(resident_kib()); print(" KiB\n");
+        number(resident_kib()); print(" KiB | Sikistirilmis disk onbellegi ");
+        number(cached); print("/512 sektor, kodlu veri ");
+        number(encoded/1024); print(" KiB, sabit RAM alani 64 KiB\n");
     } else if (eq(cmd,"pwd")) print("/\n");
     else if (eq(cmd,"ls")) files_list();
     else if (eq(cmd,"echo")) { print(arg); print("\n"); }
@@ -256,14 +340,10 @@ void shell_run(char *cmd) {
         const struct file *f=file_find(arg);
         if (f) { printn(f->data,f->size); print("\n"); }
         else print("Dosya bulunamadi.\n");
-    } else if (eq(cmd,"apt")) apt_command(arg);
+    } else if ((eq(cmd,"apt")||eq(cmd,"apt-get"))) apt_command(arg);
     else if (eq(cmd,"dpkg") && starts(arg,"-i ")) package_install(file_find(arg+3));
-    else if (eq(cmd,"run")) execute(file_find(arg));
-    else {
-        const struct file *f=file_find(cmd);
-        if (f) execute(f);
-        else print("Komut bulunamadi. help yazin.\n");
-    }
+    else if (eq(cmd,"run")) { if (!run_program(arg,"")) execute(NULL); }
+    else if (!run_program(cmd,arg)) print("Komut bulunamadi. help yazin.\n");
 }
 void shell_key(char ch) {
     if (ui_locked()) return;
@@ -298,21 +378,58 @@ void shell_key(char ch) {
 }
 static bool ps2_wait(bool output) {
     for (unsigned i=0;i<100000;++i) {
-        uint8_t s=inb(0x64);
-        if (output ? (s&1) : !(s&2)) return true;
+        uint8_t status=inb(0x64);
+        if (status!=0xff&&(output?(status&1):!(status&2))) return true;
+        relax();
     }
     return false;
 }
-static void ps2_command(uint8_t c) { if (ps2_wait(false)) outb(0x64,c); }
-static void ps2_data(uint8_t c) { if (ps2_wait(false)) outb(0x60,c); }
-static void mouse_init(void) {
-    ps2_command(0xa8);
-    ps2_command(0xd4); ps2_data(0xf6);
-    if (ps2_wait(true)) (void)inb(0x60);
-    ps2_command(0xd4); ps2_data(0xf4);
-    if (ps2_wait(true)) (void)inb(0x60);
+static bool ps2_command(uint8_t value) {
+    if (!ps2_wait(false)) return false;
+    outb(0x64,value);
+    return true;
 }
+static bool ps2_data(uint8_t value) {
+    if (!ps2_wait(false)) return false;
+    outb(0x60,value);
+    return true;
+}
+static bool ps2_reply(bool mouse,uint8_t *value) {
+    for (unsigned i=0;i<32&&ps2_wait(true);++i) {
+        uint8_t status=inb(0x64);
+        uint8_t data=inb(0x60);
+        if (!(status&0xc0)&&((status&0x20)!=0)==mouse) { *value=data; return true; }
+    }
+    return false;
+}
+static bool ps2_device(bool mouse,uint8_t command) {
+    for (unsigned retry=0;retry<3;++retry) {
+        uint8_t reply;
+        if ((mouse&&!ps2_command(0xd4))||!ps2_data(command)||!ps2_reply(mouse,&reply)) return false;
+        if (reply==0xfa) return true;
+        if (reply!=0xfe) return false;
+    }
+    return false;
+}
+static bool ps2_keyboard, ps2_mouse;
+static void ps2_init(void) {
+    if (!ps2_command(0xad)||!ps2_command(0xa7)) return;
+    for (unsigned i=0;i<32&&(inb(0x64)&1);++i) (void)inb(0x60);
+    uint8_t config;
+    if (!ps2_command(0x20)||!ps2_reply(false,&config)) return;
+    config=(config&~3u)|0x40; /* Poll both ports and translate keyboard set 2 to set 1. */
+    if (!ps2_command(0x60)||!ps2_data(config)) return;
+    if (ps2_command(0xae))
+        ps2_keyboard=ps2_device(false,0xf5)&&ps2_device(false,0xf0)&&
+                     ps2_device(false,2)&&ps2_device(false,0xf4);
+    if (ps2_command(0xa8))
+        ps2_mouse=ps2_device(true,0xf6)&&ps2_device(true,0xf4);
+}
+static bool reading_console;
+static char console_key;
+bool console_waiting(void) { return reading_console; }
 static void deliver_key(char ch) {
+    if (reading_console) { console_key=ch; return; }
     if (!ui_key(ch)&&!installing) { ui_show(TERMINAL); shell_key(ch); }
 }
 static void deliver_symbol(uint16_t value) {
@@ -326,15 +443,22 @@ static void deliver_symbol(uint16_t value) {
         deliver_key((char)(0x80|(value&63)));
     }
 }
-void input_scan(uint8_t key) {
-    static bool shift, extended, altgr, control, extended_control;
+struct scan_state {
+    bool extended, altgr, control, extended_control;
+    uint8_t shifts, pause_bytes;
+};
+static struct scan_state ps2_scan, usb_scan;
+static void scan_code(struct scan_state *state,uint8_t key) {
     static const char plain[]="\0\0331234567890-=\b\tqwertyuiop[]\n\0asdfghjkl;'\x60\0\\zxcvbnm,./\0*\0 ";
     static const char upper[]="\0\033!@#$%^&*()_+\b\tQWERTYUIOP{}\n\0ASDFGHJKL:\"~\0|ZXCVBNM<>?\0*\0 ";
-    if (key==0xe0) { extended=true; return; }
-    if (extended) {
-        extended=false;
-        if (key==0x38||key==0xb8) altgr=key==0x38;
-        if (key==0x1d||key==0x9d) extended_control=key==0x1d;
+    if (state->pause_bytes) { --state->pause_bytes; return; }
+    if (key==0xe1) { state->pause_bytes=5; state->extended=false; return; }
+    if (key==0xe0) { state->extended=true; return; }
+    if (state->extended) {
+        state->extended=false;
+        if (reading_console) return;
+        if (key==0x38||key==0xb8) state->altgr=key==0x38;
+        if (key==0x1d||key==0x9d) state->extended_control=key==0x1d;
         if (key==0x53) deliver_key(127);
         if (key==0x5b) ui_start_toggle();
         if (key==0x49) ui_scroll(-15);
@@ -345,47 +469,85 @@ void input_scan(uint8_t key) {
         if (key==0x50) ui_scroll(1);
         return;
     }
-    if (key==0x1d||key==0x9d) { control=key==0x1d; return; }
-    if (key==42||key==54) { shift=true; return; }
-    if (key==170||key==182) { shift=false; return; }
+    if (key==0x1d||key==0x9d) { state->control=key==0x1d; return; }
+    if ((key&0x7f)==42||(key&0x7f)==54) {
+        unsigned bit=(key&0x7f)==42?1u:2u;
+        if (key&0x80) state->shifts&=~bit;
+        else state->shifts|=bit;
+        return;
+    }
+    if (key&0x80) return;
+    if (reading_console&&key>=59&&key<=68) return;
     if (key==68) { ui_menu_toggle(); return; }
     if (key>=59 && key<=63) { if (!installing) ui_show((enum app)(key-58)); return; }
-    if ((control||extended_control)&&key<sizeof(plain)&&plain[key]>='a'&&plain[key]<='z') {
+    if ((state->control||state->extended_control)&&key<sizeof(plain)&&plain[key]>='a'&&plain[key]<='z') {
         deliver_key((char)(plain[key]-'a'+1));
         return;
     }
-    uint16_t mapped=keyboard_symbol(key,shift,altgr);
+    bool shift=(ps2_scan.shifts|usb_scan.shifts)!=0;
+    uint16_t mapped=keyboard_symbol(key,shift,ps2_scan.altgr||usb_scan.altgr);
     if (mapped) deliver_symbol(mapped);
     else if (key<sizeof(plain)&&plain[key]) deliver_key((shift?upper:plain)[key]);
 }
+void input_scan(uint8_t key) { scan_code(&usb_scan,key); }
 static void input_poll(void) {
     static uint8_t packet[3], pos;
     uint8_t status=inb(0x64);
-    if (!(status&1)) return;
+    if (status==0xff||!(status&1)) return;
     uint8_t key=inb(0x60);
+    if (status&0xc0) {
+        if (status&0x20) pos=0;
+        else ps2_scan=(struct scan_state){0};
+        return;
+    }
     if (status&0x20) {
+        if (!ps2_mouse) return;
         if (!pos && !(key&8)) return;
         packet[pos++]=key;
         if (pos==3) {
             pos=0;
             if (!(packet[0]&0xc0))
                 ui_mouse((int)packet[1]-((packet[0]&16)?256:0),
-                         (int)packet[2]-((packet[0]&32)?256:0),packet[0]&1);
+                         (int)packet[2]-((packet[0]&32)?256:0),packet[0]&3);
         }
         return;
     }
-    input_scan(key);
+    if (ps2_keyboard) scan_code(&ps2_scan,key);
+}
+bool guest_cancel_requested(void) {
+    uint8_t status=inb(COM1+5);
+    if (status!=0xff&&(status&1)&&inb(COM1)==3) return true;
+    reading_console=true;
+    console_key=0;
+    input_poll();
+    usb_poll();
+    reading_console=false;
+    return console_key==3||console_key==27;
+}
+char console_read_key(void) {
+    reading_console=true;
+    console_key=0;
+    ui_draw();
+    while (!console_key) {
+        uint8_t status=inb(COM1+5);
+        if (status!=0xff&&(status&1)) console_key=inb(COM1);
+        else { input_poll(); usb_poll(); }
+        relax();
+    }
+    reading_console=false;
+    return console_key;
 }
 void kernel_main(uintptr_t mb, uint32_t magic) {
     serial_init();
     if (magic!=0x36d76289) { print("Multiboot2 gerekli.\n"); return; }
     struct framebuffer display=boot_info(mb);
-    if (!installing) { disk_load_apps(); (void)config_load(); hardware_scan(); }
+    usb_init();
+    if (!installing) { disk_load_apps(); (void)config_load(); disk_restore_packages(); hardware_scan(); }
     rng_init();
     net_init();
+    boot_proxy();
     display=gpu_init(display);
-    mouse_init();
-    usb_init();
+    ps2_init();
     ui_init(display);
     if (!installing&&security_required(false)) ui_lock();
     if (installing) print("BasicOS Installer: 1 Turkce / 2 English / 3 US / 4 Turkish Q, Enter to continue.\n");
@@ -395,11 +557,13 @@ void kernel_main(uintptr_t mb, uint32_t magic) {
         else print(tr("\nKomutlar icin help yazin.\norxan$ ","\nType help for commands.\norxan$ "));
     }
     ui_draw();
+    if (!installing&&!network_disabled()) clock_command("boot");
     bool last_cr=false;
     for (;;) {
-        if (inb(COM1+5)&1) {
+        uint8_t serial_status=inb(COM1+5);
+        if (serial_status!=0xff&&(serial_status&1)) {
             char c=inb(COM1);
-            if (c!='\n'||!last_cr) {
+            if (!(serial_status&0x1c)&&(c!='\n'||!last_cr)) {
                 if (installing) ui_key(c=='\r'?'\n':c);
                 else if (!ui_locked()) shell_key(c);
             }
@@ -411,3 +575,22 @@ void kernel_main(uintptr_t mb, uint32_t magic) {
         relax();
     }
 }
+
+#ifdef __i386__
+/* GCC's freestanding 32-bit ABI uses these helpers for wide division. */
+uint64_t __udivmoddi4(uint64_t n,uint64_t d,uint64_t *remainder) {
+    uint64_t quotient=0;
+    if (!d) __builtin_trap();
+    for (unsigned i=64;i--;) {
+        if ((n>>i)>=d) {
+            n-=d<<i;
+            quotient|=UINT64_C(1)<<i;
+        }
+    }
+    if (remainder) *remainder=n;
+    return quotient;
+}
+uint64_t __udivdi3(uint64_t n,uint64_t d) {
+    return __udivmoddi4(n,d,NULL);
+}
+#endif

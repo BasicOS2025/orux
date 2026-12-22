@@ -11,7 +11,19 @@ SECTIONS {
     .rodata : { *(.rodata .rodata.*) } :code
     . = ALIGN(4096);
     .data : { *(.data .data.*) } :data
-    .bss : { *(.bss .bss.*) *(COMMON) } :data
+    .bss : {
+        . = ALIGN(64);
+        win_state_begin = .;
+        *(.bss.win_process)
+        win_state_end = .;
+        . = ALIGN(64);
+        win_state_saved = .;
+        . += win_state_end - win_state_begin;
+        . = ALIGN(64);
+        win_state_child = .;
+        . += win_state_end - win_state_begin;
+        *(.bss .bss.*) *(COMMON)
+    } :data
     kernel_end = .;
     /DISCARD/ : { *(.eh_frame*) *(.comment*) *(.note*) }
 }

@@ -3,9 +3,9 @@
 
 /* Preserve QEMU user networking defaults if DHCP is unavailable. */
 static uint32_t guest=0x0a00020fu,gateway=0x0a000202u,dns=0x0a000203u,netmask=0xffffff00u;
-static bool has_lease,configured;
+static bool has_lease,qemu_fallback;
 #define RING_SIZE 8192
-#define POLLS 175000u
+#define POLLS 2000u
 static uint8_t rx[RING_SIZE+16+1536] __attribute__((aligned(16)));
 static uint8_t tx[4][1536] __attribute__((aligned(16)));
 static uint8_t mac[6], peer[6], frame[1536];
@@ -69,6 +69,7 @@ static size_t rtl_receive(void) {
 bool net_init(void) {
     if (rtl_init()) adapter=NET_RTL8139;
     else if (e1000_init(mac)) adapter=NET_E1000;
+    qemu_fallback=pci_find(0x1234,0x1111)!=UINT32_MAX;
     return adapter!=NET_NONE;
 }
 const char *net_name(void) {
@@ -81,8 +82,11 @@ static void transmit(const uint8_t *data,size_t length) {
     else if (adapter==NET_RTL8139) rtl_transmit(data,length);
 }
 static size_t receive(void) {
-    if (adapter==NET_E1000) return e1000_receive(frame,sizeof(frame));
-    return adapter==NET_RTL8139?rtl_receive():0;
+    static bool scheduled;
+    if (!scheduled) { scheduled=true; outb(0x21,(uint8_t)(inb(0x21)&~(1u<<0))); }
+    size_t length=adapter==NET_E1000?e1000_receive(frame,sizeof(frame)):rtl_receive();
+    if (!length) hardware_delay(1);
+    return length;
 }
 static void ethernet(uint8_t *p,const uint8_t *dest,uint16_t protocol) {
     memcpy(p,dest,6); memcpy(p+6,mac,6); put16(p+12,protocol);
@@ -180,13 +184,11 @@ bool net_dhcp(void) {
     return false;
 }
 void net_configure(void) {
-    if (configured||network_disabled()) return;
-    configured=true;
-    (void)net_dhcp();
+    if (!network_disabled()&&!has_lease) (void)net_dhcp();
 }
 const char *net_address(bool lease_only) {
     static char address[16];
-    if (network_disabled()||adapter==NET_NONE||(lease_only&&!has_lease)) return NULL;
+    if (network_disabled()||adapter==NET_NONE||(!has_lease&&(lease_only||!qemu_fallback))) return NULL;
     char *out=address;
     for (int bit=24;bit>=0;bit-=8) {
         unsigned value=(guest>>bit)&255;
@@ -197,6 +199,76 @@ const char *net_address(bool lease_only) {
     }
     *out=0;
     return address;
+}
+static void nl_put16(uint8_t *p,uint16_t v) { p[0]=(uint8_t)v; p[1]=(uint8_t)(v>>8); }
+static void nl_put32(uint8_t *p,uint32_t v) {
+    nl_put16(p,(uint16_t)v); nl_put16(p+2,(uint16_t)(v>>16));
+}
+static size_t nl_attribute(uint8_t *out,size_t at,uint16_t type,const void *value,size_t len) {
+    size_t raw=len+4,aligned=(raw+3)&~(size_t)3;
+    nl_put16(out+at,(uint16_t)raw); nl_put16(out+at+2,type);
+    memcpy(out+at+4,value,len);
+    if (aligned>raw) memset(out+at+raw,0,aligned-raw);
+    return at+aligned;
+}
+static void nl_message(uint8_t *out,uint16_t type,uint16_t flags,uint32_t seq,uint32_t len) {
+    nl_put32(out,len); nl_put16(out+4,type); nl_put16(out+6,flags);
+    nl_put32(out+8,seq); nl_put32(out+12,0);
+}
+static size_t nl_done(uint8_t *out,size_t at,uint32_t seq,size_t cap) {
+    if (at+20>cap) return 0;
+    nl_message(out+at,3,2,seq,20); nl_put32(out+at+16,0);
+    return at+20;
+}
+size_t netlink_route_snapshot(const uint8_t *request,size_t length,uint8_t *out,size_t cap) {
+    if (!request||!out||length<16||cap<20) return 0;
+    net_configure();
+    uint16_t type=(uint16_t)request[4]|(uint16_t)request[5]<<8;
+    uint32_t seq=(uint32_t)request[8]|(uint32_t)request[9]<<8|
+        (uint32_t)request[10]<<16|(uint32_t)request[11]<<24;
+    size_t at=0;
+    if (!net_address(false)) return nl_done(out,0,seq,cap);
+    if (type==18&&cap>=64) { /* RTM_GETLINK -> RTM_NEWLINK */
+        at=32;
+        memset(out,0,at);
+        out[16]=0; nl_put16(out+18,1); nl_put32(out+20,2);
+        nl_put32(out+24,0x1043); nl_put32(out+28,UINT32_MAX);
+        at=nl_attribute(out,at,1,mac,6);
+        static const char name[]="eth0";
+        at=nl_attribute(out,at,3,name,sizeof(name));
+        uint8_t mtu[4]={0xdc,0x05,0,0},state=6;
+        at=nl_attribute(out,at,4,mtu,sizeof(mtu));
+        at=nl_attribute(out,at,16,&state,1);
+        nl_message(out,16,2,seq,(uint32_t)at);
+    } else if (type==22&&guest&&cap>=72) { /* RTM_GETADDR -> RTM_NEWADDR */
+        at=24;
+        memset(out,0,at);
+        out[16]=2;
+        uint32_t mask=netmask; unsigned prefix=0;
+        while (mask&0x80000000u) { ++prefix; mask<<=1; }
+        out[17]=(uint8_t)prefix; nl_put32(out+20,2);
+        uint8_t ip[4],broadcast[4]; put32(ip,guest); put32(broadcast,guest|~netmask);
+        at=nl_attribute(out,at,1,ip,4);
+        at=nl_attribute(out,at,2,ip,4);
+        static const char name[]="eth0";
+        at=nl_attribute(out,at,3,name,sizeof(name));
+        at=nl_attribute(out,at,4,broadcast,4);
+        nl_message(out,20,2,seq,(uint32_t)at);
+    } else if (type==26&&gateway&&cap>=64) { /* RTM_GETROUTE -> RTM_NEWROUTE */
+        at=28;
+        memset(out,0,at);
+        out[16]=2;   /* AF_INET */
+        out[20]=254; /* main table */
+        out[21]=has_lease?16:4; /* DHCP or static */
+        out[23]=1;   /* unicast */
+        uint8_t hop[4],index[4];
+        put32(hop,gateway);
+        nl_put32(index,2);
+        at=nl_attribute(out,at,5,hop,4);
+        at=nl_attribute(out,at,4,index,4);
+        nl_message(out,24,2,seq,(uint32_t)at);
+    }
+    return nl_done(out,at,seq,cap);
 }
 static void arp_packet(uint8_t *p,const uint8_t *dest,uint16_t op,uint32_t target_ip) {
     ethernet(p,dest,0x0806);
@@ -277,7 +349,7 @@ static uint32_t resolve(const char *host) {
     if (!dns||!arp((dns&netmask)==(guest&netmask)?dns:gateway)) return 0;
     uint8_t request[512]={0};
     uint8_t *udp=request+34, *query=udp+8;
-    const unsigned id=0x4f58;
+    const uint16_t id=++next_id;
     uint16_t source=++local_port;
     put16(query,id); put16(query+2,0x0100); put16(query+4,1);
     size_t n=12;
@@ -302,7 +374,8 @@ static uint32_t resolve(const char *host) {
             size_t payload=be16(reply+4);
             if (payload<20||payload>received) continue;
             reply+=8; payload-=8;
-            if (be16(reply)!=id||!(reply[2]&0x80)||(reply[3]&15)||be16(reply+4)!=1) return 0;
+            if (be16(reply)!=id||!(reply[2]&0x80)||be16(reply+4)!=1) continue;
+            if (reply[3]&15) return 0;
             size_t off=12;
             if (!dns_skip(reply,payload,&off)||off+4>payload) return 0;
             off+=4;
@@ -324,6 +397,10 @@ bool net_ping(const char *host) {
         print(tr("Ağ kullanılamıyor.\n","Networking is unavailable.\n")); return false;
     }
     net_configure();
+    if (!net_address(false)) {
+        print(tr("DHCP ile IPv4 adresi alınamadı.\n","Could not obtain an IPv4 address via DHCP.\n"));
+        return false;
+    }
     uint32_t dest=resolve(host);
     if (!dest) { print(tr("Adres çözümlenemedi.\n","Could not resolve the address.\n")); return false; }
     uint32_t next_hop=(dest&netmask)==(guest&netmask)?dest:gateway;
@@ -359,7 +436,6 @@ bool net_ping(const char *host) {
     number(replies); print(tr("/3 yanıt.\n","/3 replies.\n"));
     return replies!=0;
 }
-struct tcp { uint32_t dest, seq, ack; uint16_t src_port,dst_port; };
 static void tcp_send(struct tcp *c,uint8_t flags,const char *payload,size_t len) {
     uint8_t p[600], *t=p+34;
     unsigned header=(flags&2)?24:20;
@@ -368,7 +444,7 @@ static void tcp_send(struct tcp *c,uint8_t flags,const char *payload,size_t len)
     memset(t,0,header);
     put16(t,c->src_port); put16(t+2,c->dst_port); put32(t+4,c->seq);
     put32(t+8,c->ack); t[12]=(uint8_t)(header<<2); t[13]=flags;
-    put16(t+14,8192);
+    put16(t+14,4096);
     if (flags&2) { t[20]=2; t[21]=4; put16(t+22,1460); }
     if (len) memcpy(t+header,payload,len);
     uint32_t pseudo=(guest>>16)+(guest&65535)+(c->dest>>16)+(c->dest&65535)+6+(uint32_t)(header+len);
@@ -399,26 +475,33 @@ static bool connect_tcp(struct tcp *c) {
     }
     return false;
 }
-static bool split_url(const char *url,char *host,uint16_t *port,const char **path) {
-    const char *start=url+7, *p=start;
+static bool split_url(const char *url,char *host,uint16_t *port,char path[193]) {
+    bool secure=starts(url,"https://");
+    const char *start=url+(secure?8:7), *p=start;
     while ((*p>='a'&&*p<='z')||(*p>='A'&&*p<='Z')||
            (*p>='0'&&*p<='9')||*p=='.'||*p=='-') ++p;
     if (p==start||p-start>=128) return false;
     memcpy(host,start,(size_t)(p-start)); host[p-start]=0;
-    *port=80;
+    *port=secure?443:80;
     if (*p==':') {
         unsigned n=0;
         for (++p;*p>='0'&&*p<='9';++p) { n=10*n+(*p-'0'); if (n>65535) return false; }
         if (!n) return false;
         *port=(uint16_t)n;
     }
-    if (*p&&*p!='/') return false;
-    *path=*p?p:"/";
-    for (;*p;++p) if ((unsigned char)*p<=32||(unsigned char)*p>=127) return false;
+    if (*p&&*p!='/'&&*p!='?'&&*p!='#') return false;
+    size_t used=0;
+    if (*p!='/') path[used++]='/';
+    for (;*p&&*p!='#';++p) {
+        if (used==192||(unsigned char)*p<=32||(unsigned char)*p>=127) return false;
+        path[used++]=*p;
+    }
+    path[used]=0;
     return true;
 }
 static size_t build_request(char *out,const char *path,const char *host,uint16_t port) {
-    const char head[]="GET ", mid[]=" HTTP/1.0\r\nHost: ", end[]="\r\nConnection: close\r\n\r\n";
+    const char head[]="GET ", mid[]=" HTTP/1.0\r\nHost: ",
+               end[]="\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n";
     size_t n=sizeof(head)-1, len=strlen(path);
     memcpy(out,head,n); memcpy(out+n,path,len); n+=len;
     memcpy(out+n,mid,sizeof(mid)-1); n+=sizeof(mid)-1;
@@ -432,51 +515,391 @@ static size_t build_request(char *out,const char *path,const char *host,uint16_t
     memcpy(out+n,end,sizeof(end)-1);
     return n+sizeof(end)-1;
 }
-const char *http_get(const char *url,char *body,size_t cap) {
+static const char *http_connect(const char *url,struct tcp *connection,const char *proxy) {
     if (network_disabled()) return tr("Ağ kapalı.","Networking is offline.");
     if (!adapter) return net_name();
     net_configure();
-    char host[128], request[512]; uint16_t port; const char *path;
-    if (!split_url(url,host,&port,&path)||strlen(path)>192) return "Gecersiz HTTP adresi.";
-    uint32_t ip=resolve(host);
-    if (!ip) return "Sunucu adi cozumlenemedi.";
+    if (!net_address(false)) return tr("DHCP ile IPv4 adresi alınamadı.","Could not obtain an IPv4 address via DHCP.");
+    char host[128], request[512], path[193]; uint16_t port;
+    if (!split_url(url,host,&port,path)) return tr("Geçersiz HTTP adresi.","Invalid HTTP address.");
+    char proxy_host[128],proxy_path[193];
+    uint16_t peer_port=port;
+    if (proxy&&(!starts(proxy,"http://")||!split_url(proxy,proxy_host,&peer_port,proxy_path)||
+               !eq(proxy_path,"/")||strlen(url)>256)) return "Invalid HTTP proxy";
+    char absolute[257];
+    if (proxy) {
+        size_t n=0;
+        while (url[n]&&url[n]!='#') {
+            if ((unsigned char)url[n]<=32||(unsigned char)url[n]>=127) return "Invalid URL";
+            absolute[n]=url[n];
+            ++n;
+        }
+        absolute[n]=0;
+    }
+    uint32_t ip=resolve(proxy?proxy_host:host);
+    if (!ip) return tr("DNS sunucu adını çözümleyemedi.","DNS could not resolve the hostname.");
     uint32_t hop=(ip&netmask)==(guest&netmask)?ip:gateway;
-    if (!hop||!arp(hop)) return "Ag gecidine ulasilamadi.";
-    struct tcp c={ip,0x4f525800u+(uint32_t)next_id*2048u,0,++local_port,port};
-    if (!connect_tcp(&c)) return "HTTP sunucusuna baglanilamadi.";
-    size_t req=build_request(request,path,host,port), used=0;
-    tcp_send(&c,0x18,request,req); c.seq+=(uint32_t)req;
-    bool complete=false;
-    for (unsigned idle=0;idle<POLLS*4 && !complete;++idle) {
+    if (!hop||!arp(hop)) return tr("Ağ geçidine veya hedefe ulaşılamadı.","Unable to reach the destination or gateway.");
+    *connection=(struct tcp){ip,0x4f525800u+(uint32_t)next_id*2048u,0,++local_port,peer_port};
+    if (!connect_tcp(connection))
+        return tr("HTTP sunucusuna bağlanılamadı.","Unable to connect to the HTTP server.");
+    size_t size=build_request(request,proxy?absolute:path,host,port);
+    tcp_send(connection,0x18,request,size);
+    connection->seq+=(uint32_t)size;
+    return NULL;
+}
+
+static bool header_matches(const char *text,const char *name) {
+    for (;*name;++name,++text) {
+        char c=*text;
+        if (c>='A'&&c<='Z') c=(char)(c+('a'-'A'));
+        if (c!=*name) return false;
+    }
+    return true;
+}
+static bool follow_location(char *url,size_t capacity,const char *value,size_t count) {
+    if (!count) return false;
+    size_t scheme=starts(url,"https://")?8:7;
+    size_t prefix=0;
+    if (value[0]=='/') {
+        prefix=scheme;
+        if (count<2||value[1]!='/')
+            while (url[prefix]&&url[prefix]!='/'&&url[prefix]!='?'&&url[prefix]!='#') ++prefix;
+        else prefix=scheme-2;
+    } else if (!header_matches(value,"http://")&&!header_matches(value,"https://")) {
+        prefix=scheme;
+        size_t slash=0;
+        while (url[prefix]&&url[prefix]!='?'&&url[prefix]!='#') {
+            if (url[prefix]=='/') slash=prefix;
+            ++prefix;
+        }
+        if (value[0]!='?'&&value[0]!='#') {
+            if (slash) prefix=slash+1;
+            else if (prefix<capacity-1) url[prefix++]='/';
+        }
+    }
+    if (count>=capacity-prefix) return false;
+    memcpy(url+prefix,value,count);
+    url[prefix+count]=0;
+    return true;
+}
+static bool read_content_length(const char *value,const char *end,size_t *length) {
+    while (value<end&&(*value==' '||*value=='\t')) ++value;
+    if (value==end||*value<'0'||*value>'9') return false;
+    size_t result=0;
+    while (value<end&&*value>='0'&&*value<='9') {
+        unsigned digit=(unsigned)(*value++-'0');
+        if (result>(SIZE_MAX-digit)/10) return false;
+        result=result*10+digit;
+    }
+    while (value<end&&(*value==' '||*value=='\t')) ++value;
+    if (value!=end) return false;
+    *length=result;
+    return true;
+}
+struct http_response {
+    char headers[8192];
+    size_t header_size;
+    unsigned status;
+    uint32_t content_length, received;
+    bool has_length, encoded;
+    const char *location;
+    size_t location_size;
+};
+static bool parse_response(struct http_response *response,bool download) {
+    const char *line=response->headers;
+    if (!starts(line,"HTTP/1.")||line[7]<'0'||line[7]>'9'||line[8]!=' ') return false;
+    unsigned status=0;
+    for (unsigned i=9;i<12;++i) {
+        if (line[i]<'0'||line[i]>'9') return false;
+        status=status*10+(unsigned)(line[i]-'0');
+    }
+    if (status<100||status>599||(line[12]!=' '&&line[12]!='\r')) return false;
+    response->status=status;
+    bool first=true;
+    while (*line) {
+        const char *end=line;
+        while (*end&&*end!='\r'&&*end!='\n') ++end;
+        if (end[0]!='\r'||end[1]!='\n') return false;
+        if (line==end) return !first;
+        if (!first&&download&&status/100==2) {
+            if (header_matches(line,"content-length:")) {
+                size_t length;
+                if (!read_content_length(line+15,end,&length)||length>UINT32_MAX||
+                    (response->has_length&&response->content_length!=length)) return false;
+                response->content_length=(uint32_t)length;
+                response->has_length=true;
+            }
+            if (header_matches(line,"transfer-encoding:")) response->encoded=true;
+        }
+        if (!first&&status/100==3&&header_matches(line,"location:")) {
+            const char *value=line+9;
+            while (value<end&&(*value==' '||*value=='\t')) ++value;
+            const char *last=end;
+            while (last>value&&(last[-1]==' '||last[-1]=='\t')) --last;
+            response->location=value;
+            response->location_size=(size_t)(last-value);
+        }
+        first=false;
+        line=end+2;
+    }
+    return false;
+}
+static const char *receive_http_data(struct http_response *response,const uint8_t *data,size_t bytes,
+                                     char *page,size_t capacity,bool *done) {
+    bool download=page==NULL;
+    for (;!response->status&&bytes;--bytes,++data) {
+        size_t offset=response->header_size;
+        if (!*data||offset+1==sizeof(response->headers))
+            return tr("Geçersiz veya çok büyük HTTP başlığı.","Invalid or oversized HTTP header.");
+        response->headers[offset]=(char)*data;
+        ++response->header_size;
+        if (offset<3||memcmp(response->headers+offset-3,"\r\n\r\n",4)) continue;
+        response->headers[offset+1]=0;
+        if (!parse_response(response,download))
+            return tr("Geçersiz HTTP yanıtı.","Invalid HTTP response.");
+    }
+    if (!response->status) return NULL;
+    if (response->status/100!=2) { *done=true; return NULL; }
+    if (download) {
+        if (response->encoded||response->status==206)
+            return tr("Sunucunun aktarım biçimi desteklenmiyor.","Unsupported transfer encoding or partial response.");
+        if (bytes>UINT32_MAX-response->received||
+            (response->has_length&&bytes>response->content_length-response->received))
+            return tr("Sunucu bildirilen dosya boyutunu aştı.","Response exceeds the declared file size or FAT limit.");
+        if (bytes&&!disk_download_write(data,bytes))
+            return tr("Diske yazılamadı. Boş alanı kontrol edin.","Could not write to disk. Check available space.");
+        response->received+=(uint32_t)bytes;
+        *done=response->has_length&&response->content_length==response->received;
+    } else {
+        size_t available=capacity-1-response->received;
+        if (bytes>available) bytes=available;
+        memcpy(page+response->received,data,bytes);
+        response->received+=(uint32_t)bytes;
+        page[response->received]=0;
+        *done=bytes==available;
+    }
+    return NULL;
+}
+static const char *http_once(const char *url,struct http_response *response,char *page,size_t capacity,const char *proxy) {
+    struct tcp connection;
+    const char *error=http_connect(url,&connection,proxy);
+    if (error) return error;
+    bool done=false, closed=false;
+    for (unsigned idle=0;idle<POLLS*4&&!done;++idle) {
         size_t total; unsigned header;
-        const uint8_t *t=tcp_receive(&c,&total,&header);
-        if (!t) continue;
-        if (t[13]&4) break;
+        const uint8_t *packet=tcp_receive(&connection,&total,&header);
+        if (!packet) continue;
+        if (packet[13]&4) break;
         size_t payload=total-header;
-        if (!payload&&!(t[13]&1)) continue;
-        if (be32(t+4)==c.ack) {
-            size_t take=payload<cap-1-used?payload:cap-1-used;
-            memcpy(body+used,t+header,take); used+=take;
-            c.ack+=(uint32_t)payload;
-            if (t[13]&1) { ++c.ack; complete=true; }
-            if (used==cap-1) complete=true;
+        if (!payload&&!(packet[13]&1)) continue;
+        if (be32(packet+4)==connection.ack) {
+            error=receive_http_data(response,packet+header,payload,page,capacity,&done);
+            connection.ack+=(uint32_t)payload;
+            if (packet[13]&1) { ++connection.ack; closed=done=true; }
             idle=0;
         }
-        tcp_send(&c,0x10,NULL,0);
+        tcp_send(&connection,0x10,NULL,0);
+        if (error) break;
     }
-    tcp_send(&c,0x11,NULL,0);
-    body[used]=0;
-    if (!used) return "HTTP yaniti alinamadi.";
-    if (!starts(body,"HTTP/1.")) return "Gecersiz HTTP yaniti.";
-    if (used<12||body[9]!='2') {
-        if (used>=12&&body[9]=='3') return "Sunucu yonlendirme istiyor. Dogrudan HTTP adresini kullanin.";
-        return "Sunucu 2xx durum kodu dondurmedi.";
+    tcp_send(&connection,0x11,NULL,0);
+    if (error) return error;
+    if (!response->status)
+        return tr("HTTP başlıkları tamamlanamadı.","Incomplete HTTP headers.");
+    if (!page&&response->status/100==2&&
+        (response->has_length?response->received!=response->content_length:!closed))
+        return tr("İndirme tamamlanmadı.","Incomplete download.");
+    return NULL;
+}
+static char web_proxy[160];
+static bool proxy_https;
+const char *guest_http_proxy(void) { return proxy_https?web_proxy:NULL; }
+void enable_proxy_https(void) { proxy_https=true; }
+bool set_web_proxy(const char *value) {
+    char host[128],path[193];
+    uint16_t port;
+    if (eq(value,"off")) { proxy_https=false; web_proxy[0]=0; return true; }
+    if (strlen(value)>=sizeof(web_proxy)||!starts(value,"http://")||
+        !split_url(value,host,&port,path)||!eq(path,"/")) return false;
+    proxy_https=false;
+    strcopy(web_proxy,value,sizeof(web_proxy));
+    return true;
+}
+static const char *http_request(const char *url,char *page,size_t capacity) {
+    char target[384];
+    if (strlen(url)>=sizeof(target)) return tr("Adres çok uzun.","The address is too long.");
+    strcopy(target,url,sizeof(target));
+    if (page) page[0]=0;
+    for (unsigned redirect=0;redirect<5;++redirect) {
+        if (starts(target,"https://")&&!proxy_https)
+            return tr("Bu adres HTTPS gerektiriyor. Basic Web henüz TLS desteklemiyor.",
+                      "This address requires HTTPS. Basic Web does not yet support TLS.");
+        if (!starts(target,"http://")&&!starts(target,"https://")) return tr("Geçersiz HTTP adresi.","Invalid HTTP address.");
+        struct http_response response={0};
+        const char *error=http_once(target,&response,page,capacity,*web_proxy?web_proxy:NULL);
+        if (error) return error;
+        if (response.status/100==2) {
+            if (page) print("Basic Web: HTTP sayfasi alindi.\n");
+            return NULL;
+        }
+        if (response.status/100!=3||!response.location||
+            !follow_location(target,sizeof(target),response.location,response.location_size))
+            return tr("Sunucu başarılı bir HTTP yanıtı vermedi.","The server did not return a successful HTTP response.");
     }
-    for (size_t i=0;i+4<=used;++i) if (!memcmp(body+i,"\r\n\r\n",4)) {
-        for (size_t j=0;j<used-i-4;++j) body[j]=body[j+i+4];
-        body[used-i-4]=0;
-        print("Basic Web: HTTP sayfasi alindi.\n");
-        return NULL;
+    return tr("Çok fazla HTTP yönlendirmesi.","Too many HTTP redirects.");
+}
+const char *http_get(const char *url,char *body,size_t cap) {
+    return cap?http_request(url,body,cap):tr("HTTP arabelleği yok.","No HTTP buffer.");
+}
+const char *http_download(const char *url) {
+    return http_request(url,NULL,0);
+}
+
+/* Outbound IPv4 endpoints for the ELF ABI. Keep each next-hop MAC with
+ * its connection since native DNS and ARP share the global packet buffer. */
+int inet_connect(struct inet_endpoint *e,const uint8_t *addr) {
+    if (be16(addr)!=512) return -97;
+    if (e->c.dest&&!e->udp) return -106;
+    net_configure();
+    if (!net_address(false)) return -100;
+    uint32_t dst=be32(addr+4),hop=(dst&netmask)==(guest&netmask)?dst:gateway;
+    if (!dst||!hop||!arp(hop)) return -113;
+    if (local_port<49151||local_port==65535) local_port=49151;
+    struct tcp c={dst,0x4f525800u+(uint32_t)next_id*2048u,0,++local_port,be16(addr+2)};
+    if (!e->udp&&!connect_tcp(&c)) { print("TCP connect failed dest=");number(dst);print(" port=");number(c.dst_port);print("\n");return -111; }
+    e->c=c;
+    memcpy(e->route,peer,6);
+    print("TCP connected dest=");number(dst);print(" port=");number(c.dst_port);print("\n");
+    return 0;
+}
+void inet_name(struct inet_endpoint *e,uint8_t *out,bool remote) {
+    memset(out,0,16);
+    out[0]=2;
+    put16(out+2,remote?e->c.dst_port:e->c.src_port);
+    put32(out+4,remote?e->c.dest:e->c.src_port?guest:0);
+}
+static void inet_poll(struct inet_endpoint *e) {
+    struct tcp *c=&e->c;
+    if (!c->dest||e->eof||network_disabled()) return;
+    size_t total;
+    if (e->udp) {
+        if (e->used) return;
+        const uint8_t *u=ip_receive(c->dest,17,&total);
+        if (!u||total<8||be16(u)!=c->dst_port||be16(u+2)!=c->src_port||
+            be16(u+4)<8||be16(u+4)>total) return;
+        e->used=be16(u+4)-8;
+        memcpy(e->buf,u+8,e->used);
+        return;
     }
-    return "HTTP basliklari tamamlanamadi.";
+    unsigned h;
+    const uint8_t *t=tcp_receive(c,&total,&h);
+    if (!t) return;
+    if (t[13]&4) { e->reset=e->eof=true; return; }
+    size_t n=total-h;
+    if (!n&&!(t[13]&1)) return;
+    if (be32(t+4)==c->ack&&n<=sizeof(e->buf)-e->used) {
+        memcpy(e->buf+e->used,t+h,n);
+        e->used+=n;
+        c->ack+=n;
+        if (t[13]&1) { ++c->ack; e->eof=true; }
+    }
+    memcpy(peer,e->route,6);
+    tcp_send(c,16,NULL,0);
+}
+unsigned inet_ready(struct inet_endpoint *e) {
+    inet_poll(e);
+    return (e->used||e->eof?1:0)|(e->reset?8:4);
+}
+int inet_send(struct inet_endpoint *e,const uint8_t *data,size_t n) {
+    if (network_disabled()) return -100;
+    if (!e->c.dest) return -107;
+    if (e->reset) return -104;
+    memcpy(peer,e->route,6);
+    if (e->udp) {
+        if (n>1472) return -90;
+        uint8_t p[1514];
+        ip_header(p,e->c.dest,17,n+8);
+        put16(p+34,e->c.src_port); put16(p+36,e->c.dst_port);
+        put16(p+38,n+8); put16(p+40,0);
+        memcpy(p+42,data,n);
+        transmit(p,n+42);
+    } else {
+        if (n>512) n=512;
+        tcp_send(&e->c,24,(const char *)data,n);
+        e->c.seq+=n;
+    }
+    return n;
+}
+int inet_recv(struct inet_endpoint *e,uint8_t *data,size_t n,bool peek) {
+    if (!n) return 0;
+    if (!e->used) inet_poll(e);
+    if (!e->used) return e->reset?-104:e->eof?0:-11;
+    if (n>e->used) n=e->used;
+    memcpy(data,e->buf,n);
+    if (!peek) {
+        e->used=e->udp?0:e->used-n;
+        memmove(e->buf,e->buf+n,e->used);
+    }
+    return n;
+}
+void inet_close(struct inet_endpoint *e) {
+    if (e->c.dest&&!e->udp&&!e->reset&&!network_disabled()) {
+        memcpy(peer,e->route,6);
+        tcp_send(&e->c,17,NULL,0);
+    }
+}
+
+/* Caller supplies expected+2 bytes so an oversized payload cannot be truncated
+   to the expected length. Only the pinned catalog may supply the digest. */
+const char *http_package(const char *url,uint8_t *data,size_t expected,const char *digest,const char *proxy) {
+    struct http_response response={0};
+    if (expected>UINT32_MAX-2||!starts(url,"http://")) return "Invalid package URL or size";
+    const char *error=http_once(url,&response,(char *)data,expected+2,proxy);
+    if (error) return error;
+    if (response.status!=200||response.received!=expected) return "Package download incomplete";
+    if (!package_digest_ok(data,expected,digest)) return "Package SHA-256 mismatch";
+    return NULL;
+}
+
+bool gateway_time(uint32_t *seconds) {
+    if (!proxy_https||network_disabled()) return false;
+    struct http_response response={0};
+    char body[16]={0};
+    if (http_once("http://clock.basicos.invalid/utc",&response,body,sizeof(body),web_proxy)||
+        response.status!=200||strlen(body)!=10) return false;
+    uint64_t t=0;
+    for (unsigned i=0;i<10;i++) {
+        if (body[i]<'0'||body[i]>'9') return false;
+        t=t*10+body[i]-'0';
+    }
+    if (t>=4102444800u||t<946684800u) return false;
+    *seconds=(uint32_t)t;
+    return true;
+}
+bool network_time(uint32_t *seconds) {
+    net_configure();
+    if (!net_address(false)) return false;
+    uint32_t dest=resolve("time.windows.com");
+    if (!dest||!arp((dest&netmask)==(guest&netmask)?dest:gateway)) return false;
+    uint8_t frame[90]={0},nonce[16];
+    uint8_t *udp=frame+34;
+    security_nonce(nonce);
+    uint16_t port=++local_port;
+    put16(udp,port); put16(udp+2,123); put16(udp+4,56);
+    udp[8]=0x23;
+    memcpy(udp+48,nonce,8);
+    ip_header(frame,dest,17,56);
+    transmit(frame,sizeof(frame));
+    for (unsigned i=0;i<POLLS;++i) {
+        size_t n;
+        const uint8_t *p=ip_receive(dest,17,&n);
+        if (!p||n<56||be16(p)!=123||be16(p+2)!=port||
+            be16(p+4)<56||be16(p+4)>n||memcmp(p+32,nonce,8)) continue;
+        if ((p[8]&7)!=4||(p[8]>>6)==3||!p[9]||p[9]>15||!be32(p+48)) continue;
+        uint32_t unix_time=be32(p+48)-2208988800u;
+        if (unix_time<946684800u||unix_time>=4102444800u) continue;
+        *seconds=unix_time;
+        return true;
+    }
+    return false;
 }

@@ -1,2 +1,6 @@
 /build/
+/build-leftover/
+/tools/__pycache__/
+/tests/__pycache__/
+*.py[cod]
 /wallpaper.tmp

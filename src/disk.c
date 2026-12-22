@@ -1,10 +1,113 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-#include "os.h"
+#include "storage.h"
+#include "exfat.h"
+#include "guest_disk.h"
 
-enum { ATA=0x1f0, CTRL=0x3f6, SECTOR=512 };
-static uint32_t capacity;
-static bool probed;
-static char model[41];
+enum { ATA=0x1f0, CTRL=0x3f6, SECTOR=DISK_SECTOR };
+static struct block_device active_disk;
+static bool probed, ambiguous;
+static struct block_device targets[36]; /* IDE, 32 AHCI ports, NVMe, two UHCI ports */
+static unsigned target_count;
+static uint8_t selected_first[SECTOR],selected_last[SECTOR];
+
+/* Always-on compressed sector cache.  Each slot stores only LZSS data; sectors
+ * that do not fit in 128 bytes are read through and never consume cache RAM. */
+enum { COMPRESSED_CACHE_SLOTS=512, COMPRESSED_CACHE_BYTES=128, COMPRESSED_HASH=4096 };
+struct compressed_sector {
+    uint64_t lba;
+    uint32_t age;
+    uint16_t length;
+    bool valid;
+    uint8_t data[COMPRESSED_CACHE_BYTES];
+};
+static struct compressed_sector compressed_cache[COMPRESSED_CACHE_SLOTS];
+static uint16_t compressed_hash[COMPRESSED_HASH];
+static uint32_t compressed_clock;
+
+static unsigned sector_hash(const uint8_t *p) {
+    return ((unsigned)p[0]*251u+(unsigned)p[1]*31u+p[2])&(COMPRESSED_HASH-1);
+}
+static size_t sector_pack(const uint8_t in[SECTOR],uint8_t out[COMPRESSED_CACHE_BYTES]) {
+    memset(compressed_hash,0,sizeof(compressed_hash));
+    size_t used=0,anchor=0;
+    unsigned pos=0;
+    while (pos+3<=SECTOR) {
+        unsigned hash=sector_hash(in+pos),previous=compressed_hash[hash];
+        compressed_hash[hash]=(uint16_t)(pos+1);
+        if (!previous||pos+3>SECTOR||pos+1-previous>4095||
+            memcmp(in+pos,in+previous-1,3)) { ++pos; continue; }
+        unsigned literal=pos-(unsigned)anchor;
+        while (literal) {
+            unsigned n=literal>128?128:literal;
+            if (used+1+n>COMPRESSED_CACHE_BYTES) return 0;
+            out[used++]=(uint8_t)(n-1);
+            memcpy(out+used,in+anchor,n);
+            used+=n; anchor+=n; literal-=n;
+        }
+        unsigned length=3,source=previous-1;
+        while (pos+length<SECTOR&&in[pos+length]==in[source+length]) ++length;
+        if (length>130) length=130;
+        if (used+3>COMPRESSED_CACHE_BYTES) return 0;
+        out[used++]=(uint8_t)(0x80u|(length-3));
+        unsigned distance=pos-source;
+        out[used++]=(uint8_t)distance;
+        out[used++]=(uint8_t)(distance>>8);
+        unsigned end=pos+length;
+        for (unsigned update=pos+1;update+3<=end&&update+3<=SECTOR;++update)
+            compressed_hash[sector_hash(in+update)]=(uint16_t)(update+1);
+        pos=end;
+        anchor=pos;
+    }
+    while (anchor<SECTOR) {
+        unsigned n=SECTOR-(unsigned)anchor;
+        if (n>128) n=128;
+        if (used+1+n>COMPRESSED_CACHE_BYTES) return 0;
+        out[used++]=(uint8_t)(n-1);
+        memcpy(out+used,in+anchor,n);
+        used+=n; anchor+=n;
+    }
+    return used;
+}
+static bool sector_unpack(const uint8_t *in,size_t length,uint8_t out[SECTOR]) {
+    size_t ip=0,op=0;
+    while (op<SECTOR) {
+        if (ip>=length) return false;
+        unsigned token=in[ip++];
+        if (token&0x80) {
+            if (ip+2>length) return false;
+            unsigned distance=in[ip]|(unsigned)in[ip+1]<<8;
+            ip+=2;
+            unsigned count=(token&0x7f)+3;
+            if (!distance||distance>op||count>SECTOR-op) return false;
+            for (unsigned i=0;i<count;++i) out[op+i]=out[op+i-distance];
+            op+=count;
+        } else {
+            unsigned count=token+1;
+            if (count>length-ip||count>SECTOR-op) return false;
+            memcpy(out+op,in+ip,count);
+            ip+=count; op+=count;
+        }
+    }
+    return ip==length;
+}
+static void compressed_cache_clear(void) {
+    memset(compressed_cache,0,sizeof(compressed_cache));
+    compressed_clock=0;
+}
+static void compressed_cache_invalidate(uint64_t lba) {
+    for (unsigned i=0;i<COMPRESSED_CACHE_SLOTS;++i)
+        if (compressed_cache[i].valid&&compressed_cache[i].lba==lba)
+            compressed_cache[i].valid=false;
+}
+void disk_cache_info(unsigned *sectors,unsigned *encoded_bytes) {
+    unsigned count=0,encoded=0;
+    for (unsigned i=0;i<COMPRESSED_CACHE_SLOTS;++i) if (compressed_cache[i].valid) {
+        ++count;
+        encoded+=compressed_cache[i].length;
+    }
+    if (sectors) *sectors=count;
+    if (encoded_bytes) *encoded_bytes=encoded;
+}
 static void ata_delay(void) {
     for (unsigned i=0;i<4;++i) (void)inb(CTRL);
 }
@@ -18,9 +121,7 @@ static bool ata_wait(bool data) {
     }
     return false;
 }
-static bool ata_probe(void) {
-    if (probed) return capacity!=0;
-    probed=true;
+static bool ata_identify(struct block_device *disk) {
     outb(CTRL,2);
     outb(ATA+6,0xa0);
     ata_delay();
@@ -32,17 +133,17 @@ static bool ata_probe(void) {
     for (unsigned i=0;i<256;++i) words[i]=inw(ATA);
     if (!(words[49]&0x200)) return false;
     if ((words[106]&0xd000)==0x5000 && (words[117]!=256||words[118])) return false;
-    capacity=(uint32_t)words[61]<<16|words[60];
-    if (capacity>0x10000000u) capacity=0x10000000u;
+    disk->sectors=(uint32_t)words[61]<<16|words[60];
+    if (disk->sectors>0x10000000u) disk->sectors=0x10000000u;
     for (unsigned i=0;i<20;++i) {
-        model[i*2]=(char)(words[27+i]>>8);
-        model[i*2+1]=(char)words[27+i];
+        disk->model[i*2]=(char)(words[27+i]>>8);
+        disk->model[i*2+1]=(char)words[27+i];
     }
-    for (unsigned i=40;i&&model[i-1]==' ';--i) model[i-1]=0;
-    return capacity!=0;
+    disk_trim_model(disk->model);
+    return disk->sectors!=0;
 }
 static bool ata_start(uint32_t lba,uint8_t operation) {
-    if (lba>=capacity) return false;
+    if (lba>=0x10000000u) return false;
     outb(ATA+6,0xe0|(uint8_t)(lba>>24));
     ata_delay();
     if (!ata_wait(false)) return false;
@@ -54,7 +155,7 @@ static bool ata_start(uint32_t lba,uint8_t operation) {
     ata_delay();
     return ata_wait(true);
 }
-static bool read_sector(uint32_t lba,uint8_t *out) {
+static bool ata_read(uint32_t lba,uint8_t *out) {
     if (!ata_start(lba,0x20)) return false;
     for (unsigned i=0;i<SECTOR;i+=2) {
         uint16_t word=inw(ATA);
@@ -64,25 +165,119 @@ static bool read_sector(uint32_t lba,uint8_t *out) {
     ata_delay();
     return ata_wait(false);
 }
-static bool write_sector(uint32_t lba,const uint8_t *bytes) {
+static bool ata_write(uint32_t lba,const uint8_t *bytes) {
     if (!ata_start(lba,0x30)) return false;
     for (unsigned i=0;i<SECTOR;i+=2) outw(ATA,le16(bytes+i));
     ata_delay();
     return ata_wait(false);
 }
-static bool flush_disk(void) {
+static bool ata_flush(unsigned unit) {
+    (void)unit;
     outb(ATA+7,0xe7);
     ata_delay();
     return ata_wait(false);
 }
 
-const char *disk_model(void) { return ata_probe()?model:NULL; }
-uint32_t disk_mib(void) { return ata_probe()?capacity/2048:0; }
-bool disk_empty(void) {
-    uint8_t first[SECTOR], last[SECTOR];
-    if (!ata_probe()||!read_sector(0,first)||!read_sector(capacity-1,last)) return false;
-    for (unsigned i=0;i<SECTOR;++i) if (first[i]||last[i]) return false;
+static bool ata_transfer(unsigned unit,uint64_t lba,void *sector,bool write) {
+    (void)unit;
+    if (lba>=0x10000000u) return false;
+    return write?ata_write((uint32_t)lba,sector):ata_read((uint32_t)lba,sector);
+}
+static bool ata_probe(struct block_device *disk) {
+    *disk=(struct block_device){.bus="IDE",.transfer=ata_transfer,.flush=ata_flush};
+    return ata_identify(disk);
+}
+static bool installed_sector(const uint8_t *sector) {
+    return !memcmp(sector+440,"ORUX",4)&&le16(sector+510)==0xaa55&&le32(sector+454)==2048;
+}
+static bool empty_candidate(const struct block_device *disk,const uint8_t *first) {
+    uint8_t last[SECTOR];
+    for (unsigned i=0;i<SECTOR;++i) if (first[i]) return false;
+    if (!disk->transfer(disk->unit,disk->sectors-1,last,false)) return false;
+    for (unsigned i=0;i<SECTOR;++i) if (last[i]) return false;
     return true;
+}
+static void consider_disk(const struct block_device *disk) {
+    uint8_t first[SECTOR];
+    if (!disk->sectors||!disk->transfer(disk->unit,0,first,false)) return;
+    if (target_count<sizeof(targets)/sizeof(targets[0])) targets[target_count++]=*disk;
+    if (in_installer()) return;
+    if (!installed_sector(first)) return;
+    if (active_disk.sectors) ambiguous=true;
+    else active_disk=*disk;
+}
+static bool disk_probe(void) {
+    if (probed) return active_disk.sectors&&!ambiguous;
+    probed=true;
+    struct block_device disk;
+    if (ata_probe(&disk)) consider_disk(&disk);
+    for (unsigned port=0;port<32;++port) if (ahci_probe(port,&disk)) consider_disk(&disk);
+    if (nvme_probe(&disk)) consider_disk(&disk);
+    for (unsigned i=0;i<2;i++) if (usb_disk_probe(i,&disk)) consider_disk(&disk);
+    return active_disk.sectors&&!ambiguous;
+}
+static bool read_sector(uint64_t lba,uint8_t *out) {
+    if (lba>=active_disk.sectors) return false;
+    for (unsigned i=0;i<COMPRESSED_CACHE_SLOTS;++i) {
+        struct compressed_sector *entry=&compressed_cache[i];
+        if (entry->valid&&entry->lba==lba) {
+            if (sector_unpack(entry->data,entry->length,out)) {
+                entry->age=++compressed_clock;
+                return true;
+            }
+            entry->valid=false;
+        }
+    }
+    if (!active_disk.transfer(active_disk.unit,lba,out,false)) return false;
+    uint8_t packed[COMPRESSED_CACHE_BYTES];
+    size_t length=sector_pack(out,packed);
+    if (!length) return true;
+    unsigned slot=COMPRESSED_CACHE_SLOTS;
+    uint32_t oldest=0;
+    for (unsigned i=0;i<COMPRESSED_CACHE_SLOTS;++i) {
+        struct compressed_sector *entry=&compressed_cache[i];
+        if (!entry->valid) { slot=i; break; }
+        uint32_t age=compressed_clock-entry->age;
+        if (age>=oldest) { oldest=age; slot=i; }
+    }
+    struct compressed_sector *entry=&compressed_cache[slot];
+    entry->lba=lba;
+    entry->length=(uint16_t)length;
+    memcpy(entry->data,packed,length);
+    entry->age=++compressed_clock;
+    entry->valid=true;
+    return true;
+}
+static bool write_sector(uint64_t lba,const uint8_t *bytes) {
+    if (lba>=active_disk.sectors) return false;
+    compressed_cache_invalidate(lba);
+    return active_disk.transfer(active_disk.unit,lba,(void *)bytes,true);
+}
+static bool flush_disk(void) { return active_disk.flush(active_disk.unit); }
+
+unsigned disk_target_count(void) { (void)disk_probe(); return target_count; }
+const struct block_device *disk_device(unsigned index) {
+    return index<disk_target_count()?&targets[index]:NULL;
+}
+bool disk_select(unsigned index) {
+    if (!in_installer()||index>=disk_target_count()) return false;
+    active_disk=targets[index];
+    compressed_cache_clear();
+    if (read_sector(0,selected_first)&&read_sector(active_disk.sectors-1,selected_last)) return true;
+    active_disk.sectors=0;
+    return false;
+}
+const char *disk_model(void) { return disk_probe()?active_disk.model:NULL; }
+const char *disk_bus(void) { return disk_probe()?active_disk.bus:NULL; }
+bool disk_ambiguous(void) { (void)disk_probe(); return ambiguous; }
+uint32_t disk_mib(void) {
+    if (!disk_probe()) return 0;
+    uint64_t mib=active_disk.sectors>>11;
+    return mib>UINT32_MAX?UINT32_MAX:(uint32_t)mib;
+}
+bool disk_empty(void) {
+    uint8_t first[SECTOR];
+    return disk_probe()&&read_sector(0,first)&&empty_candidate(&active_disk,first);
 }
 enum { CONFIG_LBA=2047 };
 _Static_assert(sizeof(struct system_config)<=SECTOR-13,"BasicOS configuration fits one sector");
@@ -93,23 +288,27 @@ static uint32_t config_digest(const uint8_t *data,size_t n) {
 }
 static void encode_config(uint8_t sector[SECTOR],const struct system_config *config) {
     memset(sector,0,SECTOR);
-    memcpy(sector,"BASICCFG",8); sector[8]=1;
+    memcpy(sector,"BASICCFG",8); sector[8]=3;
     memcpy(sector+13,config,sizeof(*config));
     uint32_t hash=config_digest(sector+13,sizeof(*config));
     for (unsigned i=0;i<4;++i) sector[9+i]=(uint8_t)(hash>>(8*i));
 }
 static bool config_disk(void) {
     uint8_t sector[SECTOR];
-    return ata_probe()&&read_sector(0,sector)&&!memcmp(sector+440,"ORUX",4)&&
-           le16(sector+510)==0xaa55&&le32(sector+454)==2048;
+    return disk_probe()&&read_sector(0,sector)&&installed_sector(sector);
 }
 bool config_load(void) {
     uint8_t sector[SECTOR];
-    if (!config_disk()||!read_sector(CONFIG_LBA,sector)||memcmp(sector,"BASICCFG",8)||sector[8]!=1||
-        le32(sector+9)!=config_digest(sector+13,sizeof(struct system_config))) return false;
-    struct system_config copy;
-    memcpy(&copy,sector+13,sizeof(copy));
-    if (copy.user[sizeof(copy.user)-1]||(copy.flags&~(CONFIG_OFFLINE|CONFIG_LOGIN|CONFIG_SUDO))) return false;
+    if (!config_disk()||!read_sector(CONFIG_LBA,sector)||memcmp(sector,"BASICCFG",8)) return false;
+    size_t size=sector[8]==1?offsetof(struct system_config,preferences):
+        sector[8]==2?offsetof(struct system_config,utc_quarters):
+        sector[8]==3?sizeof(struct system_config):0;
+    if (!size||le32(sector+9)!=config_digest(sector+13,size)) return false;
+    struct system_config copy={0};
+    memcpy(&copy,sector+13,size);
+    unsigned options=CONFIG_OFFLINE|CONFIG_LOGIN|CONFIG_SUDO;
+    if (sector[8]>=2) options|=CONFIG_UI;
+    if (copy.user[sizeof(copy.user)-1]||(copy.flags&~options)) return false;
     *system_config()=copy;
     return true;
 }
@@ -125,10 +324,15 @@ bool config_store(const struct system_config *config) {
     *system_config()=*config;
     return true;
 }
-bool disk_install(const struct file *image,const char *lang_code,const char *key_code,void (*progress)(unsigned)) {
-    if (!image||image->size<2*SECTOR||memcmp(image->data,"ORUXINST",8)||!disk_empty()) return false;
+bool disk_install(bool format,const struct file *image,const char *lang_code,const char *key_code,void (*progress)(unsigned)) {
+    if (!image||image->size<2*SECTOR||memcmp(image->data,"ORUXINST",8)||
+        !in_installer()||!disk_probe()||active_disk.sectors<2097152||(!format&&!disk_empty())) return false;
+    uint8_t check[SECTOR];
+    if (!read_sector(0,check)||memcmp(check,selected_first,SECTOR)||
+        !read_sector(active_disk.sectors-1,check)||memcmp(check,selected_last,SECTOR)) return false;
     uint32_t sectors=le32(image->data+8), language=le32(image->data+12), keyboard=le32(image->data+16);
-    if (!sectors||sectors>capacity||(image->size-SECTOR)%SECTOR||
+    uint32_t required=le32(image->data+20);
+    if (required<sectors||required>active_disk.sectors||!sectors||(image->size-SECTOR)%SECTOR||
         sectors!=(image->size-SECTOR)/SECTOR||language/SECTOR>=sectors||language%SECTOR==511||
         language<SECTOR||language>=image->size-SECTOR-1||keyboard<SECTOR||
         keyboard>=image->size-SECTOR-1||keyboard%SECTOR==511) return false;
@@ -136,6 +340,14 @@ bool disk_install(const struct file *image,const char *lang_code,const char *key
     if (sectors<=CONFIG_LBA||memcmp(disk+CONFIG_LBA*SECTOR,"BASICCFG",8)||memcmp(disk+language,"tr",2)||memcmp(disk+keyboard,"us",2)||memcmp(disk+440,"ORUX",4)) return false;
     uint8_t patched[SECTOR];
     unsigned last=0;
+    if (format) {
+        memset(check,0,sizeof(check));
+        if (!write_sector(0,check)) return false;
+        /* Clear the backup GPT as well as the primary table replaced by the image. */
+        for (unsigned i=1;i<=33;i++)
+            if (!write_sector(active_disk.sectors-i,check)) return false;
+        if (!flush_disk()) return false;
+    }
     /* Leave sector zero blank until the boot files are durable. */
     for (uint32_t lba=1;lba<sectors;++lba) {
         const uint8_t *src=disk+(size_t)lba*SECTOR;
@@ -163,9 +375,9 @@ struct fat16 {
 };
 static bool fat16_open(struct fat16 *fs) {
     uint8_t sector[SECTOR];
-    if (!ata_probe()||!read_sector(0,sector)||memcmp(sector+440,"ORUX",4)||le16(sector+510)!=0xaa55) return false;
+    if (!disk_probe()||!read_sector(0,sector)||!installed_sector(sector)) return false;
     uint32_t start=le32(sector+454), length=le32(sector+458);
-    if (!start||start>=capacity||length>capacity-start||!read_sector(start,sector)) return false;
+    if (!start||start>=active_disk.sectors||length>active_disk.sectors-start||!read_sector(start,sector)) return false;
     unsigned per_cluster=sector[13], reserved=le16(sector+14), copies=sector[16];
     unsigned roots=le16(sector+17), fat_sectors=le16(sector+22);
     uint32_t total=le16(sector+19);
@@ -248,25 +460,35 @@ static bool named(struct long_name *name,const uint8_t *entry) {
     name->text[pos]=0;
     return true;
 }
-static bool read_file(const struct fat16 *fs,unsigned cluster,uint8_t *out,size_t size) {
+static bool read_file_range(const struct fat16 *fs,unsigned cluster,size_t offset,uint8_t *out,size_t size) {
+    size_t per_cluster=fs->per_cluster*SECTOR;
+    for (;size&&offset>=per_cluster;offset-=per_cluster) {
+        if (!valid_cluster(fs,cluster)) return false;
+        cluster=next_cluster(fs,cluster);
+    }
     uint8_t sector[SECTOR];
     size_t remaining=size;
     while (remaining&&valid_cluster(fs,cluster)) {
         uint32_t lba=cluster_lba(fs,cluster);
-        for (unsigned i=0;i<fs->per_cluster&&remaining;++i) {
+        for (unsigned i=(unsigned)(offset/SECTOR);i<fs->per_cluster&&remaining;++i) {
             if (!read_sector(lba+i,sector)) return false;
-            size_t chunk=remaining<SECTOR?remaining:SECTOR;
-            memcpy(out,sector,chunk);
-            out+=chunk; remaining-=chunk;
+            unsigned start=(unsigned)(offset%SECTOR);
+            size_t chunk=remaining<SECTOR-start?remaining:SECTOR-start;
+            memcpy(out,sector+start,chunk);
+            out+=chunk; remaining-=chunk; offset=0;
         }
         if (remaining) cluster=next_cluster(fs,cluster);
     }
     return !remaining;
 }
+static bool read_file(const struct fat16 *fs,unsigned cluster,uint8_t *out,size_t size) {
+    return read_file_range(fs,cluster,0,out,size);
+}
 static struct fat16 volume;
 static unsigned folders[12], depth, disk_count, free_hint=2;
 static char folder_names[12][64];
-static bool mounted;
+static bool mounted, exfat;
+static struct exfat_node exfat_folders[12], exfat_items[1024], exfat_clipboard, exfat_clipboard_dir;
 struct dir_pos { uint32_t sector; uint8_t slot; };
 struct disk_item {
     struct file file;
@@ -275,7 +497,7 @@ struct disk_item {
     struct dir_pos pos, aliases[5];
     unsigned alias_count;
 };
-static struct disk_item items[64], clipboard;
+static struct disk_item items[1024], clipboard;
 static bool has_clipboard;
 static uint8_t file_buffer[2*1024*1024];
 
@@ -326,11 +548,17 @@ static void release_chain(unsigned cluster) {
     }
 }
 static unsigned reserve_cluster(void) {
+    uint8_t sector[SECTOR];
+    uint32_t loaded=UINT32_MAX;
     for (unsigned tested=0;tested<volume.last_cluster-1;++tested) {
         unsigned cluster=free_hint++;
         if (free_hint>volume.last_cluster) free_hint=2;
-        if (next_cluster(&volume,cluster)==0)
-            return set_fat(cluster,0xffff)?cluster:0;
+        uint32_t block=volume.fat+cluster/256;
+        if (block!=loaded) {
+            if (!read_sector(block,sector)) return 0;
+            loaded=block;
+        }
+        if (!le16(sector+2*(cluster%256))) return set_fat(cluster,0xffff)?cluster:0;
     }
     return 0;
 }
@@ -389,6 +617,16 @@ static bool equal_filename(const char *a,const char *b) {
 static void disk_refresh(void) {
     disk_count=0;
     if (!mounted) return;
+    if (exfat) {
+        uint64_t cursor=0;
+        while (disk_count<sizeof(items)/sizeof(*items)&&
+               exfat_entry(&exfat_folders[depth],&cursor,&exfat_items[disk_count],items[disk_count].name)) {
+            struct disk_item *item=&items[disk_count];
+            struct exfat_node *node=&exfat_items[disk_count++];
+            item->file=(struct file){item->name,NULL,node->length>SIZE_MAX?SIZE_MAX:(size_t)node->length};
+        }
+        return;
+    }
     struct directory dir;
     start_directory(&dir,folders[depth]);
     struct long_name name={0};
@@ -424,17 +662,107 @@ static void disk_refresh(void) {
 }
 
 void disk_load_apps(void) {
-    if (!fat16_open(&volume)) return;
-    folders[0]=apps_dir(&volume);
-    if (!valid_cluster(&volume,folders[0])) return;
+    uint8_t mbr[SECTOR];
+    if (!disk_probe()||!read_sector(0,mbr)) return;
+    if (mbr[466]==0x07) {
+        uint32_t start=le32(mbr+470), length=le32(mbr+474);
+        if (!start||start>=active_disk.sectors||length>active_disk.sectors-start||
+            !exfat_mount(start,length,read_sector,write_sector,&exfat_folders[0])) return;
+        exfat=true;
+    } else {
+        if (!fat16_open(&volume)) return;
+        folders[0]=apps_dir(&volume);
+        if (!valid_cluster(&volume,folders[0])) return;
+    }
     strcopy(folder_names[0],"apps",sizeof(folder_names[0]));
     mounted=true;
     disk_refresh();
 }
 bool disk_available(void) { return mounted; }
 const struct file *disk_file_at(unsigned i) { return i<disk_count?&items[i].file:NULL; }
-bool disk_is_directory(unsigned i) { return i<disk_count&&(items[i].raw[11]&0x10)!=0; }
+bool disk_is_directory(unsigned i) { return i<disk_count&&(exfat?exfat_items[i].directory:(items[i].raw[11]&0x10)!=0); }
 const char *disk_directory_name(void) { return folder_names[depth]; }
+bool disk_guest_cwd(char *path,size_t size) {
+    if (!size) return false;
+    size_t used=0;
+    for (unsigned i=1;i<=depth;++i) {
+        size_t length=strlen(folder_names[i]);
+        if (length+(i>1)>=size-used) return false;
+        if (i>1) path[used++]='/';
+        memcpy(path+used,folder_names[i],length);
+        used+=length;
+    }
+    path[used]=0;
+    return true;
+}
+static enum guest_disk_result guest_parent(const char *path,struct exfat_node *parent,char name[64]) {
+    if (!mounted||!exfat) return GUEST_DISK_UNAVAILABLE;
+    *parent=exfat_folders[0];
+    for (;;) {
+        unsigned length=0;
+        while (path[length]&&path[length]!='/') {
+            if (length==63) return GUEST_DISK_BAD_PATH;
+            ++length;
+        }
+        memcpy(name,path,length);
+        name[length]=0;
+        if (!path[length]) return GUEST_DISK_OK;
+        struct exfat_node directory;
+        if (!length||!exfat_find(parent,name,&directory)||!directory.directory) return GUEST_DISK_MISSING_PARENT;
+        *parent=directory;
+        path+=length+1;
+        if (!*path) return GUEST_DISK_BAD_PATH;
+    }
+}
+enum guest_disk_result disk_guest_stat(const char *path,struct exfat_node *node,uint32_t *parent_cluster) {
+    struct exfat_node parent;
+    char name[64];
+    enum guest_disk_result result=guest_parent(path,&parent,name);
+    if (result!=GUEST_DISK_OK) return result;
+    if (!*name) *node=parent;
+    else if (!exfat_find(&parent,name,node)) return GUEST_DISK_MISSING;
+    if (parent_cluster) *parent_cluster=parent.cluster;
+    return GUEST_DISK_OK;
+}
+enum guest_disk_result disk_guest_mkdir(const char *path) {
+    struct exfat_node parent,existing;
+    char name[64];
+    enum guest_disk_result result=guest_parent(path,&parent,name);
+    if (result!=GUEST_DISK_OK) return result;
+    if (!*name||exfat_find(&parent,name,&existing)) return GUEST_DISK_EXISTS;
+    if (!exfat_mkdir(&parent,name,NULL)||!flush_disk()) return GUEST_DISK_IO;
+    disk_refresh();
+    return GUEST_DISK_OK;
+}
+static bool system_folder_name(const char *name) {
+    return equal_filename(name,"Desktop")||equal_filename(name,"Trash")||
+           equal_filename(name,"Packages")||equal_filename(name,"Downloads")||equal_filename(name,"Web");
+}
+enum guest_disk_result disk_guest_remove(const char *path,bool directory) {
+    struct exfat_node parent,node;
+    char name[64];
+    enum guest_disk_result result=guest_parent(path,&parent,name);
+    if (result!=GUEST_DISK_OK) return result;
+    if (!*name) return GUEST_DISK_DENIED;
+    if (!exfat_find(&parent,name,&node)) return GUEST_DISK_MISSING;
+    if (node.directory!=directory) return directory?GUEST_DISK_NOT_DIRECTORY:GUEST_DISK_DENIED;
+    if (directory) {
+        if (parent.cluster==exfat_folders[0].cluster&&system_folder_name(name)) return GUEST_DISK_DENIED;
+        for (unsigned i=0;i<=depth;++i)
+            if (node.cluster==exfat_folders[i].cluster) return GUEST_DISK_BUSY;
+        if (!exfat_empty(&node)) return GUEST_DISK_NOT_EMPTY;
+    } else if (node.attributes&1) return GUEST_DISK_DENIED;
+    if (!exfat_unlink(&parent,&node)||!flush_disk()) {
+        disk_refresh();
+        return GUEST_DISK_IO;
+    }
+    if (has_clipboard&&exfat_clipboard_dir.cluster==parent.cluster&&exfat_clipboard.entry==node.entry)
+        has_clipboard=false;
+    exfat_release(&node);
+    bool flushed=flush_disk();
+    disk_refresh();
+    return flushed?GUEST_DISK_OK:GUEST_DISK_IO;
+}
 bool disk_can_go_up(void) { return depth!=0; }
 bool disk_back(void) {
     if (!depth) return false;
@@ -444,18 +772,34 @@ bool disk_back(void) {
 }
 bool disk_enter(unsigned i) {
     if (!disk_is_directory(i)||depth+1>=sizeof(folders)/sizeof(*folders)) return false;
-    unsigned cluster=le16(items[i].raw+26);
-    if (!valid_cluster(&volume,cluster)) return false;
-    folders[++depth]=cluster;
+    if (exfat) exfat_folders[depth+1]=exfat_items[i];
+    else {
+        unsigned cluster=le16(items[i].raw+26);
+        if (!valid_cluster(&volume,cluster)) return false;
+        folders[depth+1]=cluster;
+    }
+    ++depth;
     strcopy(folder_names[depth],items[i].name,sizeof(folder_names[0]));
     disk_refresh();
     return true;
 }
+bool disk_read_at(unsigned i,size_t offset,void *buffer,size_t size) {
+    if (i>=disk_count||disk_is_directory(i)||offset>items[i].file.size||size>items[i].file.size-offset) return false;
+    if (exfat) return exfat_read(&exfat_items[i],offset,buffer,size);
+    return read_file_range(&volume,le16(items[i].raw+26),offset,buffer,size);
+}
+static uint8_t *disk_file_buffer(const char *name,size_t size) {
+    if (size<=sizeof(file_buffer)) return file_buffer;
+    size_t available;
+    uint8_t *scratch=package_workspace(&available);
+    return file_kind(name)==FILE_DEB&&size<=available?scratch:NULL;
+}
 const struct file *disk_open_file(unsigned i) {
-    if (i>=disk_count||disk_is_directory(i)||items[i].file.size>sizeof(file_buffer)) return NULL;
+    if (i>=disk_count||disk_is_directory(i)) return NULL;
     struct disk_item *item=&items[i];
-    if (!read_file(&volume,le16(item->raw+26),file_buffer,item->file.size)) return NULL;
-    item->file.data=file_buffer;
+    uint8_t *buffer=disk_file_buffer(item->name,item->file.size);
+    if (!buffer||!disk_read_at(i,0,buffer,item->file.size)) return NULL;
+    item->file.data=buffer;
     return &item->file;
 }
 static bool alias_used(const uint8_t alias[11]) {
@@ -574,7 +918,185 @@ static enum disk_result changed(void) {
     return flushed?DISK_OK:DISK_IO;
 }
 
+static bool exfat_folder(const struct exfat_node *parent,const char *name,bool create,struct exfat_node *node) {
+    if (exfat_find(parent,name,node)) return node->directory;
+    return create&&exfat_mkdir(parent,name,node);
+}
+static bool exfat_store(const struct exfat_node *dir,const char *name,const void *data,size_t bytes,bool replace) {
+    struct exfat_node old, node, entry;
+    bool exists=exfat_find(dir,name,&old);
+    if (exists&&(!replace||old.directory)) return false;
+    struct exfat_writer writer={0};
+    if (!exfat_append(&writer,data,bytes)||!exfat_finish(&writer,&node)||!flush_disk()||
+        !exfat_publish(dir,name,&node,&entry)) {
+        exfat_abort(&writer);
+        return false;
+    }
+    if (exists) {
+        if (!flush_disk()||!exfat_unlink(dir,&old)) {
+            if (exfat_unlink(dir,&entry)&&flush_disk()) exfat_abort(&writer);
+            return false;
+        }
+        if (!flush_disk()) return false;
+        exfat_release(&old);
+    }
+    return flush_disk();
+}
+bool disk_ensure_machine_id(void) {
+    struct exfat_node etc,id;
+    if (!mounted||!exfat||!exfat_folder(exfat_root(),"etc",true,&etc)) return false;
+    if (exfat_find(&etc,"machine-id",&id)) return !id.directory&&id.length>=32;
+    uint8_t bytes[16];
+    char text[33];
+    static const char digits[]="0123456789abcdef";
+    security_nonce(bytes);
+    bytes[6]=(bytes[6]&15)|0x40;
+    bytes[8]=(bytes[8]&63)|0x80;
+    for (unsigned i=0;i<16;i++) {
+        text[i*2]=digits[bytes[i]>>4];
+        text[i*2+1]=digits[bytes[i]&15];
+    }
+    text[32]='\n';
+    return exfat_store(&etc,"machine-id",text,sizeof(text),false);
+}
+bool disk_system_stat(const char *path,struct exfat_node *node) {
+    if (!mounted||!exfat||!path||*path++!='/') return false;
+    struct exfat_node parent=*exfat_root();
+    if (!*path) { *node=parent; return true; }
+    while (*path) {
+        char part[64];
+        unsigned length=0;
+        while (*path&&*path!='/') {
+            if (length+1>=sizeof(part)||*path=='\\') return false;
+            part[length++]=*path++;
+        }
+        part[length]=0;
+        if (!length||eq(part,".")||eq(part,"..")||!parent.directory||
+            !exfat_find(&parent,part,node)) return false;
+        parent=*node;
+        if (*path) ++path;
+    }
+    *node=parent;
+    return true;
+}
+bool disk_system_file(const char *path,struct exfat_node *node) {
+    return disk_system_stat(path,node)&&!node->directory;
+}
+static enum guest_disk_result system_parent(const char *path,struct exfat_node *parent,char name[64]) {
+    if (!mounted||!exfat) return GUEST_DISK_UNAVAILABLE;
+    if (!path||*path++!='/') return GUEST_DISK_BAD_PATH;
+    *parent=*exfat_root();
+    for (;;) {
+        unsigned length=0;
+        while (path[length]&&path[length]!='/') {
+            if (length==63||path[length]=='\\') return GUEST_DISK_BAD_PATH;
+            ++length;
+        }
+        if (!length||(length==1&&path[0]=='.')||
+            (length==2&&path[0]=='.'&&path[1]=='.')) return GUEST_DISK_BAD_PATH;
+        if (!path[length]) {
+            memcpy(name,path,length);
+            name[length]=0;
+            return GUEST_DISK_OK;
+        }
+        char part[64];
+        memcpy(part,path,length);
+        part[length]=0;
+        struct exfat_node directory;
+        if (!parent->directory||!exfat_find(parent,part,&directory)) return GUEST_DISK_MISSING_PARENT;
+        if (!directory.directory) return GUEST_DISK_NOT_DIRECTORY;
+        *parent=directory;
+        path+=length+1;
+    }
+}
+enum guest_disk_result disk_system_mkdir(const char *path) {
+    struct exfat_node parent,existing;
+    char name[64];
+    enum guest_disk_result result=system_parent(path,&parent,name);
+    if (result!=GUEST_DISK_OK) return result;
+    if (exfat_find(&parent,name,&existing)) return GUEST_DISK_EXISTS;
+    if (!exfat_mkdir(&parent,name,NULL)||!flush_disk()) return GUEST_DISK_IO;
+    disk_refresh();
+    return GUEST_DISK_OK;
+}
+bool disk_install_opt(const struct file *file) {
+    const char *path=file->name;
+    if (!exfat||!starts(path,"opt/")) return false;
+    struct exfat_node dir=*exfat_root();
+    for (;;) {
+        char part[64];
+        unsigned n=0;
+        while (*path&&*path!='/') {
+            if (n+1>=sizeof(part)||*path=='\\') return false;
+            part[n++]=*path++;
+        }
+        part[n]=0;
+        if (!n||eq(part,".")||eq(part,"..")) return false;
+        struct exfat_node child;
+        if (!*path) {
+            if (!exfat_find(&dir,part,&child))
+                return exfat_store(&dir,part,file->data,file->size,false);
+            if (child.directory||child.length!=file->size) return false;
+            uint8_t block[4096];
+            for (size_t off=0;off<file->size;) {
+                size_t len=file->size-off;
+                if (len>sizeof(block)) len=sizeof(block);
+                if (!exfat_read(&child,off,block,len)||memcmp(block,file->data+off,len)) return false;
+                off+=len;
+            }
+            return true;
+        }
+        if (!exfat_find(&dir,part,&child)&&!exfat_mkdir(&dir,part,&child)) return false;
+        if (!child.directory) return false;
+        dir=child;
+        ++path;
+    }
+}
+static enum disk_result exfat_move_entry(const struct exfat_node *from,const struct exfat_node *to,
+                                         const struct exfat_node *node,const char *name) {
+    struct exfat_node target, created;
+    if (exfat_find(to,name,&target)&&(from->cluster!=to->cluster||node->entry!=target.entry)) return DISK_EXISTS;
+    if (!exfat_publish_from(from,to,name,node,&created)) return DISK_IO;
+    if (!flush_disk()||!exfat_unlink(from,node)) {
+        (void)exfat_unlink(to,&created);
+        (void)flush_disk();
+        disk_refresh();
+        return DISK_IO;
+    }
+    if (has_clipboard&&exfat_clipboard_dir.cluster==from->cluster&&exfat_clipboard.entry==node->entry)
+        has_clipboard=false;
+    return changed();
+}
+enum guest_disk_result disk_guest_attributes(const char *path,unsigned attrs) {
+    struct exfat_node parent,node;
+    char name[64];
+    enum guest_disk_result result=guest_parent(path,&parent,name);
+    if (result!=GUEST_DISK_OK) return result;
+    if (!*name) return GUEST_DISK_DENIED;
+    if (!exfat_find(&parent,name,&node)) return GUEST_DISK_MISSING;
+    if (!exfat_attributes(&parent,&node,attrs)) return GUEST_DISK_IO;
+    return changed()==DISK_OK?GUEST_DISK_OK:GUEST_DISK_IO;
+}
+enum guest_disk_result disk_guest_move(const char *path,const char *target) {
+    struct exfat_node from,to,node;
+    char src[64],dst[64];
+    enum guest_disk_result result=guest_parent(path,&from,src);
+    if (result!=GUEST_DISK_OK) return result;
+    result=guest_parent(target,&to,dst);
+    if (result!=GUEST_DISK_OK) return result;
+    if (!*src||!*dst) return GUEST_DISK_DENIED;
+    if (!exfat_find(&from,src,&node)) return GUEST_DISK_MISSING;
+    if (node.directory) return GUEST_DISK_DENIED;
+    enum disk_result moved=exfat_move_entry(&from,&to,&node,dst);
+    return moved==DISK_OK?GUEST_DISK_OK:moved==DISK_EXISTS?GUEST_DISK_EXISTS:GUEST_DISK_IO;
+}
 enum disk_result disk_mkdir(const char *name) {
+    if (exfat) {
+        struct exfat_node found;
+        if (exfat_find(&exfat_folders[depth],name,&found)) return DISK_EXISTS;
+        if (!exfat_mkdir(&exfat_folders[depth],name,NULL)) return DISK_IO;
+        return changed();
+    }
     if (!mounted||disk_count>=sizeof(items)/sizeof(*items)) return DISK_IO;
     enum disk_result available=validate_new_name(name,NULL);
     if (available!=DISK_OK) return available;
@@ -593,8 +1115,18 @@ enum disk_result disk_mkdir(const char *name) {
         !write_named_entry(name,raw,NULL)) { release_chain(cluster); return DISK_IO; }
     return changed();
 }
+static bool system_folder(unsigned index) {
+    return depth==0&&disk_is_directory(index)&&system_folder_name(items[index].name);
+}
 enum disk_result disk_rename(unsigned i,const char *name) {
+    if (exfat) {
+        if (i>=disk_count) return DISK_IO;
+        if (system_folder(i)) return DISK_BAD_NAME;
+        if (eq(items[i].name,name)) return DISK_OK;
+        return exfat_move_entry(&exfat_folders[depth],&exfat_folders[depth],&exfat_items[i],name);
+    }
     if (i>=disk_count||!still_present(&items[i])) return DISK_IO;
+    if (system_folder(i)) return DISK_BAD_NAME;
     struct disk_item *item=&items[i], replacement={0};
     if (eq(item->name,name)) return DISK_OK;
     enum disk_result available=validate_new_name(name,item);
@@ -605,7 +1137,19 @@ enum disk_result disk_rename(unsigned i,const char *name) {
     return changed();
 }
 enum disk_result disk_remove(unsigned i) {
+    if (exfat) {
+        if (i>=disk_count) return DISK_IO;
+        if (system_folder(i)) return DISK_BAD_NAME;
+        const struct exfat_node *node=&exfat_items[i], *parent=&exfat_folders[depth];
+        if (node->directory&&!exfat_empty(node)) return DISK_NOT_EMPTY;
+        if (!exfat_unlink(parent,node)||!flush_disk()) return DISK_IO;
+        if (has_clipboard&&exfat_clipboard_dir.cluster==parent->cluster&&exfat_clipboard.entry==node->entry)
+            has_clipboard=false;
+        exfat_release(node);
+        return changed();
+    }
     if (i>=disk_count||!still_present(&items[i])) return DISK_IO;
+    if (system_folder(i)) return DISK_BAD_NAME;
     const struct disk_item *item=&items[i];
     unsigned cluster=le16(item->raw+26);
     if (disk_is_directory(i)) {
@@ -624,6 +1168,7 @@ enum disk_result disk_remove(unsigned i) {
 }
 bool disk_copy(unsigned i) {
     if (i>=disk_count||disk_is_directory(i)) return false;
+    if (exfat) { exfat_clipboard=exfat_items[i]; exfat_clipboard_dir=exfat_folders[depth]; }
     clipboard=items[i];
     has_clipboard=true;
     return true;
@@ -654,7 +1199,47 @@ static bool duplicate_data(unsigned source,uint32_t size,unsigned *first) {
     }
     return true;
 }
+static void numbered_name(char name[64],const char *stem,const char *extension,unsigned number) {
+    strcopy(name,stem,57-strlen(extension));
+    size_t end=strlen(name);
+    name[end++]='-'; name[end++]=(char)('0'+number/100);
+    name[end++]=(char)('0'+number/10%10); name[end++]=(char)('0'+number%10);
+    strcopy(name+end,extension,64-end);
+}
+static void name_parts(const char *name,char stem[64],char extension[11]) {
+    extension[0]=0;
+    strcopy(stem,name,64);
+    for (size_t i=strlen(stem);i>1;--i) if (stem[i-1]=='.') {
+        strcopy(extension,stem+i-1,11);
+        stem[i-1]=0;
+        return;
+    }
+}
+static bool exfat_unique_name(const struct exfat_node *dir,char name[64]) {
+    char stem[64], extension[11];
+    name_parts(name,stem,extension);
+    struct exfat_node existing;
+    for (unsigned i=1;i<1000&&exfat_find(dir,name,&existing);++i)
+        numbered_name(name,stem,extension,i);
+    return !exfat_find(dir,name,&existing);
+}
+static enum disk_result exfat_paste(void) {
+    struct exfat_node node;
+    if (!has_clipboard||!exfat_find(&exfat_clipboard_dir,clipboard.name,&node)||
+        node.entry!=exfat_clipboard.entry||node.cluster!=exfat_clipboard.cluster) return DISK_IO;
+    char name[64];
+    strcopy(name,clipboard.name,sizeof(name));
+    if (!exfat_unique_name(&exfat_folders[depth],name)) return DISK_EXISTS;
+    struct exfat_writer writer={0};
+    if (!exfat_duplicate(&node,&writer)||!exfat_finish(&writer,&node)||!flush_disk()||
+        !exfat_publish(&exfat_folders[depth],name,&node,NULL)) {
+        exfat_abort(&writer);
+        return DISK_IO;
+    }
+    return changed();
+}
 enum disk_result disk_paste(void) {
+    if (exfat) return exfat_paste();
     if (!has_clipboard||disk_count>=sizeof(items)/sizeof(*items)) return DISK_IO;
     if (!still_present(&clipboard)) { has_clipboard=false; return DISK_IO; }
     char name[64];
@@ -694,47 +1279,354 @@ static bool enter_or_create(const char *folder) {
     }
     return disk_enter(index);
 }
-static bool write_content(const uint8_t *data,size_t bytes,unsigned *first) {
-    *first=0;
-    unsigned previous=0;
-    uint8_t sector[SECTOR];
-    while (bytes) {
+/* Resolve the disk-backed places without changing the caller's folder path. */
+enum { PACKAGE_PLACE=DISK_DOWNLOADS+1, WEB_PLACE };
+static const char *place_name(unsigned place) {
+    static const char *const names[]={"apps","Desktop","Trash","Downloads","Packages","Web"};
+    return names[place];
+}
+static unsigned place_cluster(unsigned place,bool create) {
+    if (!mounted||exfat) return 0;
+    if (place==DISK_APPS) return folders[0];
+    unsigned saved=depth;
+    const char *name=place_name(place);
+    depth=0;
+    disk_refresh();
+    unsigned index=find_disk_item(name);
+    if (index==disk_count&&create&&disk_mkdir(name)==DISK_OK) index=find_disk_item(name);
+    unsigned cluster=disk_is_directory(index)?le16(items[index].raw+26):0;
+    if (saved) { depth=saved; disk_refresh(); }
+    return valid_cluster(&volume,cluster)?cluster:0;
+}
+static bool exfat_place(unsigned place,bool create,struct exfat_node *node) {
+    if (place==DISK_APPS) { *node=exfat_folders[0]; return true; }
+    return exfat_folder(&exfat_folders[0],place_name(place),create,node);
+}
+bool disk_visit(enum disk_place place) {
+    if (exfat) {
+        struct exfat_node node;
+        if (!exfat_place(place,true,&node)) return false;
+        depth=place!=DISK_APPS;
+        exfat_folders[depth]=node;
+        strcopy(folder_names[depth],place_name(place),sizeof(folder_names[depth]));
+        disk_refresh();
+        return flush_disk();
+    }
+    unsigned cluster=place_cluster(place,true);
+    if (!cluster) return false;
+    if (place==DISK_APPS) depth=0;
+    else {
+        depth=1;
+        folders[depth]=cluster;
+        strcopy(folder_names[depth],place_name(place),sizeof(folder_names[depth]));
+    }
+    disk_refresh();
+    return true;
+}
+bool disk_in_trash(void) {
+    return depth==1&&equal_filename(folder_names[1],"Trash");
+}
+unsigned disk_desktop_names(char (*names)[64],unsigned limit) {
+    if (exfat) {
+        struct exfat_node folder,node;
+        if (!exfat_place(DISK_DESKTOP,false,&folder)) return 0;
+        uint64_t cursor=0;
+        unsigned count=0;
+        while (count<limit&&exfat_entry(&folder,&cursor,&node,names[count])) ++count;
+        return count;
+    }
+    unsigned cluster=place_cluster(DISK_DESKTOP,false);
+    if (!cluster) return 0;
+    unsigned saved=folders[depth];
+    folders[depth]=cluster;
+    disk_refresh();
+    unsigned count=disk_count<limit?disk_count:limit;
+    for (unsigned i=0;i<count;++i) strcopy(names[i],items[i].name,64);
+    folders[depth]=saved;
+    disk_refresh();
+    return count;
+}
+enum disk_result disk_move(unsigned index,enum disk_place place) {
+    if (exfat) {
+        struct exfat_node target;
+        if (index>=disk_count||disk_is_directory(index)||!exfat_place(place,true,&target)) return DISK_IO;
+        if (target.cluster==exfat_folders[depth].cluster) return DISK_OK;
+        return exfat_move_entry(&exfat_folders[depth],&target,&exfat_items[index],items[index].name);
+    }
+    if (index>=disk_count||disk_is_directory(index)||!still_present(&items[index])) return DISK_IO;
+    struct disk_item source=items[index], created={0};
+    unsigned destination=place_cluster(place,true);
+    if (!destination) return DISK_IO;
+    unsigned saved=folders[depth];
+    if (saved==destination) return DISK_OK;
+
+    folders[depth]=destination;
+    disk_refresh();
+    enum disk_result result=validate_new_name(source.name,NULL);
+    if (result==DISK_OK) {
+        uint8_t entry[32];
+        memcpy(entry,source.raw,32);
+        unsigned first;
+        if (!duplicate_data(le16(entry+26),le32(entry+28),&first)) {
+            release_chain(first);
+            result=DISK_IO;
+        } else {
+            put16(entry+26,first);
+            if (!write_named_entry(source.name,entry,&created)) {
+                release_chain(first);
+                result=DISK_IO;
+            } else if (!flush_disk()||!unlink_entry(&source)) {
+                if (unlink_entry(&created)) { (void)flush_disk(); release_chain(first); }
+                result=DISK_IO;
+            } else {
+                if (has_clipboard&&same_pos(clipboard.pos,source.pos)) has_clipboard=false;
+                if (flush_disk()) release_chain(le16(source.raw+26));
+                else result=DISK_IO;
+            }
+        }
+    }
+    folders[depth]=saved;
+    if (!flush_disk()) result=DISK_IO;
+    disk_refresh();
+    return result;
+}
+struct file_writer {
+    unsigned first, last, sectors, buffered;
+    uint32_t bytes;
+    uint8_t tail[SECTOR];
+};
+static bool write_file_sector(struct file_writer *writer,const uint8_t *data) {
+    if (!writer->last||writer->sectors==volume.per_cluster) {
         unsigned cluster=reserve_cluster();
         if (!cluster) return false;
-        if (previous&&!set_fat(previous,cluster)) { release_chain(cluster); return false; }
-        if (!previous) *first=cluster;
-        previous=cluster;
-        uint32_t lba=cluster_lba(&volume,cluster);
-        for (unsigned i=0;i<volume.per_cluster;++i) {
-            size_t count=bytes<SECTOR?bytes:SECTOR;
-            memset(sector,0,sizeof(sector));
-            if (count) memcpy(sector,data,count);
-            if (!write_sector(lba+i,sector)) return false;
+        if (writer->last&&!set_fat(writer->last,cluster)) {
+            release_chain(cluster);
+            return false;
+        }
+        if (!writer->first) writer->first=cluster;
+        writer->last=cluster;
+        writer->sectors=0;
+    }
+    uint32_t lba=cluster_lba(&volume,writer->last)+writer->sectors;
+    if (!write_sector(lba,data)) return false;
+    ++writer->sectors;
+    return true;
+}
+static bool append_file_bytes(struct file_writer *writer,const void *buffer,size_t bytes) {
+    if (bytes>UINT32_MAX-writer->bytes) return false;
+    writer->bytes+=(uint32_t)bytes;
+    const uint8_t *data=buffer;
+    while (bytes) {
+        if (!writer->buffered&&bytes>=SECTOR) {
+            if (!write_file_sector(writer,data)) return false;
+            data+=SECTOR; bytes-=SECTOR;
+        } else {
+            size_t count=SECTOR-writer->buffered;
+            if (count>bytes) count=bytes;
+            memcpy(writer->tail+writer->buffered,data,count);
+            writer->buffered+=(unsigned)count;
             data+=count; bytes-=count;
+            if (writer->buffered==SECTOR) {
+                if (!write_file_sector(writer,writer->tail)) return false;
+                writer->buffered=0;
+            }
         }
     }
     return true;
+}
+static bool finish_file_bytes(struct file_writer *writer) {
+    if (!writer->buffered) return true;
+    memset(writer->tail+writer->buffered,0,SECTOR-writer->buffered);
+    return write_file_sector(writer,writer->tail);
+}
+static bool publish_file(const char *name,const struct file_writer *writer,struct disk_item *created) {
+    uint8_t raw[32]={0};
+    raw[11]=0x20;
+    put16(raw+26,writer->first);
+    put16(raw+24,0x21);
+    put16(raw+28,writer->bytes);
+    put16(raw+30,writer->bytes>>16);
+    return write_named_entry(name,raw,created);
 }
 static bool write_win_file(const char *name,const uint8_t *data,size_t bytes,bool replace) {
     unsigned index=find_disk_item(name);
     struct disk_item *existing=index==disk_count?NULL:&items[index], created={0};
     if (existing&&(!replace||disk_is_directory(index))) return false;
     if (validate_new_name(name,existing)!=DISK_OK) return false;
-    unsigned first;
-    if (!write_content(data,bytes,&first)) { release_chain(first); return false; }
-    uint8_t raw[32]={0};
-    raw[11]=0x20; put16(raw+26,first);
-    put16(raw+24,0x21); put16(raw+28,(unsigned)bytes); put16(raw+30,(unsigned)(bytes>>16));
-    if (!write_named_entry(name,raw,&created)) { release_chain(first); return false; }
+    struct file_writer writer={0};
+    if (!append_file_bytes(&writer,data,bytes)||!finish_file_bytes(&writer)||
+        !publish_file(name,&writer,&created)) {
+        release_chain(writer.first);
+        return false;
+    }
     if (existing) {
         if (!unlink_entry(existing)) {
-            if (unlink_entry(&created)) release_chain(first);
+            if (unlink_entry(&created)) release_chain(writer.first);
             return false;
         }
         if (has_clipboard&&same_pos(existing->pos,clipboard.pos)) has_clipboard=false;
         release_chain(le16(existing->raw+26));
     }
     return changed()==DISK_OK;
+}
+bool disk_web_history(void *record,size_t bytes,bool save) {
+    if (exfat) {
+        struct exfat_node folder, node;
+        if (!exfat_place(WEB_PLACE,save,&folder)) return false;
+        if (save) return exfat_store(&folder,"History.bin",record,bytes,true);
+        return exfat_find(&folder,"History.bin",&node)&&!node.directory&&node.length==bytes&&
+               exfat_read(&node,0,record,bytes);
+    }
+    unsigned cluster=place_cluster(WEB_PLACE,save);
+    if (!cluster) return false;
+    unsigned saved=folders[depth];
+    folders[depth]=cluster;
+    disk_refresh();
+    bool okay;
+    if (save) okay=write_win_file("History.bin",record,bytes,true);
+    else {
+        unsigned index=find_disk_item("History.bin");
+        okay=index<disk_count&&!disk_is_directory(index)&&items[index].file.size==bytes&&
+             read_file(&volume,le16(items[index].raw+26),record,bytes);
+    }
+    folders[depth]=saved;
+    disk_refresh();
+    return okay;
+}
+static struct file_writer download;
+static struct exfat_writer exfat_download;
+static struct exfat_node exfat_download_dir;
+static unsigned download_directory;
+bool disk_download_begin(char name[64]) {
+    if (exfat) {
+        struct exfat_node directory;
+        if (exfat_download_dir.cluster||!exfat_place(DISK_DOWNLOADS,true,&directory)||
+            !exfat_unique_name(&directory,name)) return false;
+        exfat_download_dir=directory;
+        exfat_download=(struct exfat_writer){0};
+        return true;
+    }
+    if (download_directory) return false;
+    unsigned cluster=place_cluster(DISK_DOWNLOADS,true);
+    if (!cluster) return false;
+    unsigned saved=folders[depth];
+    folders[depth]=cluster;
+    disk_refresh();
+    char stem[64], ext[11]="";
+    strcopy(stem,name,sizeof(stem));
+    for (size_t i=strlen(stem);i>1;--i) if (stem[i-1]=='.') {
+        strcopy(ext,stem+i-1,sizeof(ext));
+        stem[i-1]=0;
+        break;
+    }
+    for (unsigned i=1;i<1000&&name_exists(name,NULL);++i) {
+        strcopy(name,stem,57-strlen(ext));
+        size_t end=strlen(name);
+        name[end++]='-'; name[end++]=(char)('0'+i/100);
+        name[end++]=(char)('0'+i/10%10); name[end++]=(char)('0'+i%10);
+        strcopy(name+end,ext,64-end);
+    }
+    bool okay=validate_new_name(name,NULL)==DISK_OK;
+    folders[depth]=saved;
+    disk_refresh();
+    if (okay) {
+        download=(struct file_writer){0};
+        download_directory=cluster;
+    }
+    return okay;
+}
+bool disk_download_write(const void *data,size_t bytes) {
+    if (exfat) return exfat_download_dir.cluster&&exfat_append(&exfat_download,data,bytes);
+    return download_directory&&append_file_bytes(&download,data,bytes);
+}
+bool disk_download_end(const char *name,bool save) {
+    if (exfat) {
+        if (!exfat_download_dir.cluster) return false;
+        struct exfat_node node, entry;
+        bool published=save&&exfat_finish(&exfat_download,&node)&&flush_disk()&&
+                       exfat_publish(&exfat_download_dir,name,&node,&entry);
+        bool okay=published&&flush_disk();
+        if (published&&!okay&&exfat_unlink(&exfat_download_dir,&entry)&&flush_disk()) published=false;
+        if (!published) { exfat_abort(&exfat_download); (void)flush_disk(); }
+        exfat_download_dir.cluster=0;
+        disk_refresh();
+        return okay;
+    }
+    if (!download_directory) return false;
+    bool okay=false, referenced=false;
+    if (save&&finish_file_bytes(&download)&&flush_disk()) {
+        unsigned saved=folders[depth];
+        folders[depth]=download_directory;
+        struct disk_item created={0};
+        referenced=validate_new_name(name,NULL)==DISK_OK&&publish_file(name,&download,&created);
+        if (referenced) {
+            okay=flush_disk();
+            if (!okay&&unlink_entry(&created)&&flush_disk()) referenced=false;
+        }
+        folders[depth]=saved;
+        disk_refresh();
+    }
+    if (!referenced&&download.first) {
+        release_chain(download.first);
+        (void)flush_disk();
+    }
+    download_directory=0;
+    return okay;
+}
+void disk_restore_packages(void) {
+    if (exfat) {
+        struct exfat_node folder,node;
+        if (!exfat_place(PACKAGE_PLACE,false,&folder)) return;
+        uint64_t offset=0;
+        char name[64];
+        while (exfat_entry(&folder,&offset,&node,name)) {
+            if (node.directory||node.length>SIZE_MAX||file_kind(name)!=FILE_DEB) continue;
+            uint8_t *buffer=disk_file_buffer(name,(size_t)node.length);
+            if (!buffer||!exfat_read(&node,0,buffer,(size_t)node.length)) continue;
+            const struct file deb={name,buffer,(size_t)node.length};
+            package_restore(&deb);
+        }
+        return;
+    }
+    unsigned cluster=place_cluster(PACKAGE_PLACE,false);
+    if (!cluster) return;
+    unsigned saved=folders[depth];
+    folders[depth]=cluster;
+    disk_refresh();
+    for (unsigned i=0;i<disk_count;++i) {
+        if (file_kind(items[i].name)!=FILE_DEB) continue;
+        const struct file *file=disk_open_file(i);
+        if (file) package_restore(file);
+    }
+    folders[depth]=saved;
+    disk_refresh();
+}
+bool disk_save_package(const struct file *deb) {
+    if (!deb) return false;
+    if (exfat) {
+        struct exfat_node dir;
+        char name[64];
+        strcopy(name,deb->name,sizeof(name));
+        return exfat_place(PACKAGE_PLACE,true,&dir)&&exfat_unique_name(&dir,name)&&
+               exfat_store(&dir,name,deb->data,deb->size,false);
+    }
+    unsigned cluster=place_cluster(PACKAGE_PLACE,true);
+    if (!cluster) return false;
+    unsigned saved=folders[depth];
+    folders[depth]=cluster;
+    disk_refresh();
+    const char *name=deb->name;
+    char alternate[]="package-000.deb";
+    for (unsigned i=0;i<1000&&find_disk_item(name)<disk_count;++i) {
+        alternate[8]=(char)('0'+i/100);
+        alternate[9]=(char)('0'+i/10%10);
+        alternate[10]=(char)('0'+i%10);
+        name=alternate;
+    }
+    bool okay=write_win_file(name,deb->data,deb->size,false);
+    folders[depth]=saved;
+    disk_refresh();
+    return okay;
 }
 static bool windows_path_piece(const char **path,char out[64]) {
     size_t n=0;
@@ -764,6 +1656,27 @@ static bool winapps_relative(const char *path,char file[64],bool directory) {
 }
 bool disk_winapps_save(const char *path,const uint8_t *data,size_t bytes,bool directory,bool replace) {
     if (!mounted||!*path||bytes>65536) return false;
+    if (exfat) {
+        if ((path[0]=='C'||path[0]=='c')&&path[1]==':'&&(path[2]=='\\'||path[2]=='/')) path+=3;
+        struct exfat_node folder,next;
+        char name[64];
+        if (!windows_path_piece(&path,name)||!exfat_folder(&exfat_folders[0],"Winapps",true,&folder)) return false;
+        if (equal_filename(name,"Winapps")) {
+            if (!*path) return directory&&flush_disk();
+            ++path;
+            if (!windows_path_piece(&path,name)) return false;
+        }
+        while (*path) {
+            if (!exfat_folder(&folder,name,true,&next)) return false;
+            folder=next;
+            ++path;
+            if (!windows_path_piece(&path,name)) return false;
+        }
+        bool saved=directory?exfat_folder(&folder,name,true,&next)&&flush_disk():
+                             exfat_store(&folder,name,data,bytes,replace);
+        disk_refresh();
+        return saved;
+    }
     unsigned previous_depth=depth, previous_folders[sizeof(folders)/sizeof(*folders)];
     char previous_names[sizeof(folder_names)];
     memcpy(previous_folders,folders,sizeof(folders));
@@ -783,4 +1696,26 @@ bool disk_winapps_save(const char *path,const uint8_t *data,size_t bytes,bool di
     memcpy(folder_names,previous_names,sizeof(folder_names));
     disk_refresh();
     return okay;
+}
+
+bool disk_start_pins(void *pins,size_t bytes,bool save) {
+    if (!mounted||!exfat) return false;
+    struct exfat_node folder,node;
+    if (!exfat_folder(exfat_root(),"BasicOS",save,&folder)) return false;
+    if (save) return exfat_store(&folder,"Start.bin",pins,bytes,true);
+    return exfat_find(&folder,"Start.bin",&node)&&!node.directory&&node.length==bytes&&exfat_read(&node,0,pins,bytes);
+}
+int disk_locate_app(const char *path) {
+    if (!disk_visit(DISK_APPS)) return -1;
+    for (;;) {
+        unsigned n=0;
+        while (path[n]&&path[n]!='/') ++n;
+        if (!n||n>=64) return -1;
+        unsigned i=0;
+        while (i<disk_count&&(strlen(items[i].name)!=n||memcmp(path,items[i].name,n))) ++i;
+        if (i==disk_count) return -1;
+        if (!path[n]) return disk_is_directory(i)?-1:(int)i;
+        if (!disk_enter(i)) return -1;
+        path+=n+1;
+    }
 }

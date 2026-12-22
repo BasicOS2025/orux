@@ -29,6 +29,25 @@ void option_from_code(bool keyboard,const char *code) {
 const char *option_code(bool keyboard) {
     return keyboard?key_options[keyboard_index].code:language_options[language_index].code;
 }
+/* Winlator LocaleHelper maps the UI language to a regional locale.
+ * Keep its en-US, pt-BR and ru-RU choices for Windows guests. */
+uint32_t windows_locale_id(unsigned index) {
+    static const uint16_t ids[]={0x041f,0x0409,0x0407,0x0c0a,0x040c,0x0410,0x0416,
+                                 0x0413,0x0415,0x0418,0x0419,0x0422,0x0408};
+    _Static_assert(sizeof(ids)/sizeof(*ids)==sizeof(language_options)/sizeof(*language_options),
+                   "Each UI language needs a Windows locale ID");
+    return index<option_count(false)?ids[index]:0;
+}
+const char *windows_locale_name(unsigned index,bool neutral) {
+    static const char *const regional[]={
+        "tr-TR","en-US","de-DE","es-ES","fr-FR","it-IT","pt-BR",
+        "nl-NL","pl-PL","ro-RO","ru-RU","uk-UA","el-GR"
+    };
+    _Static_assert(sizeof(regional)/sizeof(*regional)==sizeof(language_options)/sizeof(*language_options),
+                   "Each UI language needs a Windows locale");
+    if (index>=option_count(false)) return NULL;
+    return neutral?language_options[index].code:regional[index];
+}
 uint16_t keyboard_symbol(unsigned scan,bool shift,bool altgr) {
     if (scan>=96) return 0;
     unsigned level=(shift?1u:0u)+(altgr?2u:0u);

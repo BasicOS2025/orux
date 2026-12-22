@@ -7,7 +7,8 @@ from pathlib import Path
 is_64 = sys.argv[1] == "64"
 mode = sys.argv[3] if len(sys.argv) > 3 else "console"
 install_demo = mode == "setup"
-use_winapi = mode == "winapi"
+mines = mode == "mines"
+use_winapi = mode == "winapi" or mines
 if install_demo and is_64:
     raise ValueError("The setup fixture uses the Win32 calling convention")
 base, text_rva, imports_rva = (0x140000000 if use_winapi and is_64 else 0x400000), 0x1000, 0x2000
@@ -20,6 +21,9 @@ if use_winapi or install_demo:
     idata[144:157] = b"KERNEL32.dll\0"
     functions = ((b"CreateDirectoryA", b"CreateFileA", b"WriteFile", b"CloseHandle", b"ExitProcess")
                  if install_demo else (b"GetStdHandle", b"WriteFile", b"ExitProcess"))
+    if mines:
+        if is_64: raise ValueError("Mines uses Win32")
+        functions = (b"GetStdHandle", b"WriteFile", b"ReadFile", b"ExitProcess")
     for i, function in enumerate(functions):
         hint = 176 + i * 24
         for table in (64, 104):
@@ -114,6 +118,11 @@ if install_demo:
     text.extend(bytes((-len(text)) % 512))
     if len(text) > 4096:
         raise ValueError("Installer body overlaps the import table")
+
+if mines:
+    text = bytearray(Path(sys.argv[4]).read_bytes())
+    if not 0 < len(text) <= 4096: raise ValueError("Invalid game code size")
+    text.extend(bytes(-len(text) % 512))
 
 dos = bytearray(128)
 dos[:2] = b"MZ"

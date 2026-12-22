@@ -1,6 +1,9 @@
 CC := gcc
 CXX := g++
 LD := ld
+RUSTC ?= /workspace/.cargo/bin/rustc
+RUSTUP_HOME ?= /workspace/.rustup
+CARGO_HOME ?= /workspace/.cargo
 PYTHON ?= python3
 GRUB_MKRESCUE ?= grub-mkrescue
 GRUB_FILE ?= grub-file
@@ -10,11 +13,11 @@ QEMU ?= qemu-system-x86_64
 CFLAGS := -std=gnu11 -ffreestanding -fno-pie -fno-pic -fno-stack-protector -fno-asynchronous-unwind-tables -mno-sse -mno-mmx -msoft-float -O2 -Wall -Wextra -Werror -Isrc -Isrc/compat -Ibuild/res
 ARCH32 := -m32 -march=i386
 ARCH64 := -m64 -mno-red-zone
-SRC := kernel disk open locale ui hardware usb e1000 security package exec rng virtio-rng-linux net xz/xz_crc32 xz/xz_crc64 xz/xz_dec_lzma2 xz/xz_dec_stream
+SRC := kernel media/view png/puff png/frame disk drives exfat ntfs ahci nvme open locale ui hardware usb e1000 security package exec compat/wine_string compat/win_security compat/win_token compat/win_service compat/win_sync compat/win_version compat/win_nls compat/win_codepage compat/win_calendar compat/win_pipe compat/win_file compat/win_map compat/win_iocp compat/win_job compat/win_attr rng virtio-rng-linux net xz/xz_crc32 xz/xz_crc64 xz/xz_dec_lzma2 xz/xz_dec_stream
 OBJ32 := $(addprefix build/32/,$(addsuffix .o,$(SRC))) build/32/boot.o
-OBJ64 := $(addprefix build/64/,$(addsuffix .o,$(SRC))) build/64/boot.o
-RESOURCES := small.glyph bold.glyph mono.glyph title.glyph glyphs.map coast.rgb
-BOOT := orux32.elf orux64.elf hello32.deb hello64.deb hello32.exe hello64.exe setup.exe cpp32.elf cpp64.elf start.html orxan.html start-en.html orxan-en.html
+OBJ64 := $(addprefix build/64/,$(addsuffix .o,$(SRC))) build/64/lxqt_panel.o build/64/boot.o
+RESOURCES := small.glyph bold.glyph mono.glyph title.glyph glyphs.map coast.rgb wine-sort.nls.xz
+BOOT := orux32.elf orux64.elf hello32.deb hello64.deb hello32.exe hello64.exe mines.exe setup.exe cpp32.elf cpp64.elf start.html orxan.html start-en.html orxan-en.html
 
 .PHONY: all kernels verify iso run run32 run-installed clean
 all: iso
@@ -33,10 +36,13 @@ build/res/stamp: tools/assets.py $(wildcard assets/coast.jpg src/*.c src/*.inc) 
 	$(PYTHON) tools/assets.py build/res
 	touch $@
 
-build/32/assets.o: build/res/stamp | build/32
+build/res/wine-sort.nls.xz: assets/wine-sort.nls.xz | build/res
+	cp $< $@
+
+build/32/assets.o: build/res/stamp build/res/wine-sort.nls.xz | build/32
 	cd build/res && $(LD) -r -m elf_i386 -b binary $(RESOURCES) -o ../32/assets.o
 
-build/64/assets.o: build/res/stamp | build/64
+build/64/assets.o: build/res/stamp build/res/wine-sort.nls.xz | build/64
 	cd build/res && $(LD) -r -m elf_x86_64 -b binary $(RESOURCES) -o ../64/assets.o
 
 build/32/%.o: src/%.c | build/32
@@ -46,6 +52,10 @@ build/32/%.o: src/%.c | build/32
 build/64/%.o: src/%.c | build/64
 	mkdir -p $(@D)
 	$(CC) $(CFLAGS) $(ARCH64) -MMD -MP -c $< -o $@
+
+build/64/lxqt_panel.o: src/lxqt_panel.rs assets/lxqt-panel.conf | build/64
+	RUSTUP_HOME=$(RUSTUP_HOME) CARGO_HOME=$(CARGO_HOME) $(RUSTC) --crate-name basicos_lxqt --crate-type lib --emit=obj --edition=2021 \
+		--target x86_64-unknown-none -C opt-level=z -C panic=abort $< -o $@
 
 build/32/boot.o: src/boot.S | build/32
 	$(CC) $(ARCH32) -c $< -o $@
@@ -96,11 +106,11 @@ verify: kernels
 	$(GRUB_FILE) --is-x86-multiboot2 build/boot/orux32.elf
 	$(GRUB_FILE) --is-x86-multiboot2 build/boot/orux64.elf
 
-build/disk-tools/stamp: $(addprefix build/boot/,$(BOOT)) assets/grub-disk.cfg tools/disk-tools.sh
+build/disk-tools/stamp: $(addprefix build/boot/,$(BOOT)) assets/grub-disk.cfg assets/fonts.conf tools/disk-tools.sh
 	$(DISK_RUNNER) sh tools/disk-tools.sh build/disk-tools
 	touch $@
 
-build/boot/install.img: build/disk-tools/stamp tools/disk-image.py | build/boot
+build/boot/install.img: build/disk-tools/stamp tools/disk-image.py tools/exfat-upcase.h | build/boot
 	$(PYTHON) tools/disk-image.py build/disk-tools $@
 
 build/BasicOS.iso: build/boot/orux32.elf build/boot/orux64.elf build/boot/install.img assets/grub.cfg $(XKB_LICENSE)
@@ -111,7 +121,7 @@ build/BasicOS.iso: build/boot/orux32.elf build/boot/orux64.elf build/boot/instal
 	$(GRUB_MKRESCUE) -o $@ build/installer-iso
 
 build/basicos-drive.img: | build/boot
-	truncate -s 64M $@
+	truncate -s 1G $@
 
 run: iso build/basicos-drive.img
 	$(QEMU) -m 64 -boot order=c,once=d -drive file=build/basicos-drive.img,format=raw,if=ide -cdrom build/BasicOS.iso -serial stdio -nic user,model=rtl8139 -device virtio-rng-pci,disable-modern=on
@@ -126,3 +136,9 @@ clean:
 	rm -rf build
 
 -include $(OBJ32:.o=.d) $(OBJ64:.o=.d)
+
+
+build/boot/mines.exe: tools/mines.c tools/mines.ld tools/sample_pe.py | build/boot
+	$(CC) $(CFLAGS) $(ARCH32) -Os -fno-builtin -c tools/mines.c -o build/mines.o
+	$(LD) -m elf_i386 -T tools/mines.ld --oformat binary build/mines.o -o build/mines.bin
+	$(PYTHON) tools/sample_pe.py 32 $@ mines build/mines.bin

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-#include "os.h"
+#include "storage.h"
 #include <cpuid.h>
 
 static bool bga, boot_display, wifi_controller, bluetooth_controller;
@@ -10,6 +10,40 @@ uint32_t pci_find_class(uint32_t class_code,uint32_t mask) {
         if (((pci_read(device,8)>>8)&mask)==class_code) return device;
     }
     return UINT32_MAX;
+}
+#ifdef __x86_64__
+extern uint64_t pml4[512];
+static uint64_t mmio_tables[8][512] __attribute__((aligned(4096)));
+static unsigned tables_used;
+
+static uint64_t *page_table(uint64_t *parent,unsigned index) {
+    uint64_t entry=parent[index];
+    if (entry&1) return entry&0x80?NULL:(void *)(uintptr_t)(entry&0x000ffffffffff000ull);
+    if (tables_used==sizeof(mmio_tables)/sizeof(*mmio_tables)) return NULL;
+    uint64_t *table=mmio_tables[tables_used++];
+    parent[index]=(uintptr_t)table|3;
+    return table;
+}
+static bool map_mmio_page(uint64_t address) {
+    uint64_t *directory=page_table(pml4,(unsigned)(address>>39)&511);
+    if (!directory) return false;
+    uint64_t *table=page_table(directory,(unsigned)(address>>30)&511);
+    if (!table) return false;
+    unsigned index=(unsigned)(address>>21)&511;
+    table[index]=address|0x9b; /* Present, writable, uncached 2 MiB page. */
+    __asm__ volatile("invlpg (%0)" :: "r"((uintptr_t)address) : "memory");
+    return true;
+}
+#endif
+void *hardware_mmio(uint64_t address,unsigned span) {
+    if (!span||address<0x100000u||address>UINTPTR_MAX-(span-1)) return NULL;
+#ifdef __x86_64__
+    uint64_t end=address+span-1;
+    if (end>=0x800000000000ull) return NULL;
+    for (uint64_t page=address&~0x1fffffull;page<=end;page+=0x200000)
+        if (page>=0x100000000ull&&!map_mmio_page(page)) return NULL;
+#endif
+    return (void *)(uintptr_t)address;
 }
 static uint16_t dispi_read(uint16_t reg) { outw(0x1ce,reg); return inw(0x1cf); }
 static void dispi_write(uint16_t reg,uint16_t value) { outw(0x1ce,reg); outw(0x1cf,value); }

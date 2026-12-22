@@ -2,8 +2,6 @@
 #include "os.h"
 #include "xz/xz_config.h"
 
-static uint8_t payloads[2*1024*1024];
-static size_t payloads_used;
 static union {
     max_align_t alignment;
     uint8_t data[65536];
@@ -19,7 +17,7 @@ void *xz_alloc(size_t size) {
 }
 void xz_free(void *ptr) { (void)ptr; }
 
-static size_t unxz(const uint8_t *src,size_t length,uint8_t *out,size_t capacity) {
+size_t unxz(const uint8_t *src,size_t length,uint8_t *out,size_t capacity) {
     heap_used=0;
     xz_crc32_init(); xz_crc64_init();
     struct xz_dec *decoder=xz_dec_init(XZ_SINGLE,0);
@@ -30,9 +28,12 @@ static size_t unxz(const uint8_t *src,size_t length,uint8_t *out,size_t capacity
     return status==XZ_STREAM_END&&io.in_pos==length ? io.out_pos : 0;
 }
 
-#define MAX_INSTALLED 24
-static struct file installed[MAX_INSTALLED];
-static unsigned installed_count;
+struct package_files {
+    struct package_files *next;
+    size_t count;
+    struct file entries[];
+};
+static struct package_files *packages;
 
 static bool parse_size(const uint8_t *text,unsigned length,unsigned base,size_t *value) {
     *value=0;
@@ -69,7 +70,7 @@ static const uint8_t *deb_payload(const struct file *deb,size_t *length,bool *co
     }
     return NULL;
 }
-static bool package_entries(const uint8_t *tar,size_t size,unsigned *count) {
+static bool package_entries(const uint8_t *tar,size_t size,size_t *count,struct file *entries) {
     for (size_t pos=0;size-pos>=512;) {
         const uint8_t *entry=tar+pos;
         if (!entry[0]) return true;
@@ -77,13 +78,19 @@ static bool package_entries(const uint8_t *tar,size_t size,unsigned *count) {
         if (entry[99]||!parse_size(entry+124,12,8,&length)||length>size-pos-512) return false;
         const char *name=(const char *)entry;
         if (starts(name,"./")) name+=2;
-        if (starts(name,"usr/bin/") && (entry[156]=='0'||!entry[156])) {
-            name+=8;
+        bool opt=starts(name,"opt/");
+        unsigned prefix=starts(name,"usr/bin/")?8:starts(name,"bin/")?4:
+            starts(name,"usr/sbin/")?9:starts(name,"sbin/")?5:starts(name,"usr/local/bin/")?14:0;
+        if ((opt||prefix)&&(entry[156]=='0'||!entry[156])) {
+            name+=prefix;
             if (!*name||eq(name,".")||eq(name,"..")) return false;
-            for (const char *p=name;*p;++p) if (*p=='/') return false;
-            if (*count>=MAX_INSTALLED) return false;
-            for (unsigned j=0;j<*count;++j) if (eq(installed[j].name,name)) return false;
-            installed[(*count)++]=(struct file){name,entry+512,length};
+            for (const char *p=name;*p;++p) if (!opt&&*p=='/') return false;
+            if (entries) {
+                if (installed_find(name)) return false;
+                for (size_t j=0;j<*count;++j) if (eq(entries[j].name,name)) return false;
+                entries[*count]=(struct file){name,entry+512,length};
+            }
+            ++*count;
         }
         size_t pad=(-length)&511;
         if (pad>size-pos-512-length) return false;
@@ -92,36 +99,85 @@ static bool package_entries(const uint8_t *tar,size_t size,unsigned *count) {
     return false;
 }
 const struct file *installed_find(const char *name) {
-    for (unsigned i=0;i<installed_count;++i) if (eq(installed[i].name,name)) return &installed[i];
+    if (starts(name,"/opt/")) ++name;
+    else if (starts(name,"/usr/bin/")) name+=9;
+    else if (starts(name,"/bin/")) name+=5;
+    else if (starts(name,"/sbin/")) name+=6;
+    else if (starts(name,"/usr/sbin/")) name+=10;
+    else if (starts(name,"/usr/local/bin/")) name+=15;
+    for (struct package_files *p=packages;p;p=p->next)
+        for (size_t i=0;i<p->count;++i) if (eq(p->entries[i].name,name)) return &p->entries[i];
     return NULL;
 }
 void package_list(void) {
-    for (unsigned i=0;i<installed_count;++i) {
-        print("usr/bin/"); print(installed[i].name); print("\n");
+    for (struct package_files *p=packages;p;p=p->next)
+        for (size_t i=0;i<p->count;++i) {
+            print(starts(p->entries[i].name,"opt/")?"/":"usr/bin/"); print(p->entries[i].name); print("\n");
+        }
+}
+static bool load_package(const struct file *deb,bool report) {
+    size_t length=0,available;
+    bool compressed=false;
+    const uint8_t *data=deb_payload(deb,&length,&compressed);
+    if (!data) return false;
+    uint8_t *base=package_workspace(&available);
+    size_t input=deb->data==base?deb->size:0;
+    if (!base||input>available) return false;
+    uint8_t *scratch=base+input;
+    size_t room=available-input;
+    const uint8_t *tar=data;
+    if (compressed) {
+        length=unxz(data,length,scratch,room);
+        tar=scratch;
     }
+    size_t count=0;
+    if (!length||length>room||!package_entries(tar,length,&count,NULL)) return false;
+    if (!count) {
+        if (report) print(tr("Arşiv okundu. usr/bin veya opt altında kurulabilir normal dosya yok.\n",
+                             "Archive read. No installable regular files under usr/bin or opt.\n"));
+        return false;
+    }
+    if (count>(room-length)/sizeof(struct file)) return false;
+    size_t entries=count*sizeof(struct file);
+    if (room-length-entries<sizeof(struct package_files)) return false;
+    size_t start=(available-length-entries-sizeof(struct package_files))&~(size_t)(_Alignof(max_align_t)-1);
+    if (start<input) return false;
+    struct package_files *p=(void *)(base+start);
+    uint8_t *stored=(uint8_t *)(p->entries+count);
+    memmove(stored,tar,length);
+    count=0;
+    if (!package_entries(stored,length,&count,p->entries)) return false;
+    if (report) for (size_t i=0;i<count;++i) {
+        if (starts(p->entries[i].name,"opt/")&&!disk_install_opt(&p->entries[i])) {
+            print(tr("Diske yazılamadı: /","Could not write: /")); print(p->entries[i].name); print("\n");
+            return false;
+        }
+    }
+    p->count=count;
+    p->next=packages;
+    packages=p;
+    package_commit_space(start);
+    return true;
+}
+void package_restore(const struct file *deb) {
+    (void)load_package(deb,false);
 }
 void package_install(const struct file *deb) {
     if (!security_authorized()) { print(tr("Paket kurmak için sudo gerekli.\n","Use sudo to install packages.\n")); return; }
-    if (!deb) { print(tr("Paket bulunamadi.\n","Package not found.\n")); return; }
-    if (eq(deb->name,"hello.deb") && installed_find("hello")) {
+    if (!deb) { print(tr("Paket bulunamadı.\n","Package not found.\n")); return; }
+    if (eq(deb->name,"hello.deb")&&installed_find("hello")) {
         print(tr("hello 1.0 zaten kurulu.\n","hello 1.0 is already installed.\n")); return;
     }
-    size_t size=0;
-    bool compressed=false;
-    const uint8_t *tar=deb_payload(deb,&size,&compressed);
-    if (tar) {
-        uint8_t *out=payloads+payloads_used;
-        size_t remaining=sizeof(payloads)-payloads_used;
-        if (compressed) size=unxz(tar,size,out,remaining);
-        else if (size<=remaining) memcpy(out,tar,size);
-        else size=0;
-        tar=size?out:NULL;
+    if (!load_package(deb,true)) {
+        print(tr("Paket açılamadı. data.tar veya data.tar.xz içinde usr/bin veya opt bekleniyor.\n",
+                 "Cannot open package. Expected usr/bin or opt in data.tar or data.tar.xz.\n"));
+        return;
     }
-    unsigned count=installed_count;
-    if (!tar||!package_entries(tar,size,&count)||count==installed_count) {
-        print(tr("Paket acilamadi. data.tar veya data.tar.xz icinde usr/bin bekleniyor.\n","Cannot open package. Expected usr/bin in data.tar or data.tar.xz.\n")); return;
-    }
-    installed_count=count;
-    payloads_used+=size;
-    print(deb->name); print(tr(" RAM'e kuruldu.\n"," installed for this session.\n"));
+    char name[64];
+    strcopy(name,deb->name,sizeof(name));
+    const struct file archive={name,deb->data,deb->size};
+    bool saved=disk_save_package(&archive);
+    print(name);
+    print(saved?tr(" kuruldu ve diske kaydedildi.\n"," installed and saved to disk.\n"):
+                tr(" RAM'e kuruldu. Diske kaydedilemedi.\n"," installed for this session. Could not save to disk.\n"));
 }

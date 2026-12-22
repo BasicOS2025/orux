@@ -1,11 +1,46 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "os.h"
+#include "media/view.h"
+#include "drives.h"
+#include "guest_disk.h"
+
+struct lxqt_panel_config { uint32_t plugins; uint16_t thickness; uint8_t edge, valid; };
+extern bool basicos_lxqt_defaults(struct lxqt_panel_config *);
+enum { LXQT_MAIN_MENU=1u<<0, LXQT_QUICK_LAUNCH=1u<<1, LXQT_TASKBAR=1u<<2,
+       LXQT_STATUS_NOTIFIER=1u<<3, LXQT_WORLD_CLOCK=1u<<4, LXQT_SHOW_DESKTOP=1u<<5 };
+static struct lxqt_panel_config lxqt_panel;
+static bool lxqt_panel_ready;
+static bool lxqt_has(uint32_t plugin) {
+#if defined(__x86_64__)
+    if (!lxqt_panel_ready) {
+        lxqt_panel_ready=basicos_lxqt_defaults(&lxqt_panel);
+        if (!lxqt_panel_ready) lxqt_panel=(struct lxqt_panel_config){
+            LXQT_MAIN_MENU|LXQT_QUICK_LAUNCH|LXQT_TASKBAR|LXQT_STATUS_NOTIFIER|LXQT_WORLD_CLOCK|LXQT_SHOW_DESKTOP,36,0,1};
+    }
+#else
+    if (!lxqt_panel_ready) {
+        lxqt_panel=(struct lxqt_panel_config){
+            LXQT_MAIN_MENU|LXQT_QUICK_LAUNCH|LXQT_TASKBAR|LXQT_STATUS_NOTIFIER|LXQT_WORLD_CLOCK|LXQT_SHOW_DESKTOP,36,0,1};
+        lxqt_panel_ready=true;
+    }
+#endif
+    return (lxqt_panel.plugins&plugin)!=0;
+}
 
 enum { WIDTH=1024, HEIGHT=768, ROWS=22, COLUMNS=82 };
 enum { INK=0xe5f1f3, MUTED=0xa7c0c7, ACCENT=0x9ee3cf, DARK=0x1c343e, SECONDARY=0x4d656d };
 enum preference { DARK_WINDOWS=1, PLAIN_WALLPAPER=2, SHOW_CALENDAR=4, SHOW_MEMORY=8, CLOCK_24H=16, OPEN_COMPAT_ON_CLICK=32 };
 enum { DEFAULT_PREFERENCES=SHOW_CALENDAR|SHOW_MEMORY|CLOCK_24H|OPEN_COMPAT_ON_CLICK };
 static unsigned preferences=DEFAULT_PREFERENCES;
+static bool preferences_error;
+static void save_preferences(unsigned next) {
+    if (next==preferences) return;
+    struct system_config config=*system_config();
+    config.flags|=CONFIG_UI;
+    config.preferences=(uint8_t)next;
+    preferences_error=!config_store(&config);
+    if (!preferences_error) preferences=next;
+}
 struct window_colors {
     uint32_t body, bar, rule, ink, subtle, hover, control, input, knob;
 };
@@ -33,7 +68,10 @@ static unsigned index_row,index_col;
 static int mouse_x=732, mouse_y=499;
 static bool mouse_down, dirty=true, pointer_visible;
 static char address[192]="basicos:start", page[32768];
+enum { HISTORY_ROWS=10 };
+static char web_history[HISTORY_ROWS][sizeof(address)], web_notice[144];
 static unsigned web_line;
+static bool show_history;
 static bool page_heading, compatibility_capture;
 static char compat_log[2048], compat_name[64];
 static size_t compat_length;
@@ -150,7 +188,7 @@ static const char *type_label(enum file_kind type) {
     return tr("Dosya","File");
 }
 
-enum { BAR_H=30, DOCK_X=307, DOCK_Y=682, DOCK_W=410, DOCK_H=68, DOCK_STEP=74,
+enum { BAR_H=30, DOCK_Y=682, DOCK_H=68, DOCK_STEP=74, DOCK_W=490+DOCK_STEP, DOCK_X=(WIDTH-DOCK_W)/2, DOCK_APPS=DOCK_X+20+DOCK_STEP,
        FILE_TOP=221, FILE_STEP=38 };
 struct area { int x,y,w,h; };
 static const struct area bar_network={812,2,69,25};
@@ -172,9 +210,10 @@ static struct area window_area(void) {
     return expanded[current] ? (struct area){22,46,980,622} : (struct area){105,62,814,596};
 }
 static struct area dock_item(enum app app) {
-    return (struct area){DOCK_X+20+(app-1)*DOCK_STEP,DOCK_Y+6,DOCK_STEP,57};
+    return (struct area){DOCK_APPS+(app-1)*DOCK_STEP,DOCK_Y+6,DOCK_STEP,57};
 }
 static struct area control(struct area window,int item) {
+    if (current==FILES) return (struct area){window.x+16+(item==2?0:item+1)*23,window.y+17,18,18};
     return (struct area){window.x+window.w-135+item*42,window.y+7,36,30};
 }
 static struct area file_row(struct area window,unsigned i) {
@@ -242,11 +281,13 @@ static unsigned rtc(unsigned reg) {
 static unsigned rtc_number(unsigned value,bool binary) {
     return binary?value:(value>>4)*10+(value&15);
 }
-static bool read_clock(void) {
+static int64_t clock_adjust;
+static bool sample_clock(uint64_t *epoch) {
     if (rtc(0x0a)&0x80) return false;
+    unsigned second=rtc(0);
     unsigned status=rtc(0x0b), minute=rtc(2), hour=rtc(4);
     unsigned day=rtc(7), month=rtc(8), year=rtc(9);
-    if ((rtc(0x0a)&0x80)||rtc(2)!=minute) return false;
+    if ((rtc(0x0a)&0x80)||rtc(0)!=second) return false;
     bool binary=status&4;
     unsigned hours=rtc_number(hour&0x7f,binary);
     if (!(status&2)) hours=hours%12+((hour&0x80)?12:0);
@@ -254,14 +295,74 @@ static bool read_clock(void) {
     unsigned days=rtc_number(day,binary);
     if (minutes>=60||hours>=24||months<1||months>12||days<1||days>31) return false;
     unsigned years=2000+rtc_number(year,binary);
+    static const unsigned before[]={0,31,59,90,120,151,181,212,243,273,304,334};
+    if (years>2099||rtc_number(second,binary)>=60) return false;
+    unsigned total=10957+(years-2000)*365+(years-1997)/4+
+                   before[months-1]+(months>2&&years%4==0)+days-1;
+    int64_t now=(int64_t)total*86400+hours*3600+minutes*60+rtc_number(second,binary)+clock_adjust;
+    if (epoch) { *epoch=now; return true; }
+    uint32_t local=(uint32_t)(now+system_config()->utc_quarters*900);
+    hours=local/3600%24;
+    minutes=local/60%60;
+    days=local/86400;
+    years=1970;
+    while (days>=365u+(years%4==0)) {
+        days-=365u+(years%4==0);
+        ++years;
+    }
+    months=12;
+    while (months>1&&days<before[months-1]+(months>2&&years%4==0)) --months;
+    days=days+1-before[months-1]-(months>2&&years%4==0);
     bool changed=clock.minute!=minutes||clock.hour!=hours||clock.day!=days||
                  clock.month!=months||clock.year!=years;
     clock.minute=minutes; clock.hour=hours; clock.day=days; clock.month=months;
     clock.year=years;
     return changed;
 }
+static bool read_clock(void) { return sample_clock(NULL); }
+bool rtc_epoch(uint64_t *epoch) { return sample_clock(epoch); }
 static void two_digits(char *out,unsigned value) {
     out[0]=(char)('0'+value/10%10); out[1]=(char)('0'+value%10);
+}
+static void clock_label(char label[16]) {
+    int q=system_config()->utc_quarters;
+    strcopy(label,"00:00 UTC+00:00",16);
+    if (q<0) { label[9]='-'; q=-q; }
+    two_digits(label,clock.hour); two_digits(label+3,clock.minute);
+    two_digits(label+10,q/4); two_digits(label+13,q%4*15);
+}
+void clock_command(const char *arg) {
+    if (eq(arg,"sync")||eq(arg,"boot")) {
+        uint32_t seconds;
+        uint64_t now;
+        bool ntp=network_time(&seconds);
+        bool ok=(ntp||gateway_time(&seconds))&&rtc_epoch(&now);
+        if (ok) clock_adjust+=(int64_t)seconds-(int64_t)now;
+        if (eq(arg,"boot")) { if (ok) { read_clock(); dirty=true; } return; }
+        print(!ok?"NTP unavailable\n":ntp?"time.windows.com OK\n":"NTP unavailable, QEMU host UTC OK\n");
+    } else if (*arg) {
+        int offset=0;
+        if (!eq(arg,"UTC")) {
+            if (strlen(arg)!=9||!starts(arg,"UTC")||(arg[3]!='+'&&arg[3]!='-')||arg[6]!=':') goto bad;
+            for (unsigned i=4;i<9;++i) if (i!=6&&(arg[i]<'0'||arg[i]>'9')) goto bad;
+            int m=(arg[7]-'0')*10+arg[8]-'0';
+            if (m>=60||m%15) goto bad;
+            offset=((arg[4]-'0')*10+arg[5]-'0')*4+m/15;
+            if (arg[3]=='-') offset=-offset;
+            if (offset< -48||offset>56) goto bad;
+        }
+        struct system_config copy=*system_config();
+        copy.utc_quarters=(int8_t)offset;
+        if (!config_store(&copy)) { print("Clock setting not saved\n"); return; }
+    }
+    read_clock(); dirty=true;
+    char label[16];
+    clock_label(label);
+    print(label); print("\n");
+
+    return;
+bad:
+    print("time sync | time UTC | time UTC+03:00\n");
 }
 static const char *menu_name(enum menu menu) {
     if (menu==MENU_APPS) return current==DESKTOP?"BasicOS":app_name(current);
@@ -293,8 +394,10 @@ static void menu_bar(void) {
         if (menu==MENU_SYSTEM) brand(heading.x+8,7,0x245867);
         else centered(heading,6,menu_name(menu),menu==MENU_APPS?bold:small,DARK);
     }
-    if (hovered(bar_network)) rounded(bar_network,5,0xb9ced2,255);
-    centered(bar_network,6,tr("Ağ","Network"),small,DARK);
+    if (lxqt_has(LXQT_STATUS_NOTIFIER)) {
+        if (hovered(bar_network)) rounded(bar_network,5,0xb9ced2,255);
+        centered(bar_network,6,tr("Ağ","Network"),small,DARK);
+    }
     char time[9]="--:--";
     if (clock.day) {
         unsigned hour=clock.hour;
@@ -305,10 +408,10 @@ static void menu_bar(void) {
         two_digits(time,hour);
         two_digits(time+3,clock.minute);
     }
-    int start=WIDTH-20-text_width(time,mono);
-    paint_text(start-20-text_width(arch_name(),small),6,arch_name(),small,SECONDARY);
-    box(start-10,7,1,14,0x8da3a9,175);
-    paint_text(start,6,time,mono,DARK);
+    if (lxqt_has(LXQT_WORLD_CLOCK)) {
+        int start=WIDTH-20-text_width(time,mono);
+        paint_text(start,6,time,mono,DARK);
+    }
 }
 enum menu_action { MENU_ABOUT=COMPAT+1, MENU_THEME, MENU_WALLPAPER, MENU_HIDE, MENU_RESIZE, MENU_CLOSE, MENU_GUIDE, MENU_LOCK };
 struct menu_item { const char *label, *hint; unsigned action; bool separator; };
@@ -399,30 +502,112 @@ static void widgets(void) {
         paint_text(system.x+79+text_width(value,small),system.y+105,"MiB",small,MUTED);
     }
 }
+static struct area trash_item(void) {
+    return (struct area){DOCK_X+DOCK_W-81,DOCK_Y+5,70,58};
+}
+static void dock_icon(int x,int y,enum app app) {
+    static const uint32_t colors[]={0,0x20232c,0xf8fbff,0x289afa,0xbac4d0,0x7951e8};
+    rounded((struct area){x,y+3,48,48},12,0x081227,90);
+    surface((struct area){x,y,48,48},12,colors[app],255);
+    rounded((struct area){x+3,y+2,42,20},10,0xffffff,31);
+    if (app==FILES) {
+        rounded((struct area){x+23,y+1,24,46},10,0xe0f5ff,255);
+        box(x+23,y+1,11,46,0xe0f5ff,255);
+        for (int i=0;i<2;i++) box(x+12+22*i,y+12,2,6,0x112b52,255);
+        line(x+24,y+4,-4,21,0x112b52);
+        box(x+20,y+25,7,1,0x112b52,255);
+        line(x+26,y+25,1,19,0x112b52);
+        for(int i=-15;i<=15;i++) box(x+24+i,y+35-i*i/38,1,2,0x112b52,255);
+    } else if (app==BROWSER) {
+        rounded((struct area){x+3,y+3,42,42},21,0x0987ef,255);
+        for(int i=-18;i<=18;i+=3) {
+            int j=19;
+            while(i*i+j*j>361) --j;
+            for(int d=-1;d<=1;d+=2) box(x+24+i,y+24+d*j,1,2,0xedffff,235);
+        }
+        for(int i=-13;i<=13;i++) {
+            int w=(13-(i<0?-i:i))/3;
+            box(x+24+i-w,y+24-i,2*w+1,1,i>0?0xff413e:0xffffff,255);
+        }
+    } else if (app==SETTINGS) {
+        for(int i=0;i<4;i++) {
+            int r=20-i*4;
+            rounded((struct area){x+24-r,y+24-r,2*r,2*r},r,i%2?0xcdd3db:0x4e5868,255);
+        }
+        for(int i=0;i<8;i++) {
+            static const int dx[]={0,11,16,11,0,-11,-16,-11};
+            rounded((struct area){x+22+dx[i],y+22+dx[(i+2)%8],5,5},2,0x4e5868,255);
+        }
+        rounded((struct area){x+19,y+19,10,10},5,0x495468,255);
+    } else if(app==TERMINAL) {
+        for(int i=0;i<3;i++) {
+            line(x+10+i,y+12,9,9,0xffffff);
+            line(x+19+i,y+21,-9,9,0xffffff);
+        }
+        box(x+23,y+30,14,3,0xffffff,255);
+    } else {
+        for(int i=0;i<4;i++) rounded((struct area){x+9+16*(i%2),y+9+16*(i/2),14,14},3,0xffffff,255-i*28);
+    }
+}
 static void dock(void) {
-    static const uint32_t colors[]={0,0x344754,0x347984,0x557c93,0x775840,0x5c667c};
-    rounded((struct area){DOCK_X,DOCK_Y+5,DOCK_W,DOCK_H},22,0x051317,105);
-    surface((struct area){DOCK_X,DOCK_Y,DOCK_W,DOCK_H},22,0x283c43,197);
-    for (enum app app=TERMINAL;app<=COMPAT;++app) {
-        struct area item=dock_item(app);
+    if (!lxqt_has(LXQT_QUICK_LAUNCH|LXQT_TASKBAR|LXQT_SHOW_DESKTOP)) return;
+    rounded((struct area){DOCK_X,DOCK_Y+4,DOCK_W,DOCK_H},21,0x051322,92);
+    rounded((struct area){DOCK_X,DOCK_Y,DOCK_W,DOCK_H},21,0xffffff,155);
+    rounded((struct area){DOCK_X+1,DOCK_Y+1,DOCK_W-2,DOCK_H-2},20,0x405069,125);
+    box(DOCK_X+DOCK_W-87,DOCK_Y+11,1,46,0x142030,100);
+    for(int i=TERMINAL;i<=COMPAT+1;i++) {
+        bool trash=i==COMPAT+1;
+        struct area item=trash?trash_item():dock_item(i);
         bool over=hovered(item);
-        int x=item.x+(item.w-43)/2, y=item.y+(over?0:3);
-        surface((struct area){x,y,43,43},12,colors[app],255);
-        symbol(x+7,y+7,app,0xf2f7f6);
-        if (current==app)
-            rounded((struct area){item.x+(item.w-12)/2,DOCK_Y+58,12,3},1,0xb2e3dd,255);
-        if (over) {
-            int width=text_width(app_name(app),small)+22;
-            struct area tip={item.x+(item.w-width)/2,DOCK_Y-35,width,27};
-            rounded(tip,7,0x142c35,245);
-            centered(tip,tip.y+5,app_name(app),small,INK);
+        int x=item.x+(item.w-48)/2,y=item.y+(over?-4:2);
+        if (trash) {
+            for(int j=0;j<36;j++) {
+                int inset=j/10;
+                box(x+6+inset,y+9+j,36-2*inset,1,0xeaf2fa,220);
+                for(int k=-2;k<=2;k++) box(x+23+k*(6-inset/2),y+9+j,2,1,0x657890,96);
+            }
+            rounded((struct area){x+9,y+42,30,5},2,0xc3cedb,255);
+            rounded((struct area){x+3,y+4,42,9},4,0xffffff,255);
+            rounded((struct area){x+6,y+6,36,5},2,0x78899e,255);
+        } else {
+            dock_icon(x,y,i);
+            if ((int)current==i) rounded((struct area){x+22,DOCK_Y+59,5,5},2,0x182232,255);
+        }
+        if(over) {
+            const char *name=trash?tr("Çöp Kutusu","Trash"):app_name(i);
+            int width=text_width(name,small)+22;
+            struct area tip={item.x+(item.w-width)/2,DOCK_Y-39,width,27};
+            rounded(tip,8,0x142c35,245);
+            centered(tip,tip.y+5,name,small,INK);
         }
     }
+}
+static uint32_t guest_pixels[800*600];
+static bool guest_visible;
+void ui_guest_frame(const uint8_t *pixels,unsigned w,unsigned h,unsigned channels,unsigned stride) {
+    for (unsigned y=0;y<600;y++)
+        for (unsigned x=0;x<800;x++) {
+            const uint8_t *rgb=pixels+(y*h/600)*stride+(x*w/800)*channels;
+            guest_pixels[y*800+x]=(rgb[0]<<16)|(rgb[1]<<8)|rgb[2];
+        }
+    dirty=guest_visible=true;
+    ui_draw();
 }
 static void chrome(struct area window) {
     const struct window_colors *colors=theme();
     rounded((struct area){window.x+3,window.y+6,window.w,window.h},17,0x080f15,116);
     surface(window,17,colors->body,255);
+    if (current==FILES&&!guest_visible) {
+        rounded((struct area){window.x+1,window.y+1,197,window.h-2},16,colors->bar,255);
+        box(window.x+176,window.y+1,22,window.h-2,colors->bar,255);
+        box(window.x+197,window.y+1,1,window.h-2,colors->rule,255);
+        for (int i=0;i<3;i++) {
+            struct area r=control(window,i);
+            rounded((struct area){r.x+2,r.y+2,14,14},7,i==2?0xff6059:i?0x28c840:0xffbd44,255);
+            if (hovered(r)) box(r.x+5,r.y+8,8,2,0x514344,200);
+        }
+        return;
+    }
     rounded((struct area){window.x+1,window.y+1,window.w-2,48},16,colors->bar,255);
     box(window.x+1,window.y+31,window.w-2,18,colors->bar,255);
     box(window.x+1,window.y+48,window.w-2,1,colors->rule,255);
@@ -431,7 +616,7 @@ static void chrome(struct area window) {
         box(window.x+1,window.y+49,window.w-2,16,0x142833,255);
         box(window.x+1,window.y+42,window.w-2,6,colors->bar,255);
     }
-    centered(window,window.y+15,app_name(current),small,colors->ink);
+    centered(window,window.y+15,guest_visible?"Google Chrome":app_name(current),small,colors->ink);
     for (int i=0;i<3;++i) {
         struct area r=control(window,i);
         bool over=hovered(r);
@@ -447,12 +632,20 @@ static void chrome(struct area window) {
         }
     }
 }
-static struct area browser_action(struct area window,int item) {
-    if (item==0) return (struct area){window.x+20,window.y+62,60,33};
-    if (item==1) return (struct area){window.x+88,window.y+62,window.w-171,33};
-    return (struct area){window.x+window.w-75,window.y+62,55,33};
+static void visit_files(enum disk_place place);
+enum browser_control { WEB_HOME, WEB_ADDRESS, WEB_GO, WEB_HISTORY, WEB_DOWNLOAD, WEB_DOWNLOADS };
+static struct area browser_action(struct area window,unsigned item) {
+    if (item==WEB_HOME) return (struct area){window.x+20,window.y+62,75,33};
+    if (item==WEB_ADDRESS) return (struct area){window.x+103,window.y+62,window.w-186,33};
+    if (item==WEB_GO) return (struct area){window.x+window.w-75,window.y+62,55,33};
+    static const int left[]={20,139,230}, widths[]={111,83,122};
+    unsigned tool=item-WEB_HISTORY;
+    return (struct area){window.x+left[tool],window.y+106,widths[tool],32};
 }
-enum { WEB_ROWS=21, WEB_ROW_BYTES=512 };
+static struct area history_row(struct area window,unsigned row) {
+    return (struct area){window.x+20,window.y+158+(int)row*34,window.w-40,32};
+}
+enum { WEB_ROWS=19, WEB_ROW_BYTES=512 };
 static const char *browser_row(const char *start,char *out,int width) {
     const char *end=start;
     int used=0;
@@ -472,7 +665,7 @@ static const char *browser_row(const char *start,char *out,int width) {
 }
 static void web_view(struct area window) {
     const struct window_colors *colors=theme();
-    struct area home=browser_action(window,0), url=browser_action(window,1), go=browser_action(window,2);
+    struct area home=browser_action(window,WEB_HOME), url=browser_action(window,WEB_ADDRESS), go=browser_action(window,WEB_GO);
     rounded(home,7,hovered(home)?colors->hover:colors->bar,255);
     centered(home,home.y+7,tr("Başlangıç","Home"),small,colors->ink);
     rounded(url,7,colors->rule,255);
@@ -481,9 +674,32 @@ static void web_view(struct area window) {
     paint_text(url.x+12,url.y+7,address+(address_len>columns?address_len-columns:0),mono,colors->ink);
     rounded(go,7,hovered(go)?0x396c78:0x275461,255);
     centered(go,go.y+7,tr("Git","Go"),small,INK);
-    box(window.x+20,window.y+108,window.w-40,1,colors->rule,255);
+    const char *const tools[]={tr("Geçmiş","History"),tr("İndir","Download"),tr("İndirilenler","Downloads")};
+    for (unsigned i=0;i<3;++i) {
+        struct area button=browser_action(window,WEB_HISTORY+i);
+        rounded(button,7,hovered(button)||(i==0&&show_history)?colors->hover:colors->bar,255);
+        centered(button,button.y+7,tools[i],small,colors->ink);
+    }
+    if (*web_notice) {
+        char visible[WEB_ROW_BYTES];
+        (void)browser_row(web_notice,visible,window.w-395);
+        paint_text(window.x+367,window.y+113,visible,small,colors->subtle);
+    }
+    box(window.x+20,window.y+148,window.w-40,1,colors->rule,255);
+    if (show_history) {
+        if (!web_history[0][0]) paint_text(window.x+34,window.y+171,
+            tr("Henüz ziyaret edilen adres yok.","No visited addresses yet."),small,colors->subtle);
+        for (unsigned i=0;i<HISTORY_ROWS&&web_history[i][0];++i) {
+            struct area item=history_row(window,i);
+            if (hovered(item)) rounded(item,7,colors->hover,255);
+            char label[WEB_ROW_BYTES];
+            (void)browser_row(web_history[i],label,item.w-28);
+            paint_text(item.x+14,item.y+7,label,small,colors->ink);
+        }
+        return;
+    }
     unsigned row=0, shown=0;
-    int y=window.y+129;
+    int y=window.y+166;
     char line[WEB_ROW_BYTES];
     for (const char *rest=page; *rest&&shown<WEB_ROWS; ++row) {
         rest=browser_row(rest,line,window.w-68);
@@ -500,19 +716,17 @@ static enum manager_dialog file_dialog;
 static int selected_file=-1;
 static bool examples, replace_name;
 static char edit_name[64], file_status[112];
+static char desktop_names[6][64];
+static unsigned desktop_count;
+static void manager_open(unsigned index);
 
 static struct area manager_button(struct area window,unsigned action) {
-    static const int widths[]={50,116,105,81,86,53,76};
-    int offset=24;
-    for (unsigned i=0;i<action;++i) offset+=widths[i]+6;
-    return (struct area){window.x+offset,window.y+115,widths[action],34};
+    if (action==FM_BACK) return (struct area){window.x+210,window.y+12,32,32};
+    if (action==FM_NEW) return (struct area){window.x+window.w-256,window.y+12,36,32};
+    if (action==FM_OPEN) return (struct area){window.x+window.w-112,window.y+window.h-88,88,32};
+    return (struct area){window.x+window.w-364,window.y+59+36*((int)action-2),198,32};
 }
-static struct area source_button(struct area window) {
-    return (struct area){window.x+window.w-160,window.y+76,136,32};
-}
-static struct area files_network_button(struct area window) {
-    return (struct area){window.x+window.w-266,window.y+76,96,32};
-}
+static struct area file_move_button(struct area w) { return (struct area){w.x+w.w-364,w.y+203,198,32}; }
 static struct area file_modal(struct area window) {
     return (struct area){window.x+(window.w-450)/2,window.y+170,450,202};
 }
@@ -525,14 +739,18 @@ static const struct file *manager_file(unsigned index) {
 }
 static bool requires_explicit_open(const struct file *file) {
     enum file_kind kind=file_kind(file->name);
-    return !(preferences&OPEN_COMPAT_ON_CLICK)&&(kind==FILE_EXE||kind==FILE_DEB);
+    return !(preferences&OPEN_COMPAT_ON_CLICK)&&kind==FILE_EXE;
+}
+static bool selected_regular(void) {
+    return !examples&&selected_file>=0&&disk_file_at((unsigned)selected_file)&&
+           !disk_is_directory((unsigned)selected_file);
 }
 static bool manager_can(enum manager_action action) {
     if (action==FM_OPEN) return selected_file>=0&&manager_file((unsigned)selected_file);
     if (action==FM_BACK) return !examples&&disk_can_go_up();
     if (examples||!disk_available()) return false;
-    if (action==FM_NEW) return true;
-    if (action==FM_PASTE) return disk_has_clipboard();
+    if (action==FM_NEW) return !disk_in_trash();
+    if (action==FM_PASTE) return !disk_in_trash()&&disk_has_clipboard();
     return selected_file>=0&&disk_file_at((unsigned)selected_file)&&
            (action!=FM_COPY||!disk_is_directory((unsigned)selected_file));
 }
@@ -540,62 +758,330 @@ static void list_button(struct area button,const char *text,bool active,const st
     rounded(button,7,active&&hovered(button)?colors->hover:colors->bar,255);
     centered(button,button.y+7,text,small,active?colors->ink:colors->subtle);
 }
-static void file_view(struct area window) {
-    const struct window_colors *colors=theme();
-    paint_text(window.x+24,window.y+66,tr("Dosyalar","Files"),title,colors->ink);
-    list_button(files_network_button(window),tr("Ağ","Network"),true,colors);
-    struct area source=source_button(window);
-    list_button(source,examples?tr("Diskteki dosyalar","Disk files"):tr("Örnekler","Samples"),true,colors);
-    const char *const actions[]={tr("Geri","Up"),tr("Yeni klasör","New folder"),tr("Adlandır","Rename"),
-                                 tr("Kopyala","Copy"),tr("Yapıştır","Paste"),tr("Sil","Delete"),tr("Aç","Open")};
-    for (unsigned i=0;i<FM_ACTIONS;++i)
-        list_button(manager_button(window,i),actions[i],manager_can((enum manager_action)i),colors);
-    const char *path=examples?tr("Sistem örnekleri","System samples"):disk_available()?disk_directory_name():"/apps";
-    paint_text(window.x+26,window.y+158,path,bold,colors->subtle);
-    paint_text(window.x+66,window.y+194,tr("Dosya adı","File name"),small,colors->subtle);
-    paint_text(window.x+window.w-226,window.y+194,tr("Tür","Type"),small,colors->subtle);
-    for (unsigned i=0;i<FILE_ROWS;++i) {
-        unsigned index=i+files_offset;
-        const struct file *file=manager_file(index);
-        if (!file) break;
-        struct area row=file_row(window,i);
-        bool selected=selected_file==(int)index;
-        if (hovered(row)||selected) rounded(row,7,colors->hover,255);
-        box(row.x,row.y,row.w,1,colors->rule,255);
-        if (!examples) {
-            rounded((struct area){row.x+13,row.y+13,16,16},4,selected?0x347984:colors->rule,255);
-            if (selected) box(row.x+17,row.y+20,8,2,INK,255);
+enum { PIN_COUNT=8, START_ROWS=COMPAT+PIN_COUNT };
+static char pins[PIN_COUNT][GUEST_PATH_MAX];
+static const char *pin_name(unsigned i) {
+    const char *name=pins[i];
+    for (const char *p=name;*p;p++) if (*p=='/') name=p+1;
+    return name;
+}
+static struct area pin_button(struct area w) {
+    return (struct area){w.x+w.w-344,w.y+w.h-88,212,32};
+}
+static bool pin_path(char path[GUEST_PATH_MAX]) {
+    if (examples||selected_file<0||disk_in_trash()||disk_is_directory(selected_file)) return false;
+    const struct file *file=disk_file_at(selected_file);
+    if (!file||!disk_guest_cwd(path,GUEST_PATH_MAX)) return false;
+    enum file_kind k=file_kind(file->name);
+    if (k!=FILE_EXE&&k!=FILE_DEB) return false;
+    size_t n=strlen(path);
+    if (n+strlen(file->name)+2>GUEST_PATH_MAX) return false;
+    if (n) path[n++]='/';
+    strcopy(path+n,file->name,GUEST_PATH_MAX-n);
+    return true;
+}
+static int pin_find(const char *path) {
+    for (int i=0;i<PIN_COUNT;i++) if (eq(path,pins[i])) return i;
+    return -1;
+}
+static void pin_change(int i,const char *path) {
+    if (i<0) { file_message(tr("Başlat dolu. Bir sabitlemeyi kaldırın.","Start is full. Unpin an item first.")); return; }
+    char previous[GUEST_PATH_MAX];
+    strcopy(previous,pins[i],sizeof(previous));
+    strcopy(pins[i],path,sizeof(pins[i]));
+    if (!disk_start_pins(pins,sizeof(pins),true)) {
+        strcopy(pins[i],previous,sizeof(previous));
+        file_message(tr("Başlat kaydedilemedi.","Could not save Start."));
+    } else file_message(*path?tr("Başlat'a sabitlendi.","Pinned to Start."):tr("Sabitleme kaldırıldı.","Unpinned."));
+    dirty=true;
+}
+static void pin_toggle(void) {
+    char path[GUEST_PATH_MAX];
+    if (!pin_path(path)) return;
+    int i=pin_find(path);
+    if (i<0) pin_change(pin_find(""),path);
+    else pin_change(i,"");
+}
+enum file_panel { LOCAL_FILES, DEVICES, EXTERNAL_FILES, VIEWER, TEXT_EDITOR };
+static enum file_panel panel,viewer_origin;
+static unsigned drive_offset,edit_index,edit_size,edit_pos;
+static char ntfs_text[65],viewer_name[64];
+
+static struct area panel_back(struct area w) { return (struct area){w.x+24,w.y+72,106,32}; }
+static struct area panel_action(struct area w) { return (struct area){w.x+w.w-208,w.y+72,180,32}; }
+static void panel_leave(void) {
+    if (panel==VIEWER) { media_close(); panel=viewer_origin; }
+    else if (panel==TEXT_EDITOR) panel=EXTERNAL_FILES;
+    else {
+        if (panel==DEVICES) panel=LOCAL_FILES;
+        else if (!drive_up()) panel=DEVICES;
+        drive_offset=0;
+    }
+    file_status[0]=0; dirty=true;
+}
+static void open_media(const char *name,unsigned index,uint64_t size,bool external) {
+    strcopy(viewer_name,name,sizeof(viewer_name));
+    if (size<=SIZE_MAX&&media_open(external?drive_read:disk_read_at,index,(size_t)size)) {
+        viewer_origin=panel; panel=VIEWER;
+    } else file_message(tr("Medya açılamadı. JPEG, PNG, BMP veya MJPEG AVI seçin.",
+                            "Cannot open media. Choose JPEG, PNG, BMP or MJPEG AVI."));
+    dirty=true;
+}
+static void panel_select(unsigned index) {
+    file_status[0]=0; dirty=true;
+    if (panel==DEVICES) {
+        if (index>=disk_target_count()) return;
+        if (drive_open(index)) { panel=EXTERNAL_FILES; drive_offset=0; }
+        else file_message(tr("Okunabilir exFAT veya NTFS bölümü bulunamadı.","No readable exFAT or NTFS partition found."));
+        return;
+    }
+    const struct drive_item *item=drive_at(index);
+    if (!item) return;
+    if (item->directory) {
+        if (drive_enter(index)) drive_offset=0;
+    } else if (media_type(item->name)) open_media(item->name,index,item->length,true);
+    else if (eq(drive_type(),"NTFS")&&item->length&&item->length<=64&&drive_read(index,0,ntfs_text,item->length)) {
+        for (unsigned i=0;i<item->length;i++)
+            if (ntfs_text[i]<32||ntfs_text[i]>126) { file_message(tr("Metin dosyası değil.","Not plain text.")); return; }
+        edit_index=index; edit_size=item->length; edit_pos=0;
+        ntfs_text[edit_size]=0; panel=TEXT_EDITOR;
+        strcopy(viewer_name,item->name,sizeof(viewer_name));
+    } else file_message(tr("Bu dosya için önizleme yok.","No preview for this file."));
+}
+static void panel_command(void) {
+    if (panel==VIEWER) media_toggle();
+    if (panel==TEXT_EDITOR) {
+        bool saved=drive_replace(edit_index,ntfs_text,edit_size);
+        if (saved) panel=EXTERNAL_FILES;
+        file_message(saved?tr("Değişiklikler kaydedildi.","Changes saved."):tr("Yazma başarısız.","Write failed."));
+    }
+    dirty=true;
+}
+static void panel_draw(struct area window,const struct window_colors *colors) {
+    int x=window.x,y=window.y;
+    list_button(panel_back(window),tr("Geri","Back"),true,colors);
+    const char *name=panel==DEVICES?tr("Diskler","Drives"):panel==EXTERNAL_FILES?drive_type():viewer_name;
+    char title_text[48]; strcopy(title_text,name,sizeof(title_text));
+    paint_text(x+155,y+80,title_text,small,colors->ink);
+    if (panel==VIEWER) {
+        if (media_video()) list_button(panel_action(window),tr("Oynat / Duraklat","Play / Pause"),true,colors);
+        box(x+16,y+117,window.w-32,window.h-134,0x101319,255);
+        media_draw(canvas+(y+117)*WIDTH+x+16,WIDTH,window.w-32,window.h-134);
+        return;
+    }
+    if (panel==TEXT_EDITOR) {
+        list_button(panel_action(window),tr("Üzerine yaz","Overwrite"),true,colors);
+        paint_text(x+28,y+153,tr("NTFS · Sabit uzunlukta metin. Kaydetmek için Üzerine yaz düğmesine basın.",
+                                  "NTFS · Fixed-length text. Click Overwrite to save."),small,colors->ink);
+        paint_text(x+29,y+205,ntfs_text,mono,colors->ink);
+        box(x+29+9*edit_pos,y+225,9,2,colors->ink,255);
+    } else {
+        paint_text(x+34,y+184,panel==DEVICES?tr("Aygıt","Device"):tr("Ad","Name"),small,colors->subtle);
+        paint_text(x+window.w-226,y+184,panel==DEVICES?tr("Bağlantı","Bus"):tr("Tür","Type"),small,colors->subtle);
+        for (unsigned i=0;i<FILE_ROWS;++i) {
+            unsigned index=drive_offset+i;
+            struct area row=file_row(window,i);
+            const char *label,*kind;
+            if (panel==DEVICES) {
+                const struct block_device *dev=disk_device(index);
+                if (!dev) break;
+                label=dev->model; kind=dev->bus;
+                char num[12]; integer(num,index+1);
+                paint_text(row.x+9,row.y+10,num,mono,colors->ink);
+                integer(num,dev->sectors>>11);
+                paint_text(row.x+440,row.y+10,num,mono,colors->subtle);
+                paint_text(row.x+513,row.y+10,"MiB",small,colors->subtle);
+            } else {
+                const struct drive_item *item=drive_at(index);
+                if (!item) break;
+                label=item->name;
+                kind=item->directory?tr("Klasör","Folder"):media_type(label);
+                if (!kind) kind=tr("Dosya","File");
+            }
+            if (hovered(row)) rounded(row,7,colors->hover,180);
+            char short_name[40]; strcopy(short_name,label,sizeof(short_name));
+            paint_text(row.x+40,row.y+10,short_name,small,colors->ink);
+            paint_text(x+window.w-226,row.y+10,kind,small,colors->ink);
         }
-        char label[64];
-        strcopy(label,file->name,sizeof(label));
-        while (text_width(label,small)>window.w-300) {
-            size_t len=strlen(label);
-            do { --len; } while (len&&((uint8_t)label[len]&0xc0)==0x80);
+    }
+    paint_text(x+28,y+window.h-42,file_status,small,colors->subtle);
+}
+static void input_box(struct area,const char *,const char *,bool,bool,const struct window_colors *);
+static bool finder_grid,finder_search,finder_more;
+static char finder_query[32];
+static bool contains_query(const char *,const char *);
+static void edit_text(char *,size_t,char);
+static struct area side_item(struct area w,int i) {
+    return (struct area){w.x+10,w.y+91+i*37+(i>=5?51:0),178,33};
+}
+static struct area finder_tool(struct area w,unsigned i) {
+    return (struct area){w.x+w.w-336+40*(int)i,w.y+12,i==4?155:36,32};
+}
+static struct area finder_entry(struct area w,unsigned i) {
+    int width=(w.w-222)/4;
+    if (finder_grid) return (struct area){w.x+210+(int)(i%4)*width,w.y+77+(int)(i/4)*152,width-3,140};
+    return (struct area){w.x+209,w.y+98+(int)i*42,w.w-220,40};
+}
+static unsigned finder_index(unsigned row) {
+    if (!*finder_query) return files_offset+row;
+    unsigned matches=0;
+    for (unsigned i=0;manager_file(i);i++)
+        if (contains_query(manager_file(i)->name,finder_query)&&matches++==row+files_offset) return i;
+    return UINT32_MAX;
+}
+static void finder_icon(int x,int y,int scale,bool folder,const char *name) {
+    uint32_t tint=media_type(name)?0xf3903d:file_kind(name)==FILE_EXE?0x488bdc:
+                  file_kind(name)==FILE_DEB?0xc95676:0x97a6b5;
+    if (folder) {
+        rounded((struct area){x,y,10*scale,8*scale},2*scale,0x2398ec,255);
+        rounded((struct area){x,y+3*scale,24*scale,15*scale},2*scale,0x349ef0,255);
+        rounded((struct area){x,y+5*scale,24*scale,14*scale},2*scale,0x63c8ff,255);
+        box(x+2*scale,y+5*scale,20*scale,1,0xc5efff,255);
+    } else {
+        rounded((struct area){x+4*scale,y-scale,16*scale,21*scale},2*scale,0xb8c0ca,255);
+        rounded((struct area){x+4*scale+1,y-scale+1,16*scale-2,21*scale-2},2*scale,0xffffff,255);
+        for (int i=0;i<3;i++) box(x+7*scale,y+(4+3*i)*scale,10*scale,scale,0xc9d0d9,255);
+        rounded((struct area){x+3*scale,y+12*scale,18*scale,6*scale},scale,tint,255);
+    }
+}
+static void finder_side(struct area w,const struct window_colors *c) {
+    const char *labels[]={tr("Uygulamalar","Applications"),tr("Masaüstü","Desktop"),tr("İndirilenler","Downloads"),
+        tr("Örnekler","Samples"),tr("Çöp Kutusu","Trash"),tr("Diskler","Drives"),tr("Ağ","Network")};
+    paint_text(w.x+21,w.y+63,tr("Favoriler","Favorites"),small,c->subtle);
+    paint_text(w.x+21,w.y+298,tr("Konumlar","Locations"),small,c->subtle);
+    for (int i=0;i<7;i++) {
+        struct area r=side_item(w,i);
+        const char *path=disk_directory_name();
+        bool active=panel==LOCAL_FILES&&(examples?i==3:(i==0&&eq(path,"apps"))||
+            (i==1&&eq(path,"Desktop"))||(i==2&&eq(path,"Downloads"))||(i==4&&disk_in_trash()));
+        if (active||hovered(r)) rounded(r,7,0x7296bd,active?66:33);
+        int x=r.x+11,y=r.y+8;
+        uint32_t blue=0x1387ee;
+        if (!i) {
+            for (int j=0;j<4;j++) rounded((struct area){x+9*(j%2),y+9*(j/2),7,7},2,blue,255);
+        } else if (i==2) {
+            box(x+8,y,2,12,blue,255);
+            for (int j=0;j<6;j++) { box(x+3+j,y+6+j,2,2,blue,255); box(x+13-j,y+6+j,2,2,blue,255); }
+            box(x+1,y+15,16,2,blue,255);
+        } else if (i==4) {
+            box(x+2,y+2,15,2,blue,255); box(x+6,y,6,2,blue,255);
+            for (int j=0;j<3;j++) box(x+4+j*5,y+5,2,11,blue,255);
+            box(x+4,y+16,12,1,blue,255);
+        } else if (i==3) finder_icon(x-3,y,1,true,"");
+        else {
+            rounded((struct area){x,y+1,18,14},3,blue,255);
+            box(x+2,y+3,14,9,c->bar,255);
+            if (i==1) box(x+5,y+16,8,2,blue,255);
+            if (i==5) box(x+12,y+8,3,2,blue,255);
+            if (i==6) box(x+8,y,2,16,blue,255);
+        }
+        paint_text(r.x+40,r.y+7,labels[i],small,c->ink);
+    }
+    for (unsigned i=0;i<disk_target_count()&&i<4;i++) {
+        struct area r=side_item(w,7+i);
+        if (hovered(r)) rounded(r,7,c->hover,255);
+        const struct block_device *device=disk_device(i);
+        char num[12]; integer(num,i+1);
+        paint_text(r.x+12,r.y+7,num,mono,c->subtle);
+        paint_text(r.x+40,r.y+7,device->bus,small,c->ink);
+    }
+}
+static void finder_draw(struct area w,const struct window_colors *c) {
+    finder_side(w,c);
+    int x=w.x+212,y=w.y;
+    struct area up=manager_button(w,FM_BACK);
+    if (hovered(up)) rounded(up,7,c->hover,255);
+    for (int j=0;j<=7;j++) {
+        uint32_t ink=manager_can(FM_BACK)?c->ink:c->subtle;
+        box(up.x+10+j,y+27-j,2,2,ink,255); box(up.x+10+j,y+27+j,2,2,ink,255);
+    }
+    const char *path=examples?tr("Örnekler","Samples"):disk_directory_name();
+    if (eq(path,"apps")) path=tr("Uygulamalar","Applications");
+    char heading[20]; strcopy(heading,path,sizeof(heading));
+    paint_text(x+39,y+19,heading,bold,c->ink);
+    for (int i=0;i<4;i++) {
+        struct area r=finder_tool(w,i);
+        if (hovered(r)||(i==0&&finder_grid)||(i==1&&!finder_grid)||(i==3&&finder_more)) rounded(r,6,c->hover,255);
+        if (!i) for (int j=0;j<4;j++) rounded((struct area){r.x+10+9*(j%2),r.y+8+9*(j/2),7,7},2,c->ink,255);
+        if (i==1) for (int j=0;j<3;j++) {
+            box(r.x+8,r.y+9+j*6,3,2,c->ink,255); box(r.x+14,r.y+9+j*6,14,2,c->ink,255);
+        }
+        if (i==2) { box(r.x+17,r.y+8,2,16,c->ink,255); box(r.x+10,r.y+15,16,2,c->ink,255); }
+        if (i==3) for (int j=0;j<3;j++) rounded((struct area){r.x+8+j*8,r.y+14,4,4},2,c->ink,255);
+    }
+    input_box(finder_tool(w,4),tr("Ara","Search"),finder_query,finder_search,false,c);
+    box(w.x+198,y+56,w.w-199,1,c->rule,255);
+    if (!finder_grid) {
+        paint_text(x+14,y+67,tr("Ad","Name"),small,c->subtle);
+        paint_text(w.x+w.w-244,y+67,tr("Boyut","Size"),small,c->subtle);
+        paint_text(w.x+w.w-153,y+67,tr("Tür","Kind"),small,c->subtle);
+    }
+    unsigned count=0;
+    for (unsigned i=0;manager_file(i);i++) if (contains_query(manager_file(i)->name,finder_query)) ++count;
+    for (unsigned i=0;i<FILE_ROWS&&i+files_offset<count;i++) {
+        unsigned index=finder_index(i);
+        const struct file *file=manager_file(index);
+        struct area r=finder_entry(w,i);
+        bool folder=!examples&&disk_is_directory(index),chosen=(int)index==selected_file;
+        if (chosen||hovered(r)||(!finder_grid&&i%2))
+            rounded(r,7,chosen?0x1674df:hovered(r)?c->hover:c->bar,chosen||hovered(r)?255:125);
+        char label[64]; strcopy(label,file->name,sizeof(label));
+        int max=finder_grid?r.w-14:r.w-293;
+        while (*label&&text_width(label,small)>max) {
+            unsigned len=strlen(label)-1;
+            while (len&&((uint8_t)label[len]&192)==128) --len;
             label[len]=0;
         }
-        paint_text(row.x+41,row.y+12,label,small,colors->ink);
-        const char *type=!examples&&disk_is_directory(index)?tr("Klasör","Folder"):type_label(file_kind(file->name));
-        paint_text(window.x+window.w-226,row.y+12,type,small,colors->subtle);
+        uint32_t ink=chosen?0xffffff:c->ink;
+        if (finder_grid) {
+            finder_icon(r.x+r.w/2-36,r.y+18,3,folder,file->name);
+            centered(r,r.y+91,label,small,ink);
+        } else {
+            finder_icon(r.x+12,r.y+10,1,folder,file->name);
+            paint_text(r.x+47,r.y+10,label,small,ink);
+            char size[12]; integer(size,file->size/1024);
+            if (!folder) {
+                paint_text(w.x+w.w-244,r.y+10,size,small,ink);
+                paint_text(w.x+w.w-240+text_width(size,small),r.y+10,"KB",small,ink);
+            }
+            const char *kind=folder?tr("Klasör","Folder"):media_type(file->name);
+            if (!kind) kind=file_kind(file->name)==FILE_EXE?"EXE":file_kind(file->name)==FILE_DEB?"DEB":type_label(file_kind(file->name));
+            paint_text(w.x+w.w-153,r.y+10,kind,small,ink);
+        }
     }
-    if (!(examples?sample_file(0):disk_file_at(0)))
-        paint_text(window.x+66,window.y+250,disk_available()?tr("Bu klasör boş.","This folder is empty."):
-                   tr("BasicOS diski bulunamadı.","BasicOS disk not found."),small,colors->subtle);
-    box(window.x+24,window.y+window.h-58,window.w-48,1,colors->rule,255);
-    const char *status=file_status;
-    if (!*status) {
-        if (!(preferences&OPEN_COMPAT_ON_CLICK))
-            status=tr(".exe veya .deb dosyasını seçin, ardından Aç'a tıklayın veya Enter'a basın.",
-                      "Select an .exe or .deb, then click Open or press Enter.");
-        else if (examples) status=tr("Açmak için bir örneğe tıklayın.","Click a sample to open it.");
-        else status=tr("Açmak için ada, seçmek için soldaki kutuya tıklayın.","Click a name to open it, or its box to select it.");
+    if (!count) paint_text(x+35,y+165,tr("Öğe bulunamadı.","No items found."),small,c->subtle);
+    char selected_path[GUEST_PATH_MAX];
+    if (pin_path(selected_path)) list_button(pin_button(w),pin_find(selected_path)<0?
+        tr("Başlat'a sabitle","Pin to Start"):tr("Başlat'tan kaldır","Unpin from Start"),true,c);
+    list_button(manager_button(w,FM_OPEN),tr("Aç","Open"),manager_can(FM_OPEN),c);
+    box(w.x+198,y+w.h-46,w.w-199,1,c->rule,255);
+    char total[12];integer(total,count);
+    paint_text(x+6,y+w.h-33,total,small,c->subtle);
+    paint_text(x+11+text_width(total,small),y+w.h-33,tr("öğe","items"),small,c->subtle);
+    paint_text(x+110,y+w.h-33,file_status,small,c->subtle);
+    if (finder_more) {
+        const char *labels[]={"","",tr("Adlandır","Rename"),tr("Kopyala","Copy"),tr("Yapıştır","Paste"),
+            disk_in_trash()?tr("Sil","Delete"):tr("Çöpe taşı","Move to Trash")};
+        surface((struct area){w.x+w.w-370,w.y+53,210,188},10,c->control,255);
+        for (unsigned i=FM_RENAME;i<=FM_DELETE;i++) list_button(manager_button(w,i),labels[i],manager_can(i),c);
+        list_button(file_move_button(w),disk_in_trash()?tr("Geri yükle","Restore"):tr("Masaüstüne taşı","Move to desktop"),selected_regular(),c);
     }
-    paint_text(window.x+26,window.y+window.h-43,status,small,colors->subtle);
+}
+static void file_view(struct area window) {
+    const struct window_colors *colors=theme();
+    if (panel!=LOCAL_FILES) {
+        box(window.x+1,window.y+50,window.w-2,window.h-70,colors->body,255);
+        panel_draw(window,colors);
+        return;
+    }
+    finder_draw(window,colors);
     if (!file_dialog) return;
     struct area modal=file_modal(window);
     rounded((struct area){window.x+1,window.y+1,window.w-2,window.h-2},16,0x0b242b,108);
     surface(modal,14,colors->body,255);
     const char *label=file_dialog==FM_CREATE_DIALOG?tr("Yeni klasör","New folder"):
-                      file_dialog==FM_RENAME_DIALOG?tr("Yeniden adlandır","Rename"):tr("Silinsin mi?","Delete item?");
+                      file_dialog==FM_RENAME_DIALOG?tr("Yeniden adlandır","Rename"):
+                      tr("Kalıcı olarak silinsin mi?","Permanently delete?");
     paint_text(modal.x+22,modal.y+20,label,title,colors->ink);
     if (file_dialog==FM_DELETE_DIALOG)
         paint_text(modal.x+23,modal.y+80,edit_name,small,colors->ink);
@@ -629,6 +1115,35 @@ static void manager_feedback(enum disk_result result,const char *success) {
     }
     dirty=true;
 }
+static struct area desktop_item(unsigned index) {
+    return (struct area){789,61+(int)index*76,195,66};
+}
+static void desktop_files(void) {
+    for (unsigned i=0;i<desktop_count;++i) {
+        struct area tile=desktop_item(i);
+        if (hovered(tile)) rounded(tile,8,0x223d47,205);
+        rounded((struct area){tile.x+12,tile.y+13,30,39},4,0xf7fbff,255);
+        for(int j=0;j<4;j++) box(tile.x+18,tile.y+23+5*j,18,2,0x8aa8c0,255);
+        char label[64];
+        strcopy(label,desktop_names[i],sizeof(label));
+        for (size_t length=strlen(label);text_width(label,small)>138;) {
+            do { --length; } while (length&&((uint8_t)label[length]&0xc0)==0x80);
+            label[length]=0;
+        }
+        paint_text(tile.x+52,tile.y+24,label,small,INK);
+    }
+}
+static void desktop_click(void) {
+    for (unsigned i=0;i<desktop_count;++i) if (hovered(desktop_item(i))) {
+        visit_files(DISK_DESKTOP);
+        const struct file *file=disk_file_at(i);
+        if (file&&eq(file->name,desktop_names[i])) {
+            if (requires_explicit_open(file)) selected_file=(int)i;
+            else manager_open(i);
+        }
+        return;
+    }
+}
 static void manager_confirm(void) {
     enum disk_result result=DISK_IO;
     const char *success="";
@@ -643,12 +1158,25 @@ static void manager_confirm(void) {
     manager_feedback(result,success);
 }
 static void manager_reset_selection(void) {
+    finder_query[0]=0; finder_search=finder_more=false;
     files_offset=0;
     selected_file=-1;
     file_status[0]=0;
     dirty=true;
 }
-static void manager_open(unsigned index);
+static void visit_files(enum disk_place place) {
+    ui_show(FILES);
+    examples=false;
+    manager_reset_selection();
+    if (!disk_visit(place)) file_message(tr("Klasör açılamadı.","Unable to open folder."));
+}
+static void manager_move(void) {
+    if (!selected_regular()) return;
+    bool restore=disk_in_trash();
+    manager_feedback(disk_move((unsigned)selected_file,restore?DISK_APPS:DISK_DESKTOP),
+                     restore?tr("Dosya apps klasörüne geri yüklendi.","File restored to the apps folder."):
+                             tr("Dosya masaüstüne taşındı.","File moved to the desktop."));
+}
 static void manager_action(enum manager_action action) {
     if (!manager_can(action)) return;
     file_status[0]=0;
@@ -659,6 +1187,9 @@ static void manager_action(enum manager_action action) {
         if (disk_copy((unsigned)selected_file)) file_message(tr("Dosya kopyalandı.","File copied."));
     } else if (action==FM_PASTE) {
         manager_feedback(disk_paste(),tr("Dosya yapıştırıldı.","File pasted."));
+    } else if (action==FM_DELETE&&!disk_in_trash()&&selected_regular()) {
+        manager_feedback(disk_move((unsigned)selected_file,DISK_TRASH),
+                         tr("Dosya Çöp Kutusu’na taşındı.","File moved to Trash."));
     } else if (action==FM_OPEN) {
         manager_open((unsigned)selected_file);
     } else {
@@ -677,11 +1208,35 @@ static void manager_open(unsigned index) {
         else file_message(tr("Klasör açılamadı.","Unable to open folder."));
         return;
     }
-    const struct file *file=examples?sample_file(index):disk_open_file(index);
+    const struct file *file=examples?sample_file(index):disk_file_at(index);
+    if (file&&!examples&&media_type(file->name)) { open_media(file->name,index,file->size,false); return; }
+    if (file&&!examples&&file_kind(file->name)!=FILE_EXE) {
+        if (file_kind(file->name)==FILE_DEB) {
+            file_message(tr("Paket diskten okunuyor…","Reading package from disk…"));
+            dirty=true;
+            ui_draw();
+        }
+        file=disk_open_file(index);
+    }
     if (file) { compat_target(index,examples); open_file(file); }
     else file_message(tr("Dosya açılamadı veya çok büyük.","The file could not be opened or is too large."));
 }
 static void manager_key(char key) {
+    if (panel!=LOCAL_FILES) {
+        if (panel==TEXT_EDITOR&&key>=32&&key<=126) {
+            if (edit_pos<edit_size) ntfs_text[edit_pos++]=key;
+        } else if (panel==TEXT_EDITOR&&key=='\b') { if (edit_pos) --edit_pos; }
+        else if (key=='\b'||key==27) panel_leave();
+        else if (panel==VIEWER&&key==' ') panel_command();
+        else if ((panel==DEVICES||panel==EXTERNAL_FILES)&&key>='1'&&key<='8') panel_select(drive_offset+key-'1');
+        dirty=true; return;
+    }
+    if (finder_search&&!file_dialog) {
+        if (key==27||key=='\n') finder_search=false;
+        else edit_text(finder_query,sizeof(finder_query),key);
+        selected_file=-1; files_offset=0; dirty=true; return;
+    }
+    if (!file_dialog&&key=='d') { panel=DEVICES; drive_offset=0; dirty=true; return; }
     if (file_dialog) {
         size_t len=strlen(edit_name);
         if (key=='\n') manager_confirm();
@@ -702,34 +1257,70 @@ static void manager_key(char key) {
                 }
             }
         }
-    } else if (key==14) manager_action(FM_NEW);
+    } else if (key=='p') pin_toggle();
+    else if (key==14) manager_action(FM_NEW);
     else if (key==18) manager_action(FM_RENAME);
     else if (key==3) manager_action(FM_COPY);
     else if (key==22) manager_action(FM_PASTE);
+    else if (key==4) manager_move();
     else if (key==127) manager_action(FM_DELETE);
     else if (key=='\b') manager_action(FM_BACK);
     else if (key=='\n') manager_action(FM_OPEN);
     dirty=true;
 }
 static void manager_click(struct area window) {
+    if (panel!=LOCAL_FILES) {
+        if (hovered(panel_back(window))) panel_leave();
+        else if (hovered(panel_action(window))) panel_command();
+        else if (panel==DEVICES||panel==EXTERNAL_FILES)
+            for (unsigned i=0;i<FILE_ROWS;i++) if (hovered(file_row(window,i))) panel_select(drive_offset+i);
+        return;
+    }
     if (file_dialog) {
         struct area modal=file_modal(window);
         if (hovered(file_modal_button(modal,true))) manager_confirm();
         else if (hovered(file_modal_button(modal,false))) file_dialog=FM_NO_DIALOG;
         return;
     }
-    if (hovered(files_network_button(window))) { open_network_settings(); return; }
-    if (hovered(source_button(window))) { examples=!examples; manager_reset_selection(); return; }
-    for (unsigned i=0;i<FM_ACTIONS;++i) {
-        if (hovered(manager_button(window,i))) { manager_action((enum manager_action)i); return; }
+    finder_search=false;
+    if (finder_more) {
+        finder_more=false;
+        if (hovered(file_move_button(window))) manager_move();
+        for (unsigned i=FM_RENAME;i<=FM_DELETE;i++)
+            if (hovered(manager_button(window,i))) manager_action(i);
+        return;
+    }
+    for (unsigned i=0;i<7+disk_target_count()&&i<11;i++) if (hovered(side_item(window,i))) {
+        if (!i) visit_files(DISK_APPS);
+        else if (i==1) visit_files(DISK_DESKTOP);
+        else if (i==2) visit_files(DISK_DOWNLOADS);
+        else if (i==3) { examples=true; manager_reset_selection(); }
+        else if (i==4) visit_files(DISK_TRASH);
+        else if (i==6) open_network_settings();
+        else {
+            panel=DEVICES; drive_offset=0; file_status[0]=0;
+            if (i>=7) panel_select(i-7);
+        }
+        return;
+    }
+    if (hovered(pin_button(window))) { pin_toggle(); return; }
+    if (hovered(manager_button(window,FM_BACK))) { manager_action(FM_BACK); return; }
+    if (hovered(manager_button(window,FM_OPEN))) { manager_action(FM_OPEN); return; }
+    for (unsigned i=0;i<5;i++) if (hovered(finder_tool(window,i))) {
+        if (i<2) finder_grid=!i;
+        if (i==2) manager_action(FM_NEW);
+        if (i==3) finder_more=true;
+        if (i==4) finder_search=true;
+        return;
     }
     for (unsigned i=0;i<FILE_ROWS;++i) {
-        unsigned index=i+files_offset;
+        unsigned index=finder_index(i);
+        if (index==UINT32_MAX) break;
         const struct file *file=manager_file(index);
         if (!file) break;
-        struct area row=file_row(window,i);
+        struct area row=finder_entry(window,i);
         if (!hovered(row)) continue;
-        if (!examples&&mouse_x<row.x+36) selected_file=selected_file==(int)index?-1:(int)index;
+        if (!examples&&file_kind(file->name)!=FILE_DEB&&(finder_grid?mouse_y>=row.y+85:mouse_x<row.x+42)) selected_file=selected_file==(int)index?-1:(int)index;
         else if (requires_explicit_open(file)) {
             file_status[0]=0;
             selected_file=(int)index;
@@ -900,6 +1491,11 @@ static void lock_unlock(void) {
 }
 static void lock_view(void) {
     box(0,0,WIDTH,HEIGHT,0x132c36,132);
+    if (clock.day) {
+        char label[16];
+        clock_label(label);
+        centered((struct area){0,165,WIDTH,60},170,label,title,0xffffff);
+    }
     struct area card={300,246,424,325};
     surface(card,18,0xeaf0f0,250);
     brand(502,272,0x2d6874);
@@ -927,18 +1523,16 @@ static void compat_authorize(void) {
         security_grant(true);
         open_file(file);
         security_grant(false);
-    } else strcopy(compat_log,tr("Dosya bulunamadı.","File not found."),sizeof(compat_log));
+    } else file_message(tr("Dosya bulunamadı.","File not found."));
     dirty=true;
 }
 static struct area compat_button(struct area window) {
     return (struct area){window.x+window.w-154,window.y+75,130,34};
 }
-static void compat_view(struct area window) {
+static void package_prompt(struct area window) {
     const struct window_colors *colors=theme();
-    paint_text(window.x+28,window.y+68,tr("Uyumluluk","Compatibility"),title,colors->ink);
-    struct area button=compat_button(window);
-    rounded(button,7,hovered(button)?colors->hover:colors->bar,255);
-    centered(button,button.y+8,tr("Dosyaları aç","Open Files"),small,colors->ink);
+    rounded((struct area){window.x+12,window.y+118,window.w-24,164},12,colors->bar,255);
+    paint_text(window.x+30,window.y+138,compat_name,small,colors->ink);
     if (compat_asking) {
         struct area field={window.x+30,window.y+185,window.w-185,42};
         input_box(field,tr("Sudo parolası","Sudo password"),compat_password,true,true,colors);
@@ -946,6 +1540,13 @@ static void compat_view(struct area window) {
         paint_text(window.x+30,field.y+57,compat_log,small,colors->subtle);
         return;
     }
+ }
+static void compat_view(struct area window) {
+    const struct window_colors *colors=theme();
+    paint_text(window.x+28,window.y+68,tr("Uyumluluk","Compatibility"),title,colors->ink);
+    struct area button=compat_button(window);
+    rounded(button,7,hovered(button)?colors->hover:colors->bar,255);
+    centered(button,button.y+8,tr("Dosyaları aç","Open Files"),small,colors->ink);
     if (!compat_name[0]) {
         paint_text(window.x+29,window.y+130,tr("Dosyalar'dan bir .exe veya .deb seçin.",
                    "Select an .exe or .deb in Files."),small,colors->subtle);
@@ -955,13 +1556,19 @@ static void compat_view(struct area window) {
     box(window.x+29,window.y+165,window.w-58,1,colors->rule,255);
     int y=window.y+185;
     char line[WEB_ROW_BYTES];
-    for (const char *rest=compat_log;*rest&&y<window.y+window.h-28;y+=23) {
+    const char *first=compat_log+compat_length;
+    unsigned lines=0;
+    while (first>compat_log) {
+        if (first[-1]=='\n'&&++lines>15) break;
+        --first;
+    }
+    for (const char *rest=first;*rest&&y<window.y+window.h-28;y+=23) {
         rest=browser_row(rest,line,window.w-68);
         paint_text(window.x+30,y,line,small,colors->ink);
     }
 }
-static const struct area start_button={26,682,123,68};
-static const struct area start_panel={26,345,308,320};
+static const struct area start_button={DOCK_X+20,DOCK_Y+6,DOCK_STEP,57};
+static struct area start_panel={DOCK_X,345,308,320};
 static unsigned start_focus;
 static char start_query[32];
 
@@ -975,13 +1582,25 @@ static bool contains_query(const char *name,const char *query) {
     }
     return false;
 }
-static unsigned start_matches(enum app matches[COMPAT]) {
+static unsigned start_matches(unsigned matches[START_ROWS]) {
     static const char *const keywords[]={"","terminal shell","web browser","files explorer",
                                         "settings preferences ayarlar","compatibility wine exe deb"};
     unsigned count=0;
     for (enum app app=TERMINAL;app<=COMPAT;++app)
         if (contains_query(app_name(app),start_query)||contains_query(keywords[app],start_query)) matches[count++]=app;
+    for (unsigned i=0;i<PIN_COUNT;i++)
+        if (*pins[i]&&contains_query(pin_name(i),start_query)) matches[count++]=COMPAT+1+i;
     return count;
+}
+static void start_launch(unsigned id) {
+    if (id<=COMPAT) { ui_show((enum app)id); return; }
+    unsigned slot=id-COMPAT-1;
+    ui_show(FILES);
+    examples=false;
+    int index=disk_locate_app(pins[slot]);
+    manager_reset_selection();
+    if (index<0) file_message(tr("Dosya taşınmış veya silinmiş.","File moved or deleted."));
+    else manager_open((unsigned)index);
 }
 static struct area start_row(unsigned row) {
     return (struct area){start_panel.x+12,start_panel.y+72+(int)row*34,start_panel.w-24,32};
@@ -991,20 +1610,47 @@ static struct area start_lock_button(void) {
 }
 static void start_surface(void) {
     const struct window_colors *colors=theme();
-    surface(start_button,17,start_open?0x416671:0x283c43,225);
-    brand(start_button.x+16,start_button.y+26,0xb2e3dd);
-    paint_text(start_button.x+45,start_button.y+24,tr("Başlat","Start"),bold,INK);
+    int x=start_button.x+(start_button.w-48)/2;
+    int y=start_button.y+(hovered(start_button)||start_open?-4:2);
+    rounded((struct area){x,y+3,48,48},12,0x081227,90);
+    surface((struct area){x,y,48,48},12,start_open?0x1859c6:0x293b58,255);
+    rounded((struct area){x+3,y+2,42,20},10,0xffffff,27);
+    for (int row=0;row<3;row++)
+        for (int col=0;col<3;col++)
+            for (int dy=-3;dy<=3;dy++)
+                for (int dx=-3;dx<=3;dx++) {
+                    int r2=dx*dx+dy*dy;
+                    if (r2<=13) box(x+13+11*col+dx,y+13+11*row+dy,1,1,0xffffff,r2<=9?255:140);
+                }
+    if (hovered(start_button)&&!start_open) {
+        struct area tip={x-15,DOCK_Y-39,78,27};
+        rounded(tip,8,0x142c35,245);
+        centered(tip,tip.y+5,tr("Başlat","Start"),small,INK);
+    }
     if (!start_open) return;
+    unsigned pins_used=0;
+    for (unsigned i=0;i<PIN_COUNT;i++) if (pins[i][0]) ++pins_used;
+    start_panel.h=320+34*pins_used;
+    start_panel.y=DOCK_Y-10-start_panel.h;
     rounded((struct area){start_panel.x+4,start_panel.y+6,start_panel.w,start_panel.h},15,0x132a34,121);
     surface(start_panel,15,colors->body,255);
     struct area search={start_panel.x+12,start_panel.y+14,start_panel.w-24,42};
     input_box(search,tr("Uygulama ara","Search apps"),start_query,true,false,colors);
-    enum app matches[COMPAT];
+    unsigned matches[START_ROWS];
     unsigned count=start_matches(matches);
     if (!count) paint_text(start_panel.x+21,start_panel.y+77,tr("Uygulama bulunamadı.","No apps found."),small,colors->subtle);
     for (unsigned i=0;i<count;++i) {
         struct area row=start_row(i);
         if (hovered(row)||i==start_focus) rounded(row,7,colors->hover,255);
+        if (matches[i]>COMPAT) {
+            unsigned slot=matches[i]-COMPAT-1;
+            char label[25];
+            strcopy(label,pin_name(slot),sizeof(label));
+            paint_text(row.x+8,row.y+6,file_kind(pin_name(slot))==FILE_EXE?"EXE":"DEB",small,colors->subtle);
+            paint_text(row.x+53,row.y+6,label,small,colors->ink);
+            paint_text(row.x+row.w-23,row.y+6,"×",bold,colors->ink);
+            continue;
+        }
         symbol(row.x+6,row.y+2,matches[i],colors->ink);
         paint_text(row.x+43,row.y+6,app_name(matches[i]),small,colors->ink);
         char key[]={'F',(char)('0'+matches[i]),0};
@@ -1026,11 +1672,11 @@ void ui_start_toggle(void) {
     dirty=true;
 }
 static void start_key(char key) {
-    enum app matches[COMPAT];
+    unsigned matches[START_ROWS];
     if (key==27) start_open=false;
     else if (key=='\n') {
         unsigned count=start_matches(matches);
-        if (start_focus<count) ui_show(matches[start_focus]);
+        if (start_focus<count) start_launch(matches[start_focus]);
     } else if (key=='\t') {
         unsigned count=start_matches(matches);
         if (count) start_focus=(start_focus+1)%count;
@@ -1042,10 +1688,16 @@ static void start_key(char key) {
 }
 static void start_click(void) {
     if (hovered(start_button)) { ui_start_toggle(); return; }
-    enum app matches[COMPAT];
+    unsigned matches[START_ROWS];
     unsigned count=start_matches(matches);
     for (unsigned i=0;i<count;++i) {
-        if (hovered(start_row(i))) { ui_show(matches[i]); return; }
+        if (hovered(start_row(i))) {
+            if (matches[i]>COMPAT&&mouse_x>=start_row(i).x+start_row(i).w-32) {
+                pin_change(matches[i]-COMPAT-1,"");
+                start_focus=0;
+            } else start_launch(matches[i]);
+            return;
+        }
     }
     if (hovered(start_lock_button())) ui_lock();
     else if (!hovered(start_panel)) start_open=false;
@@ -1074,8 +1726,8 @@ static const struct setting desktop_settings[]={
      "Show the menu bar time as 16:30 or 04:30 PM.",CLOCK_24H,NULL,NULL,NULL,NULL}
 };
 static const struct setting file_settings[]={
-    {"Tek tıklamayla aç","Open with one click","Dosyalar'da .exe ve .deb dosyalarına tıklayınca aç.",
-     "Open .exe and .deb files when clicked in Files.",OPEN_COMPAT_ON_CLICK,NULL,NULL,NULL,NULL}
+    {"Tek tıklamayla aç","Open with one click","Dosyalar'da .exe dosyalarını tek tıklamayla aç.",
+     "Open .exe files when clicked in Files.",OPEN_COMPAT_ON_CLICK,NULL,NULL,NULL,NULL}
 };
 static const char *section_name(enum settings_section section) {
     const char *const turkish[]={"Görünüm","Masaüstü","Dosyalar","Hesap","Donanım","Hakkında","Ağ"};
@@ -1115,8 +1767,8 @@ static void focus_edge(struct area area) {
     uint32_t accent=preferences&DARK_WINDOWS?ACCENT:0x347984;
     box(area.x,area.y+3,2,area.h-6,accent,255);
 }
-static struct area network_test_button(struct area window) {
-    return (struct area){window.x+219,window.y+358,148,34};
+static struct area network_button(struct area window,bool test) {
+    return (struct area){window.x+219+(test?164:0),window.y+358,152,34};
 }
 static void settings_network(struct area window,const struct window_colors *colors) {
     const char *ip=net_address(false);
@@ -1130,13 +1782,25 @@ static void settings_network(struct area window,const struct window_colors *colo
         paint_text(window.x+218,y+14,labels[i],small,colors->ink);
         paint_text(right-text_width(values[i],small),y+14,values[i],small,colors->subtle);
     }
-    struct area button=network_test_button(window);
-    list_button(button,tr("DHCP’yi sına","Test DHCP"),ip!=NULL,colors);
-    if (settings_keyboard&&settings_focus==SECTION_COUNT) focus_edge(button);
-    if (network_feedback) paint_text(button.x+button.w+14,button.y+7,network_feedback,small,colors->subtle);
+    struct area mode_button=network_button(window,false), test=network_button(window,true);
+    list_button(mode_button,network_disabled()?tr("Ethernet’i aç","Enable Ethernet"):
+                 tr("Çevrimdışı ol","Go offline"),true,colors);
+    list_button(test,tr("DHCP’yi sına","Test DHCP"),!network_disabled(),colors);
+    if (settings_keyboard&&settings_focus>=SECTION_COUNT) focus_edge(settings_focus==SECTION_COUNT?mode_button:test);
+    if (network_feedback) paint_text(mode_button.x,mode_button.y+48,network_feedback,small,colors->subtle);
+}
+static void settings_network_toggle(void) {
+    struct system_config config=*system_config();
+    config.flags^=CONFIG_OFFLINE;
+    if (!config_store(&config)) network_feedback=tr("Ağ ayarı diske yazılamadı.","Could not save network settings.");
+    else {
+        network_feedback=NULL;
+        net_configure();
+    }
+    dirty=true;
 }
 static void settings_network_test(void) {
-    if (!net_address(false)) return;
+    if (network_disabled()) return;
     network_feedback=tr("DHCP sınanıyor…","Testing DHCP…");
     dirty=true;
     ui_draw();
@@ -1147,14 +1811,15 @@ static void settings_network_test(void) {
 static void settings_about(struct area window,const struct window_colors *colors) {
     const char *const labels[]={tr("İşlemci","Processor"),tr("Çekirdek","Kernel"),tr("Mimari","Architecture"),
         tr("Kullanılabilir RAM (MiB)","Available RAM (MiB)"),tr("Çekirdek ve modüller (KiB)","Kernel and modules (KiB)"),
-        tr("IDE disk kapasitesi (MiB)","IDE disk capacity (MiB)"),tr("Açılış türü","Firmware"),tr("Ekran sürücüsü","Display driver")};
+        tr("Disk kapasitesi (MiB)","Disk capacity (MiB)"),tr("Depolama arabirimi","Storage interface"),
+        tr("Açılış türü","Firmware"),tr("Ekran sürücüsü","Display driver")};
     char ram[12],footprint[12],drive[12];
     integer(ram,available_mib()); integer(footprint,resident_kib()); integer(drive,disk_mib());
     const char *const values[]={cpu_name(),"Orux",arch_name(),ram,footprint,
-                               disk_mib()?drive:"-",boot_firmware(),gpu_name()};
+                               disk_mib()?drive:"-",disk_bus()?disk_bus():"-",boot_firmware(),gpu_name()};
     for (unsigned i=0;i<sizeof(labels)/sizeof(*labels);++i) {
         struct area row=settings_row(window,0);
-        row.y+=(int)i*45;
+        row.y+=(int)i*41;
         box(row.x,row.y,row.w,1,colors->rule,255);
         paint_text(row.x,row.y+13,labels[i],small,colors->ink);
         int end=row.x+row.w-text_width(values[i],small);
@@ -1217,7 +1882,8 @@ static void settings_view(struct area window) {
     if (settings_section==ABOUT) settings_about(window,colors);
     struct area reset=settings_reset(window);
     box(window.x+218,reset.y-12,window.w-246,1,colors->rule,255);
-    paint_text(window.x+218,reset.y+7,tr("Ayarlar yalnızca bu oturum için geçerlidir.","Settings apply to this session."),small,colors->subtle);
+    paint_text(window.x+218,reset.y+7,preferences_error?tr("Ayarlar diske yazılamadı.","Could not save settings to disk."):
+               tr("Ayarlar bu diskte saklanır.","Settings are saved on this disk."),small,colors->subtle);
     bool focus=settings_keyboard&&settings_focus==SECTION_COUNT+count;
     rounded(reset,7,focus||hovered(reset)?colors->hover:colors->bar,255);
     if (focus) focus_edge(reset);
@@ -1240,21 +1906,22 @@ static void settings_activate(void) {
         settings_select((enum settings_section)settings_focus);
     }
     else if (settings_section==NETWORK_OPTIONS) {
-        settings_network_test();
+        if (settings_focus==SECTION_COUNT) settings_network_toggle();
+        else settings_network_test();
     }
     else {
         unsigned count;
         const struct setting *settings=settings_rows(&count);
         unsigned item=settings_focus-SECTION_COUNT;
-        if (item<count) preferences^=settings[item].flag;
-        else preferences=DEFAULT_PREFERENCES;
+        if (item<count) save_preferences(preferences^settings[item].flag);
+        else save_preferences(DEFAULT_PREFERENCES);
     }
     dirty=true;
 }
 static void settings_move(bool backwards) {
     unsigned count;
     (void)settings_rows(&count);
-    unsigned targets=SECTION_COUNT+count+1;
+    unsigned targets=SECTION_COUNT+(settings_section==NETWORK_OPTIONS?2:count+1);
     settings_focus=(settings_focus+(backwards?targets-1:1))%targets;
     settings_keyboard=true;
     dirty=true;
@@ -1271,7 +1938,8 @@ static void settings_click(struct area window) {
     if (settings_section==ACCOUNT_OPTIONS) { accounts_click(window); return; }
     if (settings_section==HARDWARE_OPTIONS) return;
     if (settings_section==NETWORK_OPTIONS) {
-        if (hovered(network_test_button(window))) settings_network_test();
+        if (hovered(network_button(window,false))) settings_network_toggle();
+        else if (hovered(network_button(window,true))) settings_network_test();
         return;
     }
     unsigned count;
@@ -1284,8 +1952,8 @@ static void settings_click(struct area window) {
         else {
             struct area choice=settings_choice(row);
             if (contains(choice,mouse_x,mouse_y)) {
-                if (mouse_x>=choice.x+choice.w/2) preferences|=settings[i].flag;
-                else preferences&=~settings[i].flag;
+                if (mouse_x>=choice.x+choice.w/2) save_preferences(preferences|settings[i].flag);
+                else save_preferences(preferences&~settings[i].flag);
             }
         }
         return;
@@ -1299,7 +1967,9 @@ enum install_step { INSTALL_LANGUAGE, INSTALL_NETWORK, INSTALL_ACCOUNT, INSTALL_
 static enum install_step install_step;
 static unsigned install_percent;
 static const char *target_model;
-static bool target_ready;
+static bool target_ready,target_blank,target_format;
+static unsigned target_index;
+static const struct area disk_prev={244,416,120,40},disk_next={660,416,120,40},disk_format={375,416,274,40};
 static const struct area setup_window={208,125,608,510};
 static const struct area setup_language={244,308,536,49}, setup_keyboard={244,413,536,49};
 static int setup_chooser=-1;
@@ -1348,7 +2018,7 @@ static void installer_view(void) {
         lead=tr("BasicOS bu diske kurulacak.","BasicOS will be installed on this disk.");
     } else if (install_step==INSTALL_CONFIRM) {
         step_title=tr("Kurulumu onayla","Confirm installation");
-        lead=tr("Seçilen diskin başına BasicOS yazılacak.","BasicOS will be written to the selected disk.");
+        lead=tr("Seçilen diskteki tüm veriler kaybolacak.","All data on the selected disk will be lost.");
     } else if (install_step==INSTALL_DONE) {
         step_title=tr("Kurulum tamamlandı","Installation complete");
         lead=tr("ISO'yu çıkarın ve diskten yeniden başlatın.","Eject the ISO and restart from the disk.");
@@ -1413,17 +2083,32 @@ static void installer_view(void) {
     } else if (install_step==INSTALL_DISK||install_step==INSTALL_CONFIRM) {
         struct area disk={244,315,536,90};
         rounded(disk,10,0xe4ebeb,255);
-        paint_text(disk.x+18,disk.y+16,target_model?target_model:tr("IDE disk bulunamadı","IDE disk not found"),small,DARK);
+        paint_text(disk.x+18,disk.y+16,target_model?target_model:tr("Kurulum diski seçilemedi","No installation disk selected"),small,DARK);
         if (target_model) {
             char size[12];
             integer(size,disk_mib());
             paint_text(disk.x+18,disk.y+45,size,mono,SECONDARY);
-            paint_text(disk.x+23+text_width(size,mono),disk.y+45,"MiB · IDE 0",small,SECONDARY);
+            int unit=disk.x+23+text_width(size,mono);
+            paint_text(unit,disk.y+45,"MiB · ",small,SECONDARY);
+            paint_text(unit+text_width("MiB · ",small),disk.y+45,disk_bus(),small,SECONDARY);
         }
-        if (!target_ready) setup_text(244,436,tr("En az 25 MiB, boş bir IDE ana diski gerekli.",
-                         "A blank primary IDE disk of at least 25 MiB is required."),0x8b342b);
-        if (install_step==INSTALL_CONFIRM) setup_text(244,436,tr("Kurmak için düğmeyi seçin veya Boşluk tuşuna basın.",
-                                       "Click Install or press Space to write to disk."),SECONDARY);
+        char index[12],total[12];
+        integer(index,disk_target_count()?target_index+1:0);
+        integer(total,disk_target_count());
+        paint_text(686,360,index,mono,DARK);
+        paint_text(714,360,"/",mono,SECONDARY);
+        paint_text(732,360,total,mono,DARK);
+        if (install_step==INSTALL_DISK) {
+            setup_button(disk_prev,tr("Önceki","Previous"),false,disk_target_count()>1);
+            setup_button(disk_next,tr("Sonraki","Next"),false,disk_target_count()>1);
+            setup_button(disk_format,target_format?tr("Biçimlendir [F]  ✓","Format [F]  ✓"):tr("Biçimlendir [F]","Format [F]"),target_format,target_model&&disk_mib()>=1024);
+            if (!target_model||disk_mib()<1024) setup_text(244,480,tr("En az 1 GiB yazılabilir disk gerekli.","A writable disk of at least 1 GiB is required."),0x8b342b);
+            else if (!target_ready) setup_text(244,480,tr("Disk dolu. Devam etmek için biçimlendirmeyi seçin.","Disk in use. Select Format to continue."),0x8b342b);
+            else setup_text(244,480,tr("FAT önyükleme ve exFAT sistem bölümleri oluşturulur.","Creates FAT boot and exFAT system partitions."),SECONDARY);
+        } else {
+            setup_text(244,429,target_format?tr("Hızlı biçimlendirme ve kurulum","Quick format and install"):tr("BasicOS kurulumu","BasicOS installation"),0x8b342b);
+            setup_text(244,470,tr("Onaylamak için Diske kur veya Boşluk tuşuna basın.","Click Install or press Space to confirm."),SECONDARY);
+        }
         setup_button(setup_back,tr("Geri","Back"),false,true);
         setup_button(setup_next,install_step==INSTALL_DISK?tr("Devam et","Continue"):tr("Diske kur","Install"),
                      true,target_ready);
@@ -1438,8 +2123,11 @@ static void installer_view(void) {
     else setup_button(setup_back,tr("Diske dön","Back to disk"),false,true);
 }
 static void setup_disk(void) {
-    target_model=disk_model();
-    target_ready=target_model&&disk_mib()>=25&&disk_empty();
+    target_model=disk_select(target_index)?disk_model():NULL;
+    target_blank=target_model&&disk_empty();
+    target_format=false;
+    target_ready=target_blank&&disk_mib()>=1024;
+    dirty=true;
     install_step=INSTALL_DISK;
 }
 static void setup_progress(unsigned progress) {
@@ -1459,7 +2147,7 @@ static void setup_forward(void) {
             account_reset();
             setup_disk();
             if (target_ready) print("Installer: disk ready. Enter to review.\n");
-            else print("Installer: no blank primary IDE disk.\n");
+            else print("Installer: select a disk or press F to enable quick format.\n");
         }
     } else if (install_step==INSTALL_DISK&&target_ready) {
         install_step=INSTALL_CONFIRM;
@@ -1467,7 +2155,7 @@ static void setup_forward(void) {
     } else if (install_step==INSTALL_CONFIRM&&target_ready) {
         install_step=INSTALL_WRITE;
         setup_progress(0);
-        bool ok=disk_install(file_find("install.img"),option_code(false),option_code(true),setup_progress);
+        bool ok=disk_install(target_format,file_find("install.img"),option_code(false),option_code(true),setup_progress);
         install_step=ok?INSTALL_DONE:INSTALL_ERROR;
         print(ok?"Installer: installation complete.\n":"Installer: disk write failed.\n");
     } else if (install_step==INSTALL_DONE) outb(0x64,0xfe);
@@ -1490,7 +2178,18 @@ static void setup_choose(unsigned choice) {
     setup_chooser=-1;
     dirty=true;
 }
+static void toggle_format(void) {
+    if (!target_model||disk_mib()<1024) return;
+    target_format=!target_format;
+    target_ready=target_blank||target_format;
+    dirty=true;
+}
 static void setup_move(int by) {
+    if (install_step==INSTALL_DISK&&disk_target_count()>1) {
+        target_index=(target_index+disk_target_count()+(by<0?-1:1))%disk_target_count();
+        setup_disk();
+        return;
+    }
     if (install_step!=INSTALL_LANGUAGE) return;
     if (setup_chooser<0) setup_field=by<0?0:1;
     else {
@@ -1519,6 +2218,10 @@ static void setup_network_test(void) {
     dirty=true;
 }
 static void setup_key(char key) {
+    if (install_step==INSTALL_DISK) {
+        if (key=='f'||key=='F') { toggle_format(); return; }
+        if (key=='n'||key=='p') { setup_move(key=='n'?1:-1); return; }
+    }
     if (install_step==INSTALL_ACCOUNT&&key!='\n'&&key!=27) {
         account_key(key,3); dirty=true; return;
     }
@@ -1544,6 +2247,11 @@ static void setup_key(char key) {
              ((key=='i'||key=='I'||key==' ')&&install_step==INSTALL_CONFIRM)) setup_forward();
 }
 static void setup_click(void) {
+    if (install_step==INSTALL_DISK) {
+        if (hovered(disk_prev)) { setup_move(-1); return; }
+        if (hovered(disk_next)) { setup_move(1); return; }
+        if (hovered(disk_format)) { toggle_format(); return; }
+    }
     if (install_step==INSTALL_LANGUAGE) {
         if (setup_chooser>=0) {
             for (unsigned i=0;i<option_count(setup_chooser!=0);++i)
@@ -1567,20 +2275,111 @@ static void setup_click(void) {
     if (hovered(setup_next)) setup_forward();
     if (hovered(setup_back)) setup_previous();
 }
+static bool context_open,right_down;
+static int context_x,context_y,context_index;
+static int context_ops[9],context_count;
+static const char *context_labels[9];
+static void context_add(int action,const char *label) {
+    context_ops[context_count]=action;
+    context_labels[context_count++]=label;
+}
+static void context_begin(void) {
+    context_open=false;
+    if (locked||in_installer()||guest_visible||start_open||open_menu||file_dialog||
+        mouse_y<32||mouse_y>HEIGHT-86) return;
+    context_index=-1;
+    bool desk=current==DESKTOP;
+    if (desk) {
+        for (unsigned i=0;i<desktop_count;i++)
+            if (hovered(desktop_item(i))) context_index=(int)i;
+    } else {
+        if (current!=FILES||panel!=LOCAL_FILES||finder_more) return;
+        struct area w=window_area();
+        if (!hovered(w)||mouse_y<w.y+105||mouse_x<w.x+195) return;
+        for (unsigned i=0;i<FILE_ROWS;i++) {
+            unsigned index=finder_index(i);
+            if (index==UINT32_MAX||!manager_file(index)) break;
+            if (hovered(finder_entry(w,i))) { context_index=(int)index; break; }
+        }
+        selected_file=context_index;
+        finder_search=false;
+    }
+    context_count=0;
+    if (context_index>=0) {
+        context_add(FM_OPEN,tr("Aç","Open"));
+        if (desk||manager_can(FM_RENAME)) context_add(FM_RENAME,tr("Adını değiştir","Rename"));
+        if (desk||manager_can(FM_COPY)) context_add(FM_COPY,tr("Kopyala","Copy"));
+        char path[GUEST_PATH_MAX];
+        if (!desk&&pin_path(path)) context_add(FM_ACTIONS,pin_find(path)<0?
+            tr("Başlat'a sabitle","Pin to Start"):tr("Sabitlemeyi kaldır","Unpin from Start"));
+        if (desk||manager_can(FM_DELETE)) context_add(FM_DELETE,
+            desk||(!disk_in_trash()&&selected_regular())?tr("Çöp Kutusu’na taşı","Move to Trash"):tr("Sil…","Delete…"));
+    }
+    if (desk||manager_can(FM_NEW)) context_add(FM_NEW,tr("Yeni klasör","New Folder"));
+    if (desk?disk_has_clipboard():manager_can(FM_PASTE)) context_add(FM_PASTE,tr("Yapıştır","Paste"));
+    if (desk) context_add(FM_ACTIONS+1,tr("Dosyalar'da göster","Show in Files"));
+    if (desk&&context_index<0) {
+        context_add(FM_ACTIONS+2,tr("Terminali aç","Open Terminal"));
+        context_add(FM_ACTIONS+3,tr("Ayarlar","Settings"));
+    }
+    context_open=context_count>0;
+    context_x=mouse_x<WIDTH-238?mouse_x:WIDTH-238;
+    int bottom=HEIGHT-16-context_count*31;
+    context_y=mouse_y<bottom?mouse_y:bottom;
+}
+static struct area context_row(int i) {
+    return (struct area){context_x+5,context_y+5+i*31,220,30};
+}
+static void context_draw(void) {
+    struct area a={context_x,context_y,230,context_count*31+10};
+    rounded((struct area){a.x+2,a.y+4,a.w,a.h},10,0x142035,72);
+    rounded(a,10,0xadb3bd,255);
+    rounded((struct area){a.x+1,a.y+1,a.w-2,a.h-2},9,0xf7f7fa,251);
+    for (int i=0;i<context_count;i++) {
+        struct area row=context_row(i);
+        bool active=hovered(row);
+        if (i&&context_ops[i]==FM_DELETE) box(row.x+7,row.y-1,206,1,0xd8d9df,255);
+        if (active) rounded(row,6,0x1266da,255);
+        paint_text(row.x+12,row.y+6,context_labels[i],small,active?0xffffff:0x20232a);
+    }
+}
+static void context_click(void) {
+    context_open=false;
+    for (int i=0;i<context_count;i++) if (hovered(context_row(i))) {
+        if (context_ops[i]==FM_ACTIONS+2) { ui_show(TERMINAL); return; }
+        if (context_ops[i]==FM_ACTIONS+3) { ui_show(SETTINGS); return; }
+        if (current==DESKTOP) {
+            visit_files(DISK_DESKTOP);
+            if (context_index>=0) {
+                const struct file *f=disk_file_at(context_index);
+                if (!f||!eq(f->name,desktop_names[context_index])) return;
+                selected_file=context_index;
+            }
+        }
+        if (context_ops[i]==FM_ACTIONS) pin_toggle();
+        else if (context_ops[i]<FM_ACTIONS) manager_action(context_ops[i]);
+        return;
+    }
+}
 void ui_draw(void) {
     if (!fb.base) return;
     if (++clock_divider>=150000) {
         clock_divider=0;
         if (read_clock()) dirty=true;
     }
+    if (current==FILES&&!locked&&panel==VIEWER&&media_tick()) dirty=true;
     if (!dirty) return;
     dirty=false;
     wallpaper();
     if (in_installer()) installer_view();
     else if (locked) lock_view();
     else {
-        if (current==DESKTOP) widgets();
-        if (current!=DESKTOP) {
+        if (current==DESKTOP) { widgets(); desktop_files(); }
+        if (guest_visible) {
+            chrome((struct area){111,40,802,650});
+            for (unsigned y=0;y<600;y++)
+                memcpy(canvas+(89+y)*WIDTH+112,guest_pixels+y*800,800*4);
+        } else if (current!=DESKTOP) {
             struct area window=window_area();
             chrome(window);
             if (current==TERMINAL) {
@@ -1589,7 +2388,7 @@ void ui_draw(void) {
                 box(window.x+25+(int)index_col*9,window.y+82+(int)index_row*22,7,2,ACCENT,255);
             }
             if (current==BROWSER) web_view(window);
-            if (current==FILES) file_view(window);
+            if (current==FILES) { file_view(window); if (compat_asking) package_prompt(window); }
             if (current==SETTINGS) settings_view(window);
             if (current==COMPAT) compat_view(window);
         }
@@ -1597,6 +2396,7 @@ void ui_draw(void) {
         dock();
         start_surface();
         if (open_menu) dropdown();
+        if (context_open) context_draw();
     }
     if (pointer_visible) {
         static const char *const cursor[]={
@@ -1618,9 +2418,24 @@ void ui_draw(void) {
                 fb.base[y*fb.pitch+x]=canvas[(y*HEIGHT/fb.height)*WIDTH+x*WIDTH/fb.width];
     }
 }
+void ui_console_info(uint16_t info[11]) {
+    unsigned col=0;
+    for (unsigned i=0;i<index_col;i++)
+        if (((uint8_t)terminal[index_row][i]&0xc0)!=0x80) col++;
+    uint16_t fields[]={COLUMNS,ROWS,col<COLUMNS?col:COLUMNS-1,index_row,7,
+                       0,0,COLUMNS-1,ROWS-1,COLUMNS,ROWS};
+    memcpy(info,fields,sizeof(fields));
+}
 void ui_add(char c) {
     if (in_installer()) return;
     if (compatibility_capture) {
+        dirty=true;
+        if (compat_length+1>=sizeof(compat_log)) {
+            unsigned drop=0;
+            while (drop<compat_length&&compat_log[drop++]!='\n') {}
+            memmove(compat_log,compat_log+drop,compat_length-drop+1);
+            compat_length-=drop;
+        }
         if (compat_length+1<sizeof(compat_log)&&(c=='\n'||(unsigned char)c>=32)) {
             compat_log[compat_length++]=c;
             compat_log[compat_length]=0;
@@ -1660,11 +2475,21 @@ static void render_html(const char *input) {
     const char *hidden=NULL;
     while (*input && n+1<sizeof(page)) {
         if (*input=='<') {
+            /* Raw script/style text can contain angle brackets. Never
+               consume a closing tag as part of a comparison expression. */
+            if (hidden&&input[1]!='/'&&!starts(input,"<body")) { ++input; continue; }
             const char *end=input+1;
-            while (*end && *end!='>') ++end;
+            char quote=0;
+            while (*end) {
+                if (quote) { if (*end==quote) quote=0; }
+                else if (*end==34||*end==39) quote=*end;
+                else if (*end=='>') break;
+                ++end;
+            }
             if (!*end) break;
             const char *name=input+1;
-            if (hidden && *name=='/' && is_tag(name+1,end,hidden)) hidden=NULL;
+            if (hidden&&((*name=='/'&&is_tag(name+1,end,hidden))||
+                         (eq(hidden,"head")&&is_tag(name,end,"body")))) hidden=NULL;
             else if (!hidden) {
                 if (is_tag(name,end,"head")) hidden="head";
                 else if (is_tag(name,end,"script")) hidden="script";
@@ -1679,14 +2504,92 @@ static void render_html(const char *input) {
         }
         char ch=*input++;
         if (hidden) continue;
+        if (ch=='&') {
+            if (starts(input,"nbsp;")) { input+=5; ch=' '; }
+            else if (starts(input,"amp;")) input+=4;
+            else if (starts(input,"lt;")) { input+=3; ch='<'; }
+            else if (starts(input,"gt;")) { input+=3; ch='>'; }
+            else if (starts(input,"quot;")) { input+=5; ch=34; }
+            else if (starts(input,"#39;")) { input+=4; ch=39; }
+            else if (starts(input,"copy;")&&n+3<sizeof(page)) {
+                input+=5; page[n++]='('; page[n++]='c'; ch=')';
+            }
+        }
         if (ch=='\n'||ch=='\r'||ch=='\t') ch=' ';
         if (ch==' ' && (!n||page[n-1]==' '||page[n-1]=='\n')) continue;
         page[n++]=ch;
     }
     page[n]=0;
+    if (!n) strcopy(page,tr("Görüntülenecek metin yok. Sayfa JavaScript gerektirebilir.",
+                           "No visible text. The page may require JavaScript."),sizeof(page));
+}
+static const char *web_target(char normalized[sizeof(address)+7]) {
+    if (starts(address,"http://")||starts(address,"https://")) return address;
+    strcopy(normalized,"http://",sizeof(address)+7);
+    strcopy(normalized+7,address,sizeof(address));
+    return normalized;
+}
+static void remember_address(const char *url) {
+    if (strlen(url)>=sizeof(address)||eq(web_history[0],url)) return;
+    unsigned position=1;
+    while (position<HISTORY_ROWS-1&&!eq(web_history[position],url)) ++position;
+    memmove(web_history[1],web_history[0],position*sizeof(web_history[0]));
+    memset(web_history[0],0,sizeof(web_history[0]));
+    strcopy(web_history[0],url,sizeof(web_history[0]));
+    if (!disk_web_history(web_history,sizeof(web_history),true))
+        strcopy(web_notice,tr("Geçmiş diske yazılamadı.","Could not save history to disk."),sizeof(web_notice));
+}
+static void web_download_name(const char *url,char out[64]) {
+    url+=7;
+    while (*url&&*url!='/'&&*url!='?'&&*url!='#') ++url;
+    const char *name=url;
+    for (;*url&&*url!='?'&&*url!='#';++url) if (*url=='/') name=url+1;
+    size_t length=0;
+    while (name<url&&length<60) {
+        unsigned ch=(uint8_t)*name++;
+        out[length]=(char)((ch>='a'&&ch<='z')||(ch>='A'&&ch<='Z')||
+            (ch>='0'&&ch<='9')||ch=='-'||ch=='_'||(ch=='.'&&length>0)?ch:'_');
+        ++length;
+    }
+    while (length&&out[length-1]=='.') --length;
+    out[length]=0;
+    if (!length) strcopy(out,"download.bin",64);
+}
+static void download_address(void) {
+    if (!*address||starts(address,"file:")||eq(address,"basicos:start")||eq(address,"orxan:start")) {
+        strcopy(web_notice,tr("İndirmek için bir HTTP adresi girin.","Enter an HTTP address to download."),sizeof(web_notice));
+        dirty=true;
+        return;
+    }
+    strcopy(web_notice,tr("İndiriliyor…","Downloading…"),sizeof(web_notice));
+    dirty=true;
+    ui_draw();
+    char normalized[sizeof(address)+7], name[64];
+    const char *target=web_target(normalized);
+    const char *error=NULL;
+    if (starts(target,"http://")) {
+        web_download_name(target,name);
+        if (!disk_download_begin(name)) error=tr("İndirme klasörü açılamadı.","Could not open the downloads folder.");
+        else {
+            error=http_download(target);
+            bool saved=disk_download_end(name,!error);
+            if (!error&&!saved) error=tr("Dosya diske kaydedilemedi.","Could not save the file to disk.");
+        }
+    } else {
+        error=tr("İndirmek için bir HTTP adresi girin.","Enter an HTTP address to download.");
+    }
+    if (error) strcopy(web_notice,error,sizeof(web_notice));
+    else {
+        const char *label=tr("Kaydedildi: ","Saved: ");
+        strcopy(web_notice,label,sizeof(web_notice));
+        strcopy(web_notice+strlen(label),name,sizeof(web_notice)-strlen(label));
+    }
+    dirty=true;
 }
 void browser_open(const char *url) {
-    static char html[sizeof(page)];
+    static char html[1024*1024];
+    show_history=false;
+    web_notice[0]=0;
     if (url!=address) strcopy(address,url,sizeof(address));
     web_line=0;
     page_heading=false;
@@ -1699,10 +2602,13 @@ void browser_open(const char *url) {
     if (f && f->size<sizeof(html)) {
         memcpy(html,f->data,f->size); html[f->size]=0;
         render_html(html);
-    } else if (starts(address,"http://")) {
-        const char *error=http_get(address,html,sizeof(html));
+    } else if (*address&&!starts(address,"file:")&&!eq(address,"basicos:start")&&!eq(address,"orxan:start")) {
+        char normalized[sizeof(address)+7];
+        const char *target=web_target(normalized);
+        const char *error=http_get(target,html,sizeof(html));
         if (error) strcopy(page,error,sizeof(page));
         else {
+            remember_address(target);
             const char *content=html;
             while (*content==' '||*content=='\n'||*content=='\r'||*content=='\t') ++content;
             if (*content=='<') render_html(content);
@@ -1713,13 +2619,16 @@ void browser_open(const char *url) {
     dirty=true;
 }
 void ui_show(enum app app) {
+    context_open=false;
     if (locked) return;
+    if (current==FILES||app==FILES) { finder_more=finder_search=false; finder_query[0]=0; panel=LOCAL_FILES; media_close(); }
     if (current==SETTINGS&&app!=SETTINGS&&settings_section==ACCOUNT_OPTIONS) account_reset();
     if (current==TERMINAL&&app!=TERMINAL) shell_cancel_sudo();
-    if (current==COMPAT&&app!=COMPAT) {
+    if (compat_asking) {
         compat_asking=false; secure_clear(compat_password,sizeof(compat_password));
     }
     current=app;
+    if (app==DESKTOP) desktop_count=disk_desktop_names(desktop_names,6);
     start_open=false;
     file_dialog=FM_NO_DIALOG;
     open_menu=MENU_NONE;
@@ -1743,8 +2652,8 @@ static void select_menu(unsigned item) {
     else if (action==MENU_ABOUT) {
         settings_select(ABOUT);
         ui_show(SETTINGS);
-    } else if (action==MENU_THEME) preferences^=DARK_WINDOWS;
-    else if (action==MENU_WALLPAPER) preferences^=PLAIN_WALLPAPER;
+    } else if (action==MENU_THEME) save_preferences(preferences^DARK_WINDOWS);
+    else if (action==MENU_WALLPAPER) save_preferences(preferences^PLAIN_WALLPAPER);
     else if (action==MENU_HIDE) ui_show(DESKTOP);
     else if (action==MENU_RESIZE) {
         expanded[current]=!expanded[current];
@@ -1777,6 +2686,8 @@ void ui_menu_horizontal(int direction) {
     dirty=true;
 }
 bool ui_key(char ch) {
+    if (context_open) { context_open=false; dirty=true; return true; }
+    if (guest_visible) { guest_visible=false; dirty=true; return true; }
     if (locked) {
         if (ch=='\n') lock_unlock();
         else if (security_required(false)) edit_text(lock_password,sizeof(lock_password),ch);
@@ -1784,10 +2695,18 @@ bool ui_key(char ch) {
         return true;
     }
     if (in_installer()) { setup_key(ch); return true; }
+    if (compat_asking) {
+        if (ch==27) { compat_asking=false; secure_clear(compat_password,sizeof(compat_password)); }
+        else if (ch=='\n') compat_authorize();
+        else edit_text(compat_password,sizeof(compat_password),ch);
+        dirty=true;
+        return true;
+    }
     if (start_open) { start_key(ch); return true; }
     if (ch==27) {
         if (open_menu) { open_menu=MENU_NONE; dirty=true; }
         else if (current==FILES&&file_dialog) { file_dialog=FM_NO_DIALOG; dirty=true; }
+        else if (current==BROWSER&&show_history) { show_history=false; dirty=true; }
         else ui_show(DESKTOP);
         return true;
     }
@@ -1811,19 +2730,12 @@ bool ui_key(char ch) {
         return true;
     }
     if (current==FILES) { manager_key(ch); return true; }
-    if (current==COMPAT) {
-        if (compat_asking) {
-            if (ch=='\n') compat_authorize();
-            else edit_text(compat_password,sizeof(compat_password),ch);
-            dirty=true;
-        }
-        return true;
-    }
+    if (current==COMPAT) return true;
     if (current!=BROWSER) return false;
     size_t len=strlen(address);
     if (ch=='\n') load_address();
     else if (ch=='\b'&&len) address[len-1]=0;
-    else if (ch=='\t') address[0]=0;
+    else if (ch=='\t') { address[0]=0; show_history=false; }
     else if ((uint8_t)ch>=32&&len+1<sizeof(address)) { address[len]=ch; address[len+1]=0; }
     dirty=true;
     return true;
@@ -1832,7 +2744,7 @@ void ui_scroll(int lines) {
     if (locked) return;
     if (in_installer()) { if (lines) setup_move(lines<0?-3:3); return; }
     if (start_open&&lines) {
-        enum app matches[COMPAT];
+        unsigned matches[START_ROWS];
         unsigned count=start_matches(matches);
         if (count) start_focus=(start_focus+(lines<0?count-1:1))%count;
         dirty=true;
@@ -1847,8 +2759,15 @@ void ui_scroll(int lines) {
         return;
     }
     if (current==FILES) {
+        if (panel!=LOCAL_FILES) {
+            if (panel==DEVICES||panel==EXTERNAL_FILES) {
+                if (lines<0&&drive_offset) --drive_offset;
+                if (lines>0&&(panel==DEVICES?drive_offset+FILE_ROWS<disk_target_count():drive_at(drive_offset+FILE_ROWS)!=NULL)) ++drive_offset;
+            }
+            dirty=true; return;
+        }
         if (lines<0&&files_offset) --files_offset;
-        if (lines>0&&(examples?sample_file(files_offset+FILE_ROWS):disk_file_at(files_offset+FILE_ROWS))) ++files_offset;
+        if (lines>0&&finder_index(FILE_ROWS)!=UINT32_MAX&&manager_file(finder_index(FILE_ROWS))) ++files_offset;
         dirty=true;
         return;
     }
@@ -1877,20 +2796,36 @@ static void open_file(const struct file *file) {
     strcopy(compat_name,file->name,sizeof(compat_name));
     compat_length=0;
     compat_log[0]=0;
-    ui_show(COMPAT);
-    if (file_kind(file->name)==FILE_DEB&&!security_authorized()) {
+    bool deb=file_kind(file->name)==FILE_DEB;
+    if (!deb) ui_show(COMPAT);
+    if (deb&&!security_authorized()) {
+        file_message(tr("Paket kurulumu yetki bekliyor.","Package installation requires authorization."));
         compat_asking=true;
         secure_clear(compat_password,sizeof(compat_password));
         return;
     }
     compat_asking=false;
+    if (deb) {
+        file_message(tr("Paket kuruluyor…","Installing package…"));
+        dirty=true;
+        ui_draw();
+    }
     compatibility_capture=true;
     if (file_kind(file->name)==FILE_DEB) package_install(file);
+    else if (!compat_example) execute_disk(compat_index);
     else execute(file);
     compatibility_capture=false;
+    if (deb) {
+        while (compat_length&&compat_log[compat_length-1]=='\n') compat_log[--compat_length]=0;
+        char *line=compat_log+compat_length;
+        while (line>compat_log&&line[-1]!='\n') --line;
+        file_message(line);
+        dirty=true;
+    }
 }
-void ui_mouse(int dx,int dy,bool left) {
-    if (!fb.base) return;
+void ui_mouse(int dx,int dy,unsigned buttons) {
+    bool left=buttons&1,right=buttons&2;
+    if (!fb.base||compatibility_capture||console_waiting()) return;
     mouse_x+=dx; mouse_y-=dy;
     if (mouse_x<0) mouse_x=0;
     if (mouse_y<0) mouse_y=0;
@@ -1902,7 +2837,20 @@ void ui_mouse(int dx,int dy,bool left) {
         menu_keyboard=false;
         if (heading&&open_menu!=heading) { open_menu=heading; menu_focus=0; }
     }
-    if (left&&!mouse_down) {
+    if (compat_asking&&!locked) {
+        struct area w=window_area();
+        bool click=left&&!mouse_down;
+        mouse_down=left; right_down=right; dirty=true;
+        if (click&&hovered((struct area){w.x+w.w-140,w.y+189,110,34})) compat_authorize();
+        else if (click&&!hovered((struct area){w.x+12,w.y+118,w.w-24,164})) {
+            compat_asking=false; secure_clear(compat_password,sizeof(compat_password));
+        }
+        return;
+    }
+    if (right&&!right_down) context_begin();
+    right_down=right;
+    if (left&&!mouse_down&&context_open) context_click();
+    else if (left&&!mouse_down) {
         struct area window=window_area();
         if (locked) { if (hovered(lock_submit)) lock_unlock(); }
         else if (in_installer()) setup_click();
@@ -1920,8 +2868,9 @@ void ui_mouse(int dx,int dy,bool left) {
                 if (contains(menu_item_area(items,i),mouse_x,mouse_y)) break;
             select_menu(i);
         }
-        else if (mouse_y>=DOCK_Y+6&&mouse_y<DOCK_Y+63&&mouse_x>=DOCK_X+20&&mouse_x<DOCK_X+20+(COMPAT-TERMINAL+1)*DOCK_STEP)
-            ui_show((enum app)(1+(mouse_x-DOCK_X-20)/DOCK_STEP));
+        else if (hovered(trash_item())) visit_files(DISK_TRASH);
+        else if (mouse_y>=DOCK_Y+6&&mouse_y<DOCK_Y+63&&mouse_x>=DOCK_APPS&&mouse_x<DOCK_APPS+(COMPAT-TERMINAL+1)*DOCK_STEP)
+            ui_show((enum app)(1+(mouse_x-DOCK_APPS)/DOCK_STEP));
         else if (current!=DESKTOP&&contains(control(window,0),mouse_x,mouse_y)) ui_show(DESKTOP);
         else if (current!=DESKTOP&&contains(control(window,1),mouse_x,mouse_y)) {
             expanded[current]=!expanded[current];
@@ -1930,14 +2879,18 @@ void ui_mouse(int dx,int dy,bool left) {
         else if (current!=DESKTOP&&contains(control(window,2),mouse_x,mouse_y)) {
             expanded[current]=false;
             ui_show(DESKTOP);
-        } else if (current==BROWSER) {
-            if (contains(browser_action(window,0),mouse_x,mouse_y)) browser_open("basicos:start");
-            else if (contains(browser_action(window,1),mouse_x,mouse_y)) address[0]=0;
-            else if (contains(browser_action(window,2),mouse_x,mouse_y)) load_address();
+        } else if (current==DESKTOP) desktop_click();
+        else if (current==BROWSER) {
+            if (hovered(browser_action(window,WEB_HOME))) browser_open("basicos:start");
+            else if (hovered(browser_action(window,WEB_ADDRESS))) { address[0]=0; show_history=false; }
+            else if (hovered(browser_action(window,WEB_GO))) load_address();
+            else if (hovered(browser_action(window,WEB_HISTORY))) show_history=!show_history;
+            else if (hovered(browser_action(window,WEB_DOWNLOAD))) download_address();
+            else if (hovered(browser_action(window,WEB_DOWNLOADS))) visit_files(DISK_DOWNLOADS);
+            else if (show_history) for (unsigned i=0;i<HISTORY_ROWS&&web_history[i][0];++i)
+                if (hovered(history_row(window,i))) { browser_open(web_history[i]); break; }
         } else if (current==SETTINGS) settings_click(window);
         else if (current==COMPAT&&hovered(compat_button(window))) ui_show(FILES);
-        else if (current==COMPAT&&compat_asking&&
-                 hovered((struct area){window.x+window.w-140,window.y+189,110,34})) compat_authorize();
         else if (current==FILES) manager_click(window);
     }
     mouse_down=left; dirty=true;
@@ -1946,5 +2899,19 @@ void ui_init(struct framebuffer display) {
     if (display.width&&display.height&&display.width<=4096&&display.height<=4096&&display.pitch>=display.width)
         fb=display;
     if (fb.base) (void)read_clock();
-    if (!in_installer()) browser_open(address);
+    if (!in_installer()) {
+        const struct system_config *config=system_config();
+        if (config->flags&CONFIG_UI) preferences=config->preferences&(DEFAULT_PREFERENCES|DARK_WINDOWS|PLAIN_WALLPAPER);
+        desktop_count=disk_desktop_names(desktop_names,6);
+        if (!disk_start_pins(pins,sizeof(pins),false)) memset(pins,0,sizeof(pins));
+        for (unsigned i=0;i<PIN_COUNT;i++) {
+            pins[i][GUEST_PATH_MAX-1]=0;
+            enum file_kind kind=file_kind(pin_name(i));
+            if (kind!=FILE_EXE&&kind!=FILE_DEB) pins[i][0]=0;
+        }
+        if (disk_web_history(web_history,sizeof(web_history),false))
+            for (unsigned i=0;i<HISTORY_ROWS;++i) web_history[i][sizeof(address)-1]=0;
+        else memset(web_history,0,sizeof(web_history));
+        browser_open(address);
+    }
 }

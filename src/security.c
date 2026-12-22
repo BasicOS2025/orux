@@ -89,7 +89,7 @@ static void derive(const char *password,const uint8_t salt[16],uint8_t out[32]) 
     secure_clear(key,sizeof(key)); secure_clear(current,sizeof(current));
     secure_clear(&inner,sizeof(inner)); secure_clear(&outer,sizeof(outer));
 }
-static void make_salt(uint8_t salt[16]) {
+void security_nonce(uint8_t salt[16]) {
     if (rng_read(salt,16)) return;
     /* Salt uniqueness fallback for machines lacking the optional VirtIO device. */
     uint32_t state=0x4f525558u^(++salt_counter*0x9e3779b9u);
@@ -111,7 +111,7 @@ void security_set_secret(struct system_config *target,bool admin,const char *pas
     unsigned flag=admin?CONFIG_SUDO:CONFIG_LOGIN;
     secure_clear(record,sizeof(*record));
     if (!*password) { target->flags&=(uint8_t)~flag; return; }
-    make_salt(record->salt);
+    security_nonce(record->salt);
     derive(password,record->salt,record->hash);
     target->flags|=(uint8_t)flag;
 }
@@ -133,4 +133,29 @@ bool valid_user_name(const char *name) {
         return false;
     }
     return true;
+}
+
+/* Compare downloaded bytes with the SHA-256 from the signed package index. */
+bool package_digest_ok(const uint8_t *data,size_t length,const char *hex) {
+    struct sha256 state;
+    sha_start(&state);
+    uint64_t bits=(uint64_t)length*8;
+    while (length>=64) {
+        sha_block(&state,data);
+        length-=64;
+        data+=64;
+    }
+    uint8_t tail[128]={0};
+    memcpy(tail,data,length);
+    tail[length]=0x80;
+    unsigned total=length>=56?128:64;
+    store_word(tail+total-8,bits>>32);
+    store_word(tail+total-4,bits);
+    sha_block(&state,tail);
+    if (total==128) sha_block(&state,tail+64);
+    for (unsigned i=0;i<64;i++) {
+        unsigned nibble=(state.h[i/8]>>(28-4*(i%8)))&15;
+        if (hex[i]!="0123456789abcdef"[nibble]) return false;
+    }
+    return hex[64]==0;
 }

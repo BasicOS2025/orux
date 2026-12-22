@@ -1,39 +1,896 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "os.h"
+#include "wine_string.h"
+#include "win_security.h"
+#include "win_token.h"
+#include "win_service.h"
+#include "win_sync.h"
+#include "win_version.h"
+#include "win_nls.h"
+#include "win_pipe.h"
+#include "win_file.h"
+#include "win_map.h"
+#include "win_iocp.h"
+#include "win_job.h"
+#include "win_attr.h"
+#include "win_state.h"
 
 /* The guest instruction pointer and every guest pointer are offsets into this arena. */
-#define ARENA (1024*1024)
-#define STACK (ARENA-65536)
-static uint8_t arena[ARENA],output[65536];
+enum { LEGACY_SIZE=1024*1024, STACK_BYTES=65536, ELF_STACK_BYTES=1024*1024 };
+static uint8_t legacy_arena[LEGACY_SIZE];
+static uint8_t output[65536] WIN_PROCESS_STATE;
+/* PE image RVAs and the combined image span are 32-bit. */
+static uint8_t image_mode[1u<<20] WIN_PROCESS_STATE;
+static uint8_t *arena=legacy_arena, *extra_arena;
+static size_t arena_size=LEGACY_SIZE, arena_capacity=LEGACY_SIZE, extra_capacity;
+#define ARENA arena_size
+#define STACK (arena_size-STACK_BYTES)
+
+void executable_memory(void *base,size_t capacity) {
+    extra_arena=base;
+    extra_capacity=capacity;
+}
+/* Package installation runs in the shell, between guest executions. Scratch
+ * starts at the bottom; committed package storage grows down from the top. */
+uint8_t *package_workspace(size_t *bytes) {
+    *bytes=extra_capacity;
+    return extra_arena;
+}
+void package_commit_space(size_t remaining) {
+    extra_capacity=remaining;
+}
+static bool prepare_arena(uint32_t image_size) {
+    arena=legacy_arena;
+    arena_size=LEGACY_SIZE;
+    if (image_size>STACK) {
+        if (!extra_arena||extra_capacity<STACK_BYTES||image_size>extra_capacity-STACK_BYTES)
+            return false;
+        arena=extra_arena;
+        arena_size=image_size+STACK_BYTES;
+    }
+    memset(arena,0,arena_size);
+    arena_capacity=arena==extra_arena?extra_capacity:LEGACY_SIZE;
+    return true;
+}
 
 enum { AX,CX,DX,BX,SP,BP,SI,DI };
-enum win_import { WIN_PUTS, WIN_EXIT, WIN_HANDLE, WIN_WRITE, WIN_ERROR, WIN_CREATE_DIR, WIN_CREATE_FILE, WIN_CLOSE,
-                  WIN_MEMCPY, WIN_MEMSET, WIN_STRLEN, WIN_IMPORTS };
-struct vm {
-    uint64_t base, ip, code_start, code_end, r[16], iat[WIN_IMPORTS];
-    uint32_t last_error;
-    bool long_mode, windows, installer, zero, output_replace, needs_clr, needs_msvc;
-    char output_path[160];
-    size_t output_size;
+enum win_import { WIN_EXIT, WIN_HANDLE, WIN_WRITE, WIN_ERROR, WIN_CREATE_DIR, WIN_CREATE_FILE, WIN_CLOSE,
+                  WIN_ENCODE_POINTER, WIN_DECODE_POINTER, WIN_CURRENT_PROCESS, WIN_CURRENT_THREAD, WIN_PROCESS_ID, WIN_THREAD_ID, WIN_SET_ERROR, WIN_LOAD_A, WIN_LOAD_W, WIN_LOAD_EX_A, WIN_LOAD_EX_W,
+                  WIN_MODULE_A, WIN_MODULE_W, WIN_FREE_LIBRARY, WIN_GET_PROC,
+                  WIN_TLS_ALLOC, WIN_TLS_FREE, WIN_TLS_GET, WIN_TLS_SET,
+                  WIN_FLS_ALLOC, WIN_FLS_FREE, WIN_FLS_GET, WIN_FLS_SET,
+                  WIN_ADD_VEH, WIN_REMOVE_VEH, WIN_RAISE_EXCEPTION, WIN_DEBUG_BREAK, WIN_DEBUGGER_PRESENT,
+                  WIN_QUERY_PROCESS_ID, WIN_QUERY_THREAD_ID, WIN_PROCESS_EXIT_CODE, WIN_THREAD_STACK_LIMITS,
+                  WIN_ENUM_LOCALES_W, WIN_ENUM_LOCALES, WIN_USER_LOCALE, WIN_SYSTEM_LOCALE, WIN_COMPARE_STRING, WIN_COMPARE_ORDINAL,
+                  WIN_CREATE_FILE_W,
+                  WIN_READ, WIN_MODULE_FILENAME,
+                  WIN_CREATE_PROCESS, WIN_WAIT_SINGLE, WIN_RESUME_THREAD, WIN_THREAD_EXIT_CODE, WIN_COMMAND_W, WIN_COMMAND_A,
+                  WIN_CREATE_THREAD, WIN_REMOTE_THREAD, WIN_SWITCH_THREAD, WIN_SUSPEND_THREAD, WIN_EXIT_THREAD, WIN_WAIT_MANY,
+                  WIN_EXPAND, WIN_ENV, WIN_WINDIR, WIN_SYSDIR, WIN_TEMP_PATH, WIN_FILETIME_SYSTEM, WIN_FLUSH_FILE,
+                  WIN_FORMAT_A, WIN_FORMAT_W, WIN_LOCAL_FREE, WIN_GET_ENV_BLOCK, WIN_FREE_ENV_BLOCK,
+                  WIN_ACP, WIN_OEMCP, WIN_CONSOLE_CP, WIN_SYSTEM_ID, WIN_USER_ID, WIN_THREAD_LOCALE, WIN_USER_LANG, WIN_VALID_LOCALE, WIN_CPINFO, WIN_TO_WIDE, WIN_TO_BYTES,
+                  WIN_HOSTNAME, WIN_GET_MODE, WIN_SET_MODE, WIN_DRIVE_TYPE, WIN_CPU_NUMBER,
+                  WIN_SCREEN_INFO, WIN_READ_CONSOLE, WIN_WRITE_CONSOLE, WIN_DEBUG_A, WIN_DEBUG_W, WIN_LOCAL_TIME, WIN_SYSTEM_TIME, WIN_FILE_TIME_NOW, WIN_TIMEZONE, WIN_TICK, WIN_TICK64, WIN_PERF_COUNTER, WIN_PERF_FREQ,
+                  WIN_DATE_FORMAT, WIN_TIME_FORMAT, WIN_LOCALE_INFO,
+                  WIN_TOPOLOGY, WIN_SYSTEM_INFO, WIN_NATIVE_INFO, WIN_CPU_FEATURE, WIN_MEM_STATUS, WIN_PROC_MEM, WIN_WOW64, WIN_MODULE_EX, WIN_PC_HEADER,
+                  WIN_STARTUP_INFO, WIN_COUNT_HANDLES, WIN_SET_STD, WIN_SET_SHUTDOWN, WIN_GET_SHUTDOWN, WIN_VALID_CP, WIN_MODULE_INFO,
+                  WIN_VERSION_EX, WIN_PRODUCT, WIN_CONDITION_MASK, WIN_VERIFY_VERSION, WIN_GET_MITIGATION, WIN_SET_MITIGATION, WIN_PROCESS_TIMES, WIN_PRIORITY, WIN_SET_PRIORITY, WIN_PRIORITY_BOOST, WIN_SET_PRIORITY_BOOST, WIN_AFFINITY, WIN_CYCLE_TIME,
+                  WIN_CTYPE, WIN_LCMAP, WIN_ICMP_A, WIN_ICMP_W, WIN_CONTEXT, WIN_WOW_CONTEXT, WIN_CAPTURE_CONTEXT,
+                  WIN_INIT_ONCE, WIN_SLIST_INIT, WIN_SLIST_FLUSH, WIN_CV_INIT, WIN_CV_WAKE, WIN_CV_WAKE_ALL, WIN_CV_WAIT,
+                  WIN_PERFORMANCE, WIN_WORKING_SET, WIN_MAPPED_NAME, WIN_PREFETCH, WIN_READ_MEMORY, WIN_WRITE_MEMORY, WIN_OPEN_PROCESS, WIN_TERMINATE, WIN_REGISTER_WAIT, WIN_CANCEL_WAIT, WIN_VIRTUALALLOC, WIN_VIRTUALALLOCEX, WIN_VIRTUALFREE, WIN_VIRTUALFREEEX, WIN_VIRTUALPROTECT, WIN_VIRTUALPROTECTEX, WIN_VIRTUALQUERY, WIN_VIRTUALQUERYEX, WIN_DISCARDVIRTUALMEMORY, WIN_RTLCAPTURESTACKBACKTRACE, WIN_RTLLOOKUPFUNCTIONENTRY, WIN_RTLVIRTUALUNWIND, WIN_RTLUNWIND, WIN_RTLUNWINDEX, WIN_CTRL_HANDLER, WIN_DLL_DIRS, WIN_SET_FILTER, WIN_FILTER, WIN_END_FILE, WIN_CHANGE_FILE, WIN_SET_ENV, WIN_SET_THREAD_INFO, WIN_LOCAL_TZ, WIN_WER, WIN_PRNG, WIN_TIMEGETTIME, WIN_SDDL, WIN_PUTS, WIN_MEMCPY, WIN_MEMSET, WIN_STRLEN, WIN_MEMMOVE, WIN_MEMCHR, WIN_MEMCMP,
+                  WIN_STRCMP, WIN_STRNCMP, WIN_STRNLEN, WIN_NT_CLOSE, WIN_NT_QUERY_PROCESS, WIN_NT_INIT_STRING, WIN_NT_CREATE, WIN_NT_OPEN, WIN_NT_DELETE, WIN_NT_SET, WIN_NT_QUERY, WIN_NT_OBJECT, WIN_NT_KEY_PATH, WIN_NT_FREE_STRING, WIN_IMPORTS };
+enum { MAX_PE_IMAGES=16, MAX_PE_CODE=64, MAX_IMPORT_SLOTS=512, TOKEN_IMPORT_BASE=WIN_IMPORTS+64, SERVICE_IMPORT_BASE=TOKEN_IMPORT_BASE+64, SYNC_IMPORT_BASE=SERVICE_IMPORT_BASE+64, VERSION_IMPORT_BASE=SYNC_IMPORT_BASE+64, PIPE_IMPORT_BASE=VERSION_IMPORT_BASE+64, FILE_IMPORT_BASE=PIPE_IMPORT_BASE+64, MAP_IMPORT_BASE=FILE_IMPORT_BASE+64, IOCP_IMPORT_BASE=MAP_IMPORT_BASE+64, JOB_IMPORT_BASE=IOCP_IMPORT_BASE+64, ATTR_IMPORT_BASE=JOB_IMPORT_BASE+64 };
+struct import_slot { uint32_t rva; unsigned api; uint64_t target; };
+struct pe_directory { uint32_t rva, size; };
+struct pe_image {
+    char name[128];
+    uint32_t offset, size, entry_rva;
+    struct pe_directory imports, exports, exceptions, tls;
+    bool init, pinned;
+    unsigned references;
+    /* Runtime DLLs and their new dependencies occupy a contiguous arena suffix. */
+    unsigned group, prior_code, prior_imports, prior_modules;
+    uint32_t prior_used;
+    size_t prior_arena;
 };
+struct code_range { uint64_t start,end; };
+enum { MAX_VEH=32, MAX_EXCEPTION_ARGS=15 };
+struct vectored_handler { uint32_t handle; uint64_t callback; };
+struct exception_dispatch {
+    uint64_t registers[16], context, pointers, callback_stack;
+    uint32_t handlers[MAX_VEH+1], code, flags;
+    unsigned next, count;
+    bool active, zero,carry,sign,overflow;
+};
+struct locale_walk {
+    uint64_t callback,param,frame,sp,ip;
+    unsigned next,filter;
+    bool legacy;
+};
+struct once_call { uint64_t address,result,ip,sp,frame; };
+struct thread_context {
+    struct once_call once[8];
+    unsigned once_depth;
+    uint64_t waiting_cv;
+    bool attaching;
+    uint64_t teb;
+    uint64_t retired;
+    uint64_t ip,code_start,code_end,r[16],stack_low,stack_high,tls_values[64],fls_values[64];
+    uint64_t xmm[16][2];
+    uint8_t fx_legacy[160];
+    struct exception_dispatch exception;
+    struct locale_walk locales;
+    uint32_t last_error,tid,exit_code;
+    bool parity;
+    bool zero,carry,sign,overflow;
+};
+enum { ELF_THREADS=128, ELF_FD_SLOTS=512, ELF_FD_LIMIT=ELF_FD_SLOTS+3 };
+struct linux_thread_state {
+    struct thread_context cpu;
+    uint64_t fs_base,clear_tid,wait_address,poll_deadline,wake_ns;
+    uint32_t wait_mask;
+    bool active,waiting;
+};
+enum { WORKERS=8, WORKER_HANDLE_BASE=0x56000000 };
+enum worker_phase { WORKER_FREE, WORKER_QUEUED, WORKER_RUNNING, WORKER_EXITED };
+struct scheduling {
+    int priority;
+    bool no_boost,throttled;
+    unsigned memory_priority;
+    uint64_t started,cycles;
+};
+struct registered_wait {
+    uint64_t token,object,callback,context,started;
+    uint32_t timeout;
+    unsigned completion;
+    bool once,running,cancelled,pending;
+};
+struct guest_worker {
+    bool wait_callback,timed_out;
+    struct scheduling sched;
+    uint64_t handle,start,argument,stack;
+    size_t stack_size;
+    uint32_t tid,code;
+    unsigned suspended;
+    enum worker_phase phase;
+    bool external;
+};
+struct elf_address_space;
+struct elf_file { struct exfat_node node; uint64_t offset, mem_size; uint8_t *mem_data; char path[256]; unsigned seals, descriptor_flags, socket, stdio, open_flags, temp_slot; bool open, memfd, readonly, temporary, proc_memory; };
+struct process_ref {
+    uint32_t handle,access;
+    struct child_process *child;
+};
+struct vm {
+    struct process_ref process_refs[32];
+    unsigned ref_serial;
+    struct scheduling primary_sched;
+    uint64_t created_at,started_at,peak_pages;
+    uint64_t standard[3];
+    unsigned closed_console;
+    uint32_t shutdown_order,shutdown_flags;
+
+    uint32_t console_mode[2];
+    bool console_configured[2];
+    struct elf_address_space *elf_space;
+    uint64_t peb;
+    uint64_t pointer_cookie,linux_fs_base,linux_clear_tid,instruction_start;
+    uint64_t linux_altstack_sp,linux_altstack_size;
+    uint32_t linux_altstack_flags;
+    const char *elf_path;
+    char elf_arguments[512];
+    uint64_t elf_signal_mask;
+    unsigned null_stdio,elf_closed_stdio, linux_thread_serial;
+    unsigned linux_thread_count, linux_current_thread;
+    bool elf_child_process;
+    uint64_t process_retired;
+    uint64_t elf_phdr,elf_entry,elf_interp_base,elf_map_next,elf_map_limit;
+    struct elf_file linux_files[ELF_FD_SLOTS];
+    unsigned elf_phnum,elf_phsize;
+    uint64_t elf_main_code_start,elf_main_code_end;
+    bool elf_dynamic,address_size_32;
+    uint64_t base;
+    struct thread_context cpu,*parked;
+    struct guest_worker workers[WORKERS];
+    struct registered_wait waits[64];
+    unsigned wait_serial,wait_cursor,wait_count;
+    struct import_slot imports[MAX_IMPORT_SLOTS];
+    struct pe_image images[MAX_PE_IMAGES];
+    struct code_range code[128];
+    unsigned import_count, missing_count, import_modules, image_count, code_count;
+    uint32_t image_used;
+    const char *dll_initializer;
+    const char *missing_module, *missing_symbol;
+    uint32_t pid;
+    uint64_t tls_used,fls_used,fls_cleanup[64];
+    struct vectored_handler handlers[MAX_VEH];
+    uint32_t next_handler;
+    unsigned handler_count,control_count,dll_dirs;
+    uint64_t control_handlers[MAX_VEH],exception_filter;
+    bool ignore_ctrl_c;
+    unsigned gates[MAX_IMPORT_SLOTS],gate_count;
+    unsigned wer_count;
+    struct { uint16_t path[260]; uint64_t context; } wer[16];
+    bool long_mode, windows, installer, output_replace, needs_clr, needs_msvc, image_too_large, maps_ready, child, process_exit;
+    uint64_t command_address;
+    uint16_t command_line[1024];
+    uint8_t ansi_command[1024];
+    char image_directory[GUEST_PATH_MAX];
+    char output_path[160];
+    size_t output_size,output_cursor;
+};
+struct elf_backing {
+    uint64_t start,end;
+    uint8_t *bytes;
+    unsigned protection;
+    bool readonly, shared;
+};
+struct elf_watch {
+    uint64_t data;
+    uint32_t events,last;
+    bool active,disabled;
+};
+struct elf_address_space {
+    uint8_t write_blocked[1u<<17];
+    struct linux_thread_state threads[ELF_THREADS];
+    bool epoll[ELF_FD_SLOTS];
+    struct elf_watch watches[ELF_FD_SLOTS][ELF_FD_LIMIT];
+    uint8_t *storage, *stack;
+    size_t size;
+    struct code_range reservations[2048];
+    uint64_t next_reservation;
+    unsigned reservation_count;
+    struct elf_backing backing[4096];
+    unsigned backing_count;
+    uint16_t page_hint[4096];
+    uint8_t signal_actions[64][32];
+};
+static struct elf_address_space elf_initial_space;
+enum { RENDER_SLOTS=3 };
+static struct elf_address_space render_spaces[RENDER_SLOTS];
+static struct elf_socket {
+    unsigned rights_count;
+    struct elf_file rights[16];
+    unsigned peer, length, offset, references, flags;
+    struct inet_endpoint endpoint;
+    bool packet, pass_credentials,event,semaphore,network,netlink;
+    bool listening,notify;
+    unsigned name_len,pending;
+    uint8_t name[108];
+    uint64_t counter;
+    uint8_t data[4096];
+} elf_sockets[ELF_FD_SLOTS];
+enum { ELF_TMP_FILES=1024, ELF_TMP_PATH=256, ELF_TMP_CAPACITY=16384 };
+struct elf_tmp_file { char path[ELF_TMP_PATH]; uint8_t local[ELF_TMP_CAPACITY],*data; size_t length,capacity; unsigned refs; bool used,symlink,mapped; };
+/* Keep mapped storage alive after unlink and close, until the ELF process exits. */
+static bool elf_tmp_reserve(struct vm *vm,struct elf_tmp_file *file,uint64_t length,bool map) {
+    if (length<=file->capacity&&(!map||file->data!=file->local)) return true;
+    if ((file->mapped&&vm->elf_child_process)||!vm->elf_space||length>SIZE_MAX-4095||vm->elf_map_limit<vm->elf_map_next)
+        return false;
+    size_t size=(length+4095)&~UINT64_C(4095);
+    if (size<file->capacity) size=file->capacity;
+    if (size>vm->elf_map_limit-vm->elf_map_next) return false;
+    vm->elf_map_limit-=size;
+    uint8_t *data=vm->elf_space->storage+(vm->elf_map_limit-vm->base);
+    memcpy(data,file->data,file->length);
+    memset(data+file->length,0,size-file->length);
+    /* Keep all aliases of a growing MAP_SHARED file coherent, including
+     * mappings split by mprotect and mappings with nonzero file offsets. */
+    if (file->mapped) {
+        for (unsigned i=0;i<vm->elf_space->backing_count;i++) {
+            struct elf_backing *span=&vm->elf_space->backing[i];
+            uintptr_t offset=(uintptr_t)span->bytes-(uintptr_t)file->data;
+            if (span->shared&&offset<file->capacity&&span->end-span->start<=file->capacity-offset)
+                span->bytes=data+offset;
+        }
+    }
+    file->data=data;
+    file->capacity=size;
+    return true;
+}
+static bool elf_ozone_frame(const struct vm *vm,const struct elf_tmp_file *file) {
+    if (file->length<8||memcmp(file->data,"\211PNG\r\n\032\n",8)) return false;
+    /* A tiny auxiliary widget can arrive after the main frame. Only present
+     * the requested viewport on the single 800x600 guest surface. */
+    for (const char *arg=vm->elf_arguments;*arg;++arg) {
+        if (arg!=vm->elf_arguments&&arg[-1]!=' ') continue;
+        const char option[]="--window-size=800,600";
+        if (!starts(arg,option)) continue;
+        char after=arg[sizeof(option)-1];
+        if (after&&after!=' ') continue;
+        const uint8_t dimensions[]={0,0,3,32,0,0,2,88};
+        if (file->length<24||memcmp(file->data+16,dimensions,8)) return false;
+    }
+    /* Ozone appends a numeric widget ID to the selected dump directory. */
+    const char *name=file->path;
+    for (const char *a=vm->elf_arguments;*a;++a) {
+        if (a!=vm->elf_arguments&&a[-1]!=' ') continue;
+        if (!starts(a,"--ozone-dump-file=")) continue;
+        const char *dir=a+18;
+        size_t length=0;
+        while (dir[length]&&dir[length]!=' ') ++length;
+        while (length&&dir[length-1]=='/') --length;
+        if (!length||strlen(name)<=length+1||memcmp(name,dir,length)||name[length]!='/') return false;
+        const char *id=name+length+1,*end=id;
+        while (*end>='0'&&*end<='9') ++end;
+        if (end==id||!eq(end,".png")) return false;
+        print("Ozone widget "); print(name); print("\n");
+        return png_present(file->data,file->length);
+    }
+    return false;
+}
+static struct elf_tmp_file elf_tmp_files[ELF_TMP_FILES];
+enum { ELF_WATCH_COUNT=64 };
+static struct { unsigned owner,mask; char path[ELF_TMP_PATH]; } elf_watches[ELF_WATCH_COUNT];
+static const char watch_limit_path[]="/proc/sys/fs/inotify/max_user_watches";
+/* exFAT has no POSIX mode field. Share directory modes across guest threads. */
+static struct { uint32_t cluster,mode; } elf_dir_modes[ELF_TMP_FILES];
+
+static uint32_t elf_dir_mode(uint32_t cluster) {
+    for (unsigned i=0;i<ELF_TMP_FILES;i++)
+        if (cluster&&elf_dir_modes[i].cluster==cluster) return elf_dir_modes[i].mode;
+    return 0755;
+}
+#ifdef ORUX_TRACE_ELF
+static unsigned elf_trace_count;
+#endif
+static unsigned chrome_syscall_trace;
+
+static int elf_tmp_find(const char *path,bool create) {
+    if (!path) return 0;
+    size_t length=strlen(path);
+    if (!length||length>=ELF_TMP_PATH) return 0;
+    unsigned free_slot=ELF_TMP_FILES;
+    for (unsigned i=0;i<ELF_TMP_FILES;++i) {
+        struct elf_tmp_file *file=&elf_tmp_files[i];
+        if (file->used) {
+            size_t n=strlen(file->path);
+            if (n==length&&!memcmp(file->path,path,length)) return (int)i+1;
+        } else if (free_slot==ELF_TMP_FILES) free_slot=i;
+    }
+    if (!create) return 0;
+    if (free_slot==ELF_TMP_FILES) {
+        static bool reported;
+        if (!reported) { print("ELF temporary file slots exhausted\n"); reported=true; }
+        return 0;
+    }
+    struct elf_tmp_file *file=&elf_tmp_files[free_slot];
+    memset(file,0,sizeof(*file));
+    file->data=file->local;
+    file->capacity=sizeof(file->local);
+    memcpy(file->path,path,length+1);
+    file->used=true;
+    return (int)free_slot+1;
+}
+static bool elf_maps_append(struct elf_tmp_file *file,const char *text) {
+    size_t n=strlen(text);
+    if (n>file->capacity-file->length) return false;
+    memcpy(file->data+file->length,text,n);
+    file->length+=n;
+    return true;
+}
+static bool elf_maps_line(struct elf_tmp_file *file,uint64_t start,uint64_t end,
+                          unsigned protection,bool shared,const char *name) {
+    static const char digits[]="0123456789abcdef";
+    if (end<=start||file->capacity-file->length<96) return false;
+    for (int shift=60;shift>=0;shift-=4) file->data[file->length++]=digits[(start>>shift)&15];
+    file->data[file->length++]='-';
+    for (int shift=60;shift>=0;shift-=4) file->data[file->length++]=digits[(end>>shift)&15];
+    file->data[file->length++]=' ';
+    file->data[file->length++]=(protection&1)?'r':'-';
+    file->data[file->length++]=(protection&2)?'w':'-';
+    file->data[file->length++]=(protection&4)?'x':'-';
+    file->data[file->length++]=shared?'s':'p';
+    file->data[file->length++]=' ';
+    if (!elf_maps_append(file,"00000000 00:00 0 ")||!elf_maps_append(file,name)||
+        !elf_maps_append(file,"\n")) return false;
+    return true;
+}
+static int elf_proc_maps(struct vm *vm) {
+    if (!vm->elf_space) return 0;
+    char path[]="/tmp/.proc-self-maps-0000000000";
+    char digits[10]; unsigned count=0,value=vm->pid;
+    do { digits[count++]=(char)('0'+value%10); value/=10; } while (value&&count<sizeof(digits));
+    size_t at=strlen(path)-1;
+    while (count) path[at++]=digits[--count];
+    path[at]=0;
+    int slot=elf_tmp_find(path,true);
+    if (!slot) return 0;
+    struct elf_tmp_file *file=&elf_tmp_files[slot-1];
+    if (!elf_tmp_reserve(vm,file,131072,false)) return 0;
+    file->length=0;
+    if (vm->elf_map_next>vm->base)
+        (void)elf_maps_line(file,vm->base,vm->elf_map_next,3,false,"[heap]");
+    for (unsigned i=0;i<vm->code_count;i++)
+        (void)elf_maps_line(file,vm->code[i].start,vm->code[i].end,5,false,vm->elf_path?vm->elf_path:"[anon]");
+    for (unsigned i=0;i<vm->elf_space->backing_count;i++) {
+        const struct elf_backing *b=&vm->elf_space->backing[i];
+        (void)elf_maps_line(file,b->start,b->end,b->protection,b->shared,"[anon]");
+    }
+    return slot;
+}
+/* Expose account names, never the BasicOS password records. */
+static const char *linux_username(void) {
+    const char *s=system_config()->user;
+    if (!*s||eq(s,"root")) return "basic";
+    for (unsigned i=0;s[i];i++) if (s[i]==':'||(unsigned char)s[i]<33||s[i]=='=') return "basic";
+    return s;
+}
+static void account_file(const char *path,const char *prefix,const char *suffix) {
+    int index=elf_tmp_find(path,true);
+    if (!index) return;
+    struct elf_tmp_file *f=&elf_tmp_files[index-1];
+    const char *parts[]={prefix,linux_username(),suffix};
+    for (unsigned i=0;i<3;++i) {
+        size_t n=strlen(parts[i]);
+        memcpy(f->data+f->length,parts[i],n);
+        f->length+=n;
+    }
+}
+static bool elf_tmp_stat(const char *path,struct exfat_node *node) {
+    int slot=elf_tmp_find(path,false);
+    if (!slot) return false;
+    memset(node,0,sizeof(*node));
+    node->length=elf_tmp_files[slot-1].length;
+    return true;
+}
+
+static void elf_tmp_release(unsigned slot) {
+    struct elf_tmp_file *file=&elf_tmp_files[slot-1];
+    if (!--file->refs&&!file->path[0]) file->used=false;
+}
+
+static int elf_tmp_move(const char *path,const char *dest) {
+    if (!path) return -14;
+    if (strlen(path)<6||memcmp(path,"/tmp/",5)) return -30;
+    int slot=elf_tmp_find(path,false);
+    if (!slot) return -2;
+    if (dest) {
+        if (strlen(dest)>=ELF_TMP_PATH) return -36;
+        if (strlen(dest)<6||memcmp(dest,"/tmp/",5)) return -18;
+        int old=elf_tmp_find(dest,false);
+        if (old==slot) return 0;
+        if (old) {
+            elf_tmp_files[old-1].path[0]=0;
+            if (!elf_tmp_files[old-1].refs) elf_tmp_files[old-1].used=false;
+        }
+        strcopy(elf_tmp_files[slot-1].path,dest,ELF_TMP_PATH);
+    } else {
+        elf_tmp_files[slot-1].path[0]=0;
+        if (!elf_tmp_files[slot-1].refs) elf_tmp_files[slot-1].used=false;
+    }
+    return 0;
+}
+
+static void elf_socket_close(unsigned id) {
+    struct elf_socket *socket=&elf_sockets[id-1];
+    if (--socket->references) return;
+    if (socket->network) inet_close(&socket->endpoint);
+    if (socket->notify) for (unsigned i=0;i<ELF_WATCH_COUNT;i++)
+        if (elf_watches[i].owner==id) elf_watches[i].owner=0;
+    for (unsigned i=0;i<socket->rights_count;i++) {
+        struct elf_file *f=&socket->rights[i];
+        if (f->socket) elf_socket_close(f->socket);
+        if (f->temporary) elf_tmp_release(f->temp_slot);
+    }
+    if (socket->peer) elf_sockets[socket->peer-1].peer=0;
+    if (socket->pending) elf_socket_close(socket->pending);
+    memset(socket,0,sizeof(*socket));
+}
+
+
+static int elf_split_backing(struct vm *vm,uint64_t address) {
+    for (unsigned i=0;i<vm->elf_space->backing_count;++i) {
+        struct elf_backing *span=&vm->elf_space->backing[i];
+        if (address<=span->start||address>=span->end) continue;
+        if (vm->elf_space->backing_count==sizeof(vm->elf_space->backing)/sizeof(*vm->elf_space->backing)) return -12;
+        vm->elf_space->backing[vm->elf_space->backing_count++]=(struct elf_backing){
+            address,span->end,span->bytes+(size_t)(address-span->start),span->protection,span->readonly,span->shared
+        };
+        span->end=address;
+        break;
+    }
+    return 0;
+}
+
+static int elf_protect_high(struct vm *vm,uint64_t start,uint64_t length,uint64_t protection) {
+    if ((start&4095)||length>UINT64_MAX-4095||(protection&~UINT64_C(7))) return -22;
+    if (protection&4) return -95;
+    uint64_t size=(length+4095)&~UINT64_C(4095);
+    if (!size) return 0;
+    if (size>UINT64_MAX-start) return -22;
+    uint64_t end=start+size;
+    bool reserved=false;
+    for (unsigned i=0;i<vm->elf_space->reservation_count;++i) {
+        if (start>=vm->elf_space->reservations[i].start&&end<=vm->elf_space->reservations[i].end) {
+            reserved=true;
+            break;
+        }
+    }
+    if (!reserved) return -12;
+    if (elf_split_backing(vm,start)||elf_split_backing(vm,end)) return -12;
+
+    /* Preflight every gap before assigning permissions or allocating backing. */
+    uint64_t needed=0;
+    unsigned gaps=0;
+    for (unsigned pass=0;pass<2;++pass) {
+        for (uint64_t cursor=start;cursor<end;) {
+            uint64_t next=end;
+            struct elf_backing *existing=NULL;
+            for (unsigned i=0;i<vm->elf_space->backing_count;++i) {
+                struct elf_backing *span=&vm->elf_space->backing[i];
+                if (span->start==cursor) { existing=span; break; }
+                if (span->start>cursor&&span->start<next) next=span->start;
+            }
+            if (existing) {
+                if (existing->readonly&&(protection&2)) return -13;
+                if (pass) existing->protection=(unsigned)protection;
+                cursor=existing->end;
+                continue;
+            }
+            if (protection) {
+                uint64_t bytes=next-cursor;
+                if (!pass) { needed+=bytes; ++gaps; }
+                else {
+                    vm->elf_map_limit-=bytes;
+                    size_t offset=(size_t)(vm->elf_map_limit-vm->base);
+                    uint8_t *storage=vm->elf_space->storage+offset;
+                    memset(storage,0,(size_t)bytes);
+                    vm->elf_space->backing[vm->elf_space->backing_count++]=(struct elf_backing){
+                        cursor,next,storage,(unsigned)protection,false,false
+                    };
+                }
+            }
+            cursor=next;
+        }
+        if (!pass&&(needed>vm->elf_map_limit-vm->elf_map_next||
+            gaps>sizeof(vm->elf_space->backing)/sizeof(*vm->elf_space->backing)-vm->elf_space->backing_count)) return -12;
+    }
+    return 0;
+}
+
+static uint64_t elf_reserve(struct vm *vm,uint64_t hint,uint64_t size) {
+    const uint64_t minimum=UINT64_C(1)<<32, limit=UINT64_C(1)<<47;
+    if (!size||vm->elf_space->reservation_count==sizeof(vm->elf_space->reservations)/sizeof(*vm->elf_space->reservations))
+        return (uint64_t)(int64_t)-12;
+    uint64_t start=hint&~UINT64_C(4095);
+    if (start<minimum||start>=limit||size>limit-start) start=vm->elf_space->next_reservation;
+    for (unsigned i=0;i<vm->elf_space->reservation_count;) {
+        struct code_range span=vm->elf_space->reservations[i];
+        if (size>limit-start) return (uint64_t)(int64_t)-12;
+        if (start<span.end&&span.start<start+size) {
+            start=span.end;
+            i=0;
+        } else ++i;
+    }
+    if (size>limit-start) return (uint64_t)(int64_t)-12;
+    vm->elf_space->reservations[vm->elf_space->reservation_count++]=(struct code_range){start,start+size};
+    if (vm->elf_space->next_reservation<start+size) vm->elf_space->next_reservation=start+size;
+    return start;
+}
+
+static int elf_unreserve(struct vm *vm,uint64_t start,uint64_t length) {
+    if ((start&4095)||!length||length>UINT64_MAX-4095) return -22;
+    uint64_t size=(length+4095)&~UINT64_C(4095);
+    if (size>UINT64_MAX-start) return -22;
+    uint64_t end=start+size;
+    if (elf_split_backing(vm,start)||elf_split_backing(vm,end)) return -12;
+    for (unsigned i=0;i<vm->elf_space->reservation_count;) {
+        struct code_range *span=&vm->elf_space->reservations[i];
+        if (start>=span->end||end<=span->start) { ++i; continue; }
+        if (start<=span->start&&end>=span->end) {
+            *span=vm->elf_space->reservations[--vm->elf_space->reservation_count];
+            continue;
+        }
+        if (start<=span->start) span->start=end;
+        else if (end>=span->end) span->end=start;
+        else {
+            if (vm->elf_space->reservation_count==sizeof(vm->elf_space->reservations)/sizeof(*vm->elf_space->reservations))
+                return -12;
+            vm->elf_space->reservations[vm->elf_space->reservation_count++]=(struct code_range){end,span->end};
+            span->end=start;
+        }
+        ++i;
+    }
+    for (unsigned i=0;i<vm->elf_space->backing_count;) {
+        if (vm->elf_space->backing[i].start>=start&&vm->elf_space->backing[i].end<=end)
+            vm->elf_space->backing[i]=vm->elf_space->backing[--vm->elf_space->backing_count];
+        else ++i;
+    }
+    return 0;
+}
+
+static unsigned elf_stdio(const struct vm *vm,uint64_t fd) {
+    if (fd<3&&(vm->null_stdio&(1u<<fd))) return 4;
+    if (fd<3) return (vm->elf_closed_stdio&(1u<<fd))?0:(unsigned)fd+1;
+    return fd<ELF_FD_LIMIT&&vm->linux_files[fd-3].open?vm->linux_files[fd-3].stdio:0;
+}
+
+static int elf_dup(struct vm *vm,uint64_t fd,uint64_t minimum,bool cloexec) {
+    unsigned stream=elf_stdio(vm,fd);
+    bool valid_file=fd>=3&&fd<ELF_FD_LIMIT&&vm->linux_files[fd-3].open;
+    unsigned socket=valid_file?vm->linux_files[fd-3].socket:0;
+    if (!stream&&!valid_file) return -9;
+    if (minimum>=ELF_FD_LIMIT) return -22;
+    unsigned slot=minimum>3?(unsigned)minimum-3:0;
+    while (slot<ELF_FD_SLOTS&&vm->linux_files[slot].open) ++slot;
+    if (slot==ELF_FD_SLOTS) return -24;
+    memset(&vm->linux_files[slot],0,sizeof(vm->linux_files[slot]));
+    if (valid_file) {
+        vm->linux_files[slot]=vm->linux_files[fd-3];
+        if (vm->linux_files[slot].temporary)
+            ++elf_tmp_files[vm->linux_files[slot].temp_slot-1].refs;
+    }
+    vm->linux_files[slot].open=true;
+    vm->linux_files[slot].stdio=stream;
+    vm->linux_files[slot].socket=socket;
+    vm->linux_files[slot].descriptor_flags=cloexec;
+    if (socket) ++elf_sockets[socket-1].references;
+    if (vm->elf_space) {
+        bool epoll=valid_file&&vm->elf_space->epoll[fd-3];
+        vm->elf_space->epoll[slot]=epoll;
+        if (epoll) memcpy(vm->elf_space->watches[slot],vm->elf_space->watches[fd-3],
+                          sizeof(vm->elf_space->watches[slot]));
+        else memset(vm->elf_space->watches[slot],0,sizeof(vm->elf_space->watches[slot]));
+    }
+    return (int)slot+3;
+}
+
 static bool range(size_t start,size_t length,size_t maximum) {
     return start<=maximum && length<=maximum-start;
 }
+static uint8_t *memory_access(struct vm *vm,uint64_t addr,size_t length,bool write,size_t *available) {
+    uint8_t *storage=vm->elf_space?vm->elf_space->storage:arena;
+    size_t size=vm->elf_space?vm->elf_space->size:ARENA;
+    if (vm->elf_dynamic&&addr>=UINT64_C(1)<<32) {
+        /* Cache only a candidate index. Splits, unmaps and permission changes
+         * cannot leave a usable stale translation because each hit is checked. */
+        struct elf_address_space *space=vm->elf_space;
+        unsigned key=((addr>>12)^(addr>>24))&4095;
+        unsigned i=space->page_hint[key];
+        if (i>=space->backing_count||addr<space->backing[i].start||addr>=space->backing[i].end) {
+            for (i=0;i<space->backing_count;i++)
+                if (addr>=space->backing[i].start&&addr<space->backing[i].end) break;
+            if (i==space->backing_count) return NULL;
+            space->page_hint[key]=i;
+        }
+        struct elf_backing *span=&space->backing[i];
+        if (!(span->protection&(write?2:3))||length>span->end-addr) return NULL;
+        if (available) *available=(size_t)(span->end-addr);
+        return span->bytes+(size_t)(addr-span->start);
+    }
+    if (addr>=vm->base&&addr-vm->base<size) {
+        size_t offset=(size_t)(addr-vm->base), left=size-offset;
+        if (vm->windows&&vm->maps_ready&&offset<=UINT32_MAX) {
+            if (length>left||length>UINT32_MAX-offset) return NULL;
+            size_t page=offset>>12;
+            while (page<sizeof(image_mode)&&(page<<12)<size) {
+                unsigned mode=image_mode[page];
+                if (mode==1||(write&&mode&&mode!=4&&mode!=64)) break;
+                ++page;
+                if (!available&&(page<<12)>=offset+length) break;
+            }
+            if ((page<<12)<=offset||(page<<12)-offset<length) return NULL;
+            if (available&&(page<<12)-offset<left) left=(page<<12)-offset;
+        }
+        if (write&&length&&vm->elf_space&&length<=size-offset) {
+            for (size_t page=offset>>12;page<=((offset+length-1)>>12);page++)
+                if (vm->elf_space->write_blocked[page>>3]&(1u<<(page&7))) return NULL;
+        }
+        if (vm->elf_space&&offset>=size-ELF_STACK_BYTES) {
+            if (length>left) return NULL;
+            if (available) *available=left;
+            return vm->elf_space->stack+(offset-(size-ELF_STACK_BYTES));
+        }
+        if (vm->elf_space) {
+            if (addr>=vm->elf_map_limit) return NULL;
+            left=(size_t)(vm->elf_map_limit-addr);
+        }
+        if (length>left) return NULL;
+        if (available) *available=left;
+        return storage+offset;
+    }
+    if (vm->maps_ready) {
+        uint8_t *mapped=win_map_memory(addr,length,write,available);
+        if (mapped) return mapped;
+    }
+    if (!write&&vm->command_address&&addr>=vm->command_address) {
+        uint64_t offset=addr-vm->command_address;
+        uint8_t *block=(uint8_t *)vm->command_line;
+        size_t capacity=sizeof(vm->command_line);
+        if (offset>=capacity) {
+            offset-=capacity;
+            block=vm->ansi_command;
+            capacity=sizeof(vm->ansi_command);
+        }
+        if (offset<capacity) {
+            size_t left=capacity-(size_t)offset;
+            if (length>left) return NULL;
+            if (available) *available=left;
+            return block+(size_t)offset;
+        }
+    }
+    if (addr<vm->base||addr-vm->base!=size||length) return NULL;
+    if (available) *available=0;
+    return vm->elf_space?vm->elf_space->stack+ELF_STACK_BYTES:storage+size;
+}
 static uint8_t *memory(struct vm *vm,uint64_t addr,size_t length) {
-    if (addr<vm->base||addr-vm->base>ARENA||length>ARENA-(size_t)(addr-vm->base)) return NULL;
-    return arena+(size_t)(addr-vm->base);
+    return memory_access(vm,addr,length,true,NULL);
+}
+static const uint8_t *read_memory(struct vm *vm,uint64_t addr,size_t length) {
+    return memory_access(vm,addr,length,false,NULL);
+}
+static void put_u32(uint8_t *where,uint32_t value);
+static void elf_thread_init(struct vm *vm) {
+    if (vm->linux_thread_count) return;
+    vm->linux_thread_count=1;
+    vm->linux_current_thread=0;
+    vm->elf_space->threads[0]=(struct linux_thread_state){
+        .cpu=vm->cpu,.fs_base=vm->linux_fs_base,.clear_tid=vm->linux_clear_tid,.active=true
+    };
+}
+static unsigned elf_thread_wake(struct vm *vm,uint64_t address,unsigned count,uint32_t mask) {
+    unsigned woken=0;
+    for (unsigned i=0;i<vm->linux_thread_count&&woken<count;++i) {
+        struct linux_thread_state *thread=&vm->elf_space->threads[i];
+        if (thread->active&&thread->waiting&&thread->wait_address==address&&
+            (thread->wait_mask&mask)) {
+            thread->waiting=false;
+            thread->cpu.r[AX]=0;
+            ++woken;
+        }
+    }
+    return woken;
+}
+#ifdef __x86_64__
+static bool elf_monotonic_time(uint64_t *seconds,uint64_t *nanoseconds);
+static uint64_t epoch_ns;
+static int elf_deadline(struct vm *vm,uint64_t ptr,bool absolute,bool realtime,uint64_t *out) {
+    const uint8_t *ts=read_memory(vm,ptr,16);
+    if (!ts) return -14;
+    uint64_t sec=disk_le64(ts),ns=disk_le64(ts+8),now,sub;
+    if (ns>=1000000000||sec>(UINT64_MAX-ns)/1000000000) return -22;
+    if (!elf_monotonic_time(&now,&sub)) return -5;
+    now=now*1000000000+sub;
+    uint64_t when=sec*1000000000+ns;
+    if (!absolute) when=when>UINT64_MAX-now?UINT64_MAX:now+when;
+    else if (realtime) {
+        if (!epoch_ns) {
+            uint64_t epoch;
+            if (!rtc_epoch(&epoch)) return -5;
+            epoch_ns=epoch*1000000000-now;
+        }
+        when=when>epoch_ns?when-epoch_ns:0;
+    }
+    *out=when;
+    return when<=now?-110:0;
+}
+#endif
+static bool elf_thread_schedule(struct vm *vm) {
+    unsigned current=vm->linux_current_thread;
+    if (vm->linux_thread_count<2||current>=vm->linux_thread_count) return false;
+    struct linux_thread_state *running=&vm->elf_space->threads[current];
+    running->cpu=vm->cpu;
+    running->fs_base=vm->linux_fs_base;
+#ifdef __x86_64__
+    uint64_t seconds,nanos;
+    uint64_t now=elf_monotonic_time(&seconds,&nanos)?seconds*1000000000+nanos:0;
+#endif
+    for (unsigned step=1;step<=vm->linux_thread_count;++step) {
+        unsigned next=(current+step)%vm->linux_thread_count;
+        struct linux_thread_state *thread=&vm->elf_space->threads[next];
+#ifdef __x86_64__
+        if (thread->active&&thread->waiting&&thread->wake_ns&&now>=thread->wake_ns) {
+            thread->waiting=false;
+            thread->wake_ns=0;
+            thread->cpu.r[AX]=thread->wait_address?(uint64_t)(int64_t)-110:0;
+        }
+#endif
+        if (thread->active&&!thread->waiting) {
+            vm->linux_current_thread=next;
+            vm->cpu=thread->cpu;
+            vm->linux_fs_base=thread->fs_base;
+            return true;
+        }
+    }
+    if (running->active&&running->waiting) {
+        running->waiting=false;
+        vm->cpu.r[AX]=(uint64_t)(int64_t)-11;
+        running->cpu=vm->cpu;
+    }
+    return false;
+}
+static uint64_t elf_clone_thread(struct vm *vm,uint64_t flags,uint64_t stack,
+                                 uint64_t parent_address,uint64_t child_address,uint64_t tls) {
+    if (!(flags&UINT64_C(0x100))||!(flags&UINT64_C(0x800)))
+        return (uint64_t)(int64_t)-22;
+    elf_thread_init(vm);
+    unsigned slot=ELF_THREADS;
+    for (unsigned i=1;i<ELF_THREADS;++i)
+        if (!vm->elf_space->threads[i].active) { slot=i; break; }
+    if (slot==ELF_THREADS) return (uint64_t)(int64_t)-11;
+    if (!stack||!memory(vm,stack-1,1)) return (uint64_t)(int64_t)-14;
+    uint8_t *parent=(flags&UINT64_C(0x100000))?memory(vm,parent_address,4):NULL;
+    uint8_t *child=(flags&UINT64_C(0x1000000))?memory(vm,child_address,4):NULL;
+    if (((flags&UINT64_C(0x100000))&&!parent)||
+        ((flags&UINT64_C(0x1000000))&&!child)) return (uint64_t)(int64_t)-14;
+    uint32_t tid=++vm->linux_thread_serial+1;
+    if (parent) put_u32(parent,tid);
+    if (child) put_u32(child,tid);
+    struct linux_thread_state *current=&vm->elf_space->threads[vm->linux_current_thread];
+    vm->cpu.r[AX]=tid;
+    current->cpu=vm->cpu;
+    current->fs_base=vm->linux_fs_base;
+    current->active=true;
+    struct linux_thread_state next={
+        .cpu=vm->cpu,
+        .fs_base=(flags&UINT64_C(0x80000))?tls:vm->linux_fs_base,
+        .clear_tid=(flags&UINT64_C(0x200000))?child_address:0,
+        .active=true
+    };
+    next.cpu.r[AX]=0;
+    next.cpu.r[SP]=stack;
+    next.cpu.tid=tid;
+    next.cpu.retired=0;
+    vm->elf_space->threads[slot]=next;
+    if (vm->linux_thread_count<=slot) vm->linux_thread_count=slot+1;
+    return tid;
+}
+static void elf_thread_exit(struct vm *vm) {
+    if (vm->linux_current_thread>=vm->linux_thread_count) return;
+    struct linux_thread_state *thread=&vm->elf_space->threads[vm->linux_current_thread];
+    uint64_t clear=thread->clear_tid;
+    thread->active=false;
+    thread->waiting=false;
+    if (clear) {
+        uint8_t *word=memory(vm,clear,4);
+        if (word) put_u32(word,0);
+        (void)elf_thread_wake(vm,clear,ELF_THREADS,UINT32_MAX);
+    }
+}
+#define WIN_GATE UINT64_C(0x7fff11000000)
+static bool win_gate(const struct vm *vm,uint64_t address) {
+    return vm->windows&&vm->long_mode&&address-WIN_GATE<16*(ATTR_IMPORT_BASE+64)&&!(address&15);
+}
+static bool executable_address(const struct vm *vm,uint64_t address) {
+    if (win_gate(vm,address)) return true;
+    if (vm->windows&&win_virtual_code(address,1)) return true;
+    for (unsigned i=0;i<vm->code_count;++i)
+        if (address>=vm->code[i].start&&address<vm->code[i].end) return true;
+    return false;
 }
 static bool fetch(struct vm *vm,unsigned len,uint32_t *out) {
-    if (vm->ip<vm->code_start||vm->ip>vm->code_end||len>vm->code_end-vm->ip) return false;
-    const uint8_t *p=memory(vm,vm->ip,len);
+    if (vm->elf_dynamic&&(vm->cpu.ip<vm->cpu.code_start||vm->cpu.ip>=vm->cpu.code_end)&&
+        vm->cpu.ip>=vm->elf_main_code_start&&vm->cpu.ip<vm->elf_main_code_end) {
+        vm->cpu.code_start=vm->elf_main_code_start;
+        vm->cpu.code_end=vm->elf_main_code_end;
+    }
+    if ((vm->windows||vm->elf_dynamic)&&(vm->cpu.ip<vm->cpu.code_start||vm->cpu.ip>=vm->cpu.code_end)) {
+        unsigned i=0;
+        while (i<vm->code_count&&(vm->cpu.ip<vm->code[i].start||vm->cpu.ip>=vm->code[i].end)) ++i;
+        if (i==vm->code_count) {
+            if (!vm->windows||!win_virtual_code(vm->cpu.ip,len)) return false;
+            vm->cpu.code_start=vm->cpu.ip;
+            vm->cpu.code_end=vm->cpu.ip+len;
+        } else {
+            vm->cpu.code_start=vm->code[i].start;
+            vm->cpu.code_end=vm->code[i].end;
+        }
+    }
+    if (vm->cpu.ip<vm->cpu.code_start||vm->cpu.ip>vm->cpu.code_end||len>vm->cpu.code_end-vm->cpu.ip) return false;
+    const uint8_t *p;
+    if (vm->elf_dynamic&&vm->cpu.ip>=vm->base&&vm->cpu.ip<vm->elf_map_limit&&
+        len<=vm->elf_map_limit-vm->cpu.ip)
+        p=vm->elf_space->storage+(size_t)(vm->cpu.ip-vm->base);
+    else p=read_memory(vm,vm->cpu.ip,len);
     if (!p) return false;
-    *out=len==1?*p:le32(p);
-    vm->ip+=len;
+    *out=len==1?*p:len==2?le16(p):le32(p);
+    vm->cpu.ip+=len;
     return true;
 }
 static bool arena_string(struct vm *vm,uint64_t addr,const char *text,bool ignore_case) {
     size_t size=strlen(text)+1;
-    const uint8_t *p=memory(vm,addr,size);
+    const uint8_t *p=read_memory(vm,addr,size);
     if (!p) return false;
     for (size_t i=0;i<size;++i) {
         uint8_t c=p[i];
@@ -42,9 +899,26 @@ static bool arena_string(struct vm *vm,uint64_t addr,const char *text,bool ignor
     }
     return true;
 }
-static bool elf_load(const struct file *f,struct vm *vm) {
-    const uint8_t *d=f->data;
-    if (f->size<52||d[5]!=1||d[6]!=1||(d[4]!=1&&d[4]!=2)||le16(d+16)!=2) return false;
+struct executable {
+    const struct file *file;
+    unsigned index;
+    const struct exfat_node *node;
+    const char *arguments;
+};
+static bool read_executable(const struct executable *source,size_t offset,void *data,size_t size) {
+    if (!range(offset,size,source->file->size)) return false;
+    if (source->node) return exfat_read(source->node,offset,data,size);
+    if (!source->file->data) return disk_read_at(source->index,offset,data,size);
+    memcpy(data,source->file->data+offset,size);
+    return true;
+}
+static bool elf_load(const struct executable *source,struct vm *vm) {
+    const struct file *f=source->file;
+    uint8_t header[64],programs[32*56];
+    if (!read_executable(source,0,header,sizeof(header))) return false;
+    const uint8_t *d=header;
+    if (f->size<52||d[5]!=1||d[6]!=1||(d[4]!=1&&d[4]!=2)||
+        (le16(d+16)!=2&&le16(d+16)!=3)) return false;
     vm->long_mode=d[4]==2;
     if (vm->long_mode && f->size<64) return false;
     if (le16(d+18)!=(vm->long_mode?62:3)) return false;
@@ -52,11 +926,120 @@ static bool elf_load(const struct file *f,struct vm *vm) {
     unsigned phsize=le16(d+(vm->long_mode?54:42)), count=le16(d+(vm->long_mode?56:44));
     if (vm->long_mode && (le32(d+28)||le32(d+36))) return false;
     if (phsize!=(vm->long_mode?56:32)||count>32||!range(ph,(size_t)count*phsize,f->size)) return false;
-    vm->base=entry&0xfff00000u;
+    if (!read_executable(source,ph,programs,(size_t)count*phsize)) return false;
+    uint32_t bias=le16(d+16)==3?0x40000000u:0;
+    uint32_t lowest=UINT32_MAX,highest=0;
+    const uint8_t *interp=NULL;
+    for (unsigned i=0;i<count;++i) {
+        const uint8_t *p=programs+i*phsize;
+        if (le32(p)==3) {
+            if (interp) return false;
+            interp=p;
+            continue;
+        }
+        if (le32(p)!=1) continue;
+        uint32_t va=le32(p+(vm->long_mode?16:8));
+        uint32_t memsz=le32(p+(vm->long_mode?40:20));
+        if (vm->long_mode&&(le32(p+20)||le32(p+44))) return false;
+        if (va>UINT32_MAX-bias||memsz>UINT32_MAX-va-bias) return false;
+        va+=bias;
+        if (va<lowest) lowest=va;
+        if (va+memsz>highest) highest=va+memsz;
+    }
+    if (lowest==UINT32_MAX||entry>UINT32_MAX-bias) return false;
+    entry+=bias;
+    vm->base=lowest&~(uint32_t)4095;
+    uint8_t interpreter_header[64],interpreter_programs[32*56];
+    struct file interpreter_file={0};
+    struct executable interpreter_source={0};
+    struct exfat_node interpreter_node;
+    char interpreter_path[GUEST_PATH_MAX];
+    unsigned interpreter_count=0,interpreter_phsize=0;
+    uint32_t interpreter_entry=0,interpreter_bias=0,interpreter_high=0;
+    if (interp) {
+        vm->elf_dynamic=true;
+        if (!vm->long_mode||le32(interp+12)||le32(interp+36)) return false;
+        uint32_t off=le32(interp+8),length=le32(interp+32);
+        char *path=interpreter_path;
+        if (length<2||length>sizeof(interpreter_path)||!read_executable(source,off,path,length)||
+            path[length-1]||path[0]!='/') return false;
+        interpreter_file.name=path;
+        const struct file *candidate=NULL;
+        if (disk_system_file(path,&interpreter_node)&&interpreter_node.length<=SIZE_MAX) {
+            interpreter_file=(struct file){path,NULL,(size_t)interpreter_node.length};
+            interpreter_source=(struct executable){.file=&interpreter_file,.node=&interpreter_node};
+        } else candidate=installed_find(path);
+        if (!candidate&&!interpreter_source.node) {
+            for (unsigned i=0;disk_file_at(i);++i)
+                if (eq(disk_file_at(i)->name,path+1)) { candidate=disk_open_file(i); break; }
+        }
+        if (candidate) {
+            interpreter_file=*candidate;
+            interpreter_source.file=&interpreter_file;
+        }
+        if (!interpreter_source.file) {
+            print(tr("ELF yükleyici bulunamadı: ","ELF interpreter not found: "));
+            print(path); print("\n");
+            return false;
+        }
+        if (!read_executable(&interpreter_source,0,interpreter_header,sizeof(interpreter_header))) return false;
+        const uint8_t *h=interpreter_header;
+        if (memcmp(h,"\x7f" "ELF",4)||h[4]!=2||h[5]!=1||le16(h+16)!=3||le16(h+18)!=62||
+            le32(h+28)||le32(h+36)) return false;
+        interpreter_entry=le32(h+24);
+        interpreter_phsize=le16(h+54);
+        interpreter_count=le16(h+56);
+        uint32_t table=le32(h+32);
+        if (interpreter_phsize!=56||interpreter_count>32||
+            !read_executable(&interpreter_source,table,interpreter_programs,(size_t)interpreter_count*56)) return false;
+        interpreter_bias=(highest+65535u)&~65535u;
+        if (interpreter_bias<highest) return false;
+        for (unsigned i=0;i<interpreter_count;++i) {
+            const uint8_t *p=interpreter_programs+i*56;
+            if (le32(p)!=1) continue;
+            uint32_t va=le32(p+16),memsz=le32(p+40);
+            if (le32(p+20)||le32(p+44)||va>UINT32_MAX-interpreter_bias||
+                memsz>UINT32_MAX-va-interpreter_bias) return false;
+            if (interpreter_bias+va+memsz>interpreter_high) interpreter_high=interpreter_bias+va+memsz;
+        }
+        if (!interpreter_high||interpreter_entry>UINT32_MAX-interpreter_bias) return false;
+        highest=interpreter_high;
+    }
+    if (highest<vm->base) return false;
+    uint32_t image_size=highest-(uint32_t)vm->base;
+    if (interp) {
+        if (!extra_arena||extra_capacity<=ELF_STACK_BYTES) return false;
+        size_t available=extra_capacity-ELF_STACK_BYTES;
+        image_size=available>UINT32_MAX?UINT32_MAX:(uint32_t)available;
+        if (image_size>UINT32_MAX-vm->base-ELF_STACK_BYTES)
+            image_size=(uint32_t)(UINT32_MAX-vm->base-ELF_STACK_BYTES);
+        image_size&=~4095u;
+        if (highest-vm->base>image_size||image_size-(highest-vm->base)<4095u) return false;
+    }
+    if (interp) {
+        arena=extra_arena;
+        arena_size=(size_t)image_size+ELF_STACK_BYTES;
+        arena_capacity=extra_capacity;
+        /* ld.so uses the zeroed tail of its last load page for early allocations. */
+        memset(arena,0,((size_t)highest-(uint32_t)vm->base+4095)&~(size_t)4095);
+        memset(arena+image_size,0,ELF_STACK_BYTES);
+    } else if (!prepare_arena(image_size)) return false;
+    if (interp) {
+        vm->elf_map_next=(highest+4095u)&~4095u;
+        vm->elf_map_limit=vm->base+image_size;
+        vm->elf_space=vm->elf_child_process?&render_spaces[vm->pid-2]:&elf_initial_space;
+        memset(vm->elf_space,0,sizeof(*vm->elf_space));
+        vm->elf_space->storage=arena;
+        vm->elf_space->stack=arena+image_size;
+        vm->elf_space->size=ARENA;
+        if (!vm->elf_child_process) memset(elf_sockets,0,sizeof(elf_sockets));
+        if (!vm->elf_child_process) memset(elf_watches,0,sizeof(elf_watches));
+        vm->elf_space->next_reservation=UINT64_C(1)<<32;
+    }
     if (vm->base>UINT32_MAX-ARENA) return false;
     for (unsigned i=0;i<count;++i) {
-        const uint8_t *p=d+ph+i*phsize;
-        if (le32(p)==3) return false; /* PT_INTERP */
+        const uint8_t *p=programs+i*phsize;
+        if (le32(p)==3) continue;
         if (le32(p)!=1) continue;
         uint32_t off,va,filesz,memsz,flags;
         if (vm->long_mode) {
@@ -65,16 +1048,55 @@ static bool elf_load(const struct file *f,struct vm *vm) {
         } else {
             off=le32(p+4); va=le32(p+8); filesz=le32(p+16); memsz=le32(p+20); flags=le32(p+24);
         }
-        if (va<vm->base||!range(va-vm->base,memsz,STACK)||filesz>memsz||!range(off,filesz,f->size)) return false;
-        memcpy(arena+va-vm->base,d+off,filesz);
-        if ((flags&1)&&entry>=va&&entry-va<filesz) { vm->code_start=va; vm->code_end=va+filesz; }
+        va+=bias;
+        if (va<vm->base||!range(va-vm->base,memsz,interp?image_size:STACK)||filesz>memsz||!range(off,filesz,f->size)) return false;
+        if (!read_executable(source,off,arena+va-vm->base,filesz)) return false;
+        if ((flags&1)&&entry>=va&&entry-va<filesz) { vm->cpu.code_start=va; vm->cpu.code_end=va+filesz; }
     }
-    vm->ip=entry;
-    return vm->code_end!=0;
+    if (!vm->cpu.code_end) return false;
+    if (interp) {
+        vm->elf_main_code_start=vm->cpu.code_start;
+        vm->elf_main_code_end=vm->cpu.code_end;
+        vm->elf_entry=entry;
+        vm->elf_interp_base=interpreter_bias;
+        vm->elf_phnum=count;
+        vm->elf_phsize=phsize;
+        for (unsigned i=0;i<count;++i) {
+            const uint8_t *p=programs+i*phsize;
+            uint32_t va=le32(p+(vm->long_mode?16:8));
+            uint32_t offset=le32(p+(vm->long_mode?8:4));
+            uint32_t length=le32(p+(vm->long_mode?32:16));
+            if (le32(p)==6) vm->elf_phdr=bias+va;
+            if (le32(p)==1&&offset<=ph&&ph-offset<length)
+                vm->elf_phdr=bias+va+ph-offset;
+        }
+        if (!vm->elf_phdr) return false;
+        vm->cpu.code_start=vm->cpu.code_end=0;
+        interpreter_entry+=interpreter_bias;
+        for (unsigned i=0;i<interpreter_count;++i) {
+            const uint8_t *p=interpreter_programs+i*56;
+            if (le32(p)!=1) continue;
+            uint32_t off=le32(p+8),va=le32(p+16)+interpreter_bias;
+            uint32_t filesz=le32(p+32),memsz=le32(p+40);
+            if (le32(p+12)||le32(p+36)||filesz>memsz||
+                !range(va-vm->base,memsz,image_size)||!range(off,filesz,interpreter_file.size)||
+                !read_executable(&interpreter_source,off,arena+va-vm->base,filesz)) return false;
+            if ((le32(p+4)&1)&&interpreter_entry>=va&&interpreter_entry-va<filesz) {
+                vm->cpu.code_start=va;
+                vm->cpu.code_end=va+filesz;
+            }
+        }
+        if (!vm->cpu.code_end) return false;
+        vm->cpu.ip=interpreter_entry;
+        vm->code[vm->code_count++]=(struct code_range){vm->elf_main_code_start,vm->elf_main_code_end};
+        vm->code[vm->code_count++]=(struct code_range){vm->cpu.code_start,vm->cpu.code_end};
+        vm->elf_dynamic=true;
+    } else vm->cpu.ip=entry;
+    return true;
 }
 static bool pe_prefix(struct vm *vm,uint64_t address,const char *prefix) {
     size_t len=strlen(prefix);
-    const uint8_t *data=memory(vm,address,len);
+    const uint8_t *data=read_memory(vm,address,len);
     if (!data) return false;
     for (size_t i=0;i<len;++i) {
         uint8_t c=data[i];
@@ -84,196 +1106,7718 @@ static bool pe_prefix(struct vm *vm,uint64_t address,const char *prefix) {
     return true;
 }
 static const char *win_string(struct vm *vm,uint64_t address,size_t limit) {
-    const uint8_t *data=memory(vm,address,1);
+    size_t max;
+    const uint8_t *data=memory_access(vm,address,1,false,&max);
     if (!data) return NULL;
-    size_t max=(size_t)(arena+ARENA-data);
     if (limit>max) limit=max;
     for (size_t i=0;i<limit;++i) if (!data[i]) return (const char *)data;
     return NULL;
 }
-static bool pe_imports(struct vm *vm,uint32_t rva,uint32_t size) {
-    if (!range(rva,size,STACK)) return false;
-    unsigned stride=vm->long_mode?8:4;
-    for (uint32_t i=0;i+20<=size;i+=20) {
-        uint8_t *p=arena+rva+i;
-        uint32_t module=le32(p+12), iat=le32(p+16), lookup=le32(p);
-        if (!iat&&!module&&!lookup) return vm->iat[WIN_EXIT]!=0;
-        if (!lookup) lookup=iat;
-        bool crt=module<STACK&&(arena_string(vm,vm->base+module,"msvcrt.dll",true)||
-                                arena_string(vm,vm->base+module,"ucrtbase.dll",true));
-        bool kernel=module<STACK && arena_string(vm,vm->base+module,"kernel32.dll",true);
-        if (!crt&&!kernel) {
-            vm->needs_msvc=module<STACK&&(pe_prefix(vm,vm->base+module,"vcruntime")||
-                                         pe_prefix(vm,vm->base+module,"msvcp"));
-            return false;
-        }
-        for (unsigned j=0;j<32;++j) {
-            if (!range(lookup,(j+1)*stride,STACK)||!range(iat,(j+1)*stride,STACK)) return false;
-            const uint8_t *thunk=arena+lookup+j*stride;
-            uint32_t spec=le32(thunk);
-            if (vm->long_mode&&le32(thunk+4)) return false;
-            if (!spec) break;
-            if (!range(spec,3,STACK)) return false;
-            static const char *const imports[]={"puts","ExitProcess","GetStdHandle","WriteFile","GetLastError",
-                "CreateDirectoryA","CreateFileA","CloseHandle","memcpy","memset","strlen"};
-            unsigned index=0;
-            while (index<WIN_IMPORTS&&
-                   ((((index==WIN_PUTS||index>=WIN_MEMCPY))!=crt)||!arena_string(vm,vm->base+spec+2,imports[index],false))) ++index;
-            if (index==WIN_IMPORTS||vm->iat[index]) return false;
-            vm->iat[index]=vm->base+iat+j*stride;
-            if (j==31) return false;
-        }
+static void unsupported_import(struct vm *vm,const char *dll,const char *symbol) {
+#ifdef ORUX_TRACE_PE_IMPORTS
+    print("PE missing: "); print(dll); print("!"); print(symbol?symbol:"#ordinal"); print("\n");
+#endif
+    if (!vm->missing_count) {
+        vm->missing_module=dll;
+        vm->missing_symbol=symbol;
     }
-    return false;
-}
-static bool pe_load(const struct file *f,struct vm *vm) {
-    const uint8_t *d=f->data;
-    if (f->size<64) return false;
-    uint32_t pe=le32(d+60);
-    if (!range(pe,24,f->size)||memcmp(d+pe,"PE\0\0",4)) return false;
-    vm->windows=true;
-    vm->long_mode=le16(d+pe+4)==0x8664;
-    if (!vm->long_mode&&le16(d+pe+4)!=0x14c) return false;
-    unsigned count=le16(d+pe+6), optsize=le16(d+pe+20), dirs=vm->long_mode?112:96;
-    const uint8_t *opt=d+pe+24;
-    if (optsize<dirs+16||!range((size_t)pe+24,optsize+(size_t)count*40,f->size)||!count||count>32||
-        le16(opt)!=(vm->long_mode?0x20b:0x10b)||le32(opt+dirs-4)<2) return false;
-    if (optsize>=dirs+120&&le32(opt+dirs-4)>14&&le32(opt+dirs+112)&&le32(opt+dirs+116)) {
-        vm->needs_clr=true;
-        return false;
-    }
-    vm->base=le32(opt+(vm->long_mode?24:28));
-    if (vm->long_mode) vm->base|=(uint64_t)le32(opt+28)<<32;
-    uint32_t entry=le32(opt+16);
-    if (vm->base>(vm->long_mode?UINT64_MAX:UINT32_MAX)-ARENA||entry>=STACK) return false;
-    for (unsigned i=0;i<count;++i) {
-        const uint8_t *p=opt+optsize+i*40;
-        uint32_t va=le32(p+12), len=le32(p+16), off=le32(p+20);
-        if (!range(va,len,STACK)||!range(off,len,f->size)) return false;
-        memcpy(arena+va,d+off,len);
-        if ((le32(p+36)&0x20000000)&&entry>=va&&entry-va<len) {
-            vm->code_start=vm->base+va;
-            vm->code_end=vm->code_start+len;
-        }
-    }
-    vm->ip=vm->base+entry;
-    return vm->code_end && pe_imports(vm,le32(opt+dirs+8),le32(opt+dirs+12));
+    ++vm->missing_count;
 }
 static void put_u32(uint8_t *where,uint32_t value) {
     for (unsigned i=0;i<4;++i) where[i]=(uint8_t)(value>>(8*i));
 }
+static void put_pointer(uint8_t *where,uint64_t value,unsigned word) {
+    if (word==1) { where[0]=(uint8_t)value; return; }
+    if (word==2) {
+        where[0]=(uint8_t)value;
+        where[1]=(uint8_t)(value>>8);
+        return;
+    }
+    put_u32(where,(uint32_t)value);
+    if (word==8) put_u32(where+4,(uint32_t)(value>>32));
+}
+static bool image_range(const struct pe_image *image,uint32_t offset,size_t length) {
+    return range(offset,length,image->size);
+}
+static const char *image_string(const struct pe_image *image,uint32_t offset) {
+    if (offset>=image->size) return NULL;
+    const char *text=(const char *)arena+image->offset+offset;
+    size_t max=image->size-offset;
+    if (max>128) max=128;
+    for (size_t i=0;i<max;++i) if (!text[i]) return text;
+    return NULL;
+}
+static struct pe_directory directory(const uint8_t *opt,unsigned size,unsigned dirs,unsigned id) {
+    unsigned entry=dirs+id*8;
+    if (le32(opt+dirs-4)<=id||size<entry+8) return (struct pe_directory){0};
+    return (struct pe_directory){le32(opt+entry),le32(opt+entry+4)};
+}
+static bool pe_relocate(struct vm *vm,const struct pe_image *image,struct pe_directory dir,uint64_t preferred) {
+    uint64_t delta=(vm->base+image->offset)-preferred;
+    if (!delta) return true;
+    if (!dir.rva||!dir.size||!image_range(image,dir.rva,dir.size)) return false;
+    uint8_t *base=arena+image->offset;
+    for (uint32_t offset=0;offset<dir.size;) {
+        if (!range(offset,8,dir.size)) return false;
+        const uint8_t *block=base+dir.rva+offset;
+        uint32_t page=le32(block), bytes=le32(block+4);
+        if (bytes<8||(bytes&1)||!range(offset,bytes,dir.size)) return false;
+        for (unsigned i=8;i<bytes;i+=2) {
+            unsigned entry=le16(block+i), kind=entry>>12, within=entry&4095;
+            if (!kind) continue;
+            unsigned word=vm->long_mode?8:4;
+            if (kind!=(vm->long_mode?10u:3u)||page>UINT32_MAX-within||
+                !image_range(image,page+within,word)) return false;
+            uint32_t rva=page+within;
+            /* Keep relocation records immutable while they are being traversed. */
+            if ((uint64_t)rva+word>dir.rva&&rva<(uint64_t)dir.rva+dir.size) return false;
+            uint8_t *slot=base+rva;
+            uint64_t value=le32(slot);
+            if (word==8) value|=(uint64_t)le32(slot+4)<<32;
+            put_pointer(slot,value+delta,word);
+        }
+        offset+=bytes;
+    }
+    return true;
+}
+static bool pe_map(const struct executable *source,struct vm *vm,const char *name,bool dll) {
+    uint8_t dos[64], coff[24], headers[1024+32*40];
+    if (!read_executable(source,0,dos,sizeof(dos))||memcmp(dos,"MZ",2)) return false;
+    uint32_t pe=le32(dos+60);
+    if (!read_executable(source,pe,coff,sizeof(coff))||memcmp(coff,"PE\0\0",4)||
+        ((le16(coff+22)&0x2000)!=0)!=dll) return false;
+    bool wide=le16(coff+4)==0x8664;
+    if ((!wide&&le16(coff+4)!=0x14c)||(dll&&wide!=vm->long_mode)) return false;
+    unsigned count=le16(coff+6), optsize=le16(coff+20), dirs=wide?112:96;
+    const uint8_t *opt=headers;
+    if (optsize<dirs||optsize>1024||!count||count>32||
+        !read_executable(source,(size_t)pe+sizeof(coff),headers,optsize+(size_t)count*40)||
+        le16(opt)!=(wide?0x20b:0x10b)) return false;
+    if (directory(opt,optsize,dirs,14).rva) {
+        if (!dll) vm->needs_clr=true;
+        return false;
+    }
+    uint32_t size=le32(opt+56), entry=le32(opt+16), headers_size=le32(opt+60);
+    if (!size||entry>=size||vm->image_count==MAX_PE_IMAGES) return false;
+    uint64_t preferred=le32(opt+(wide?24:28));
+    if (wide) preferred|=(uint64_t)le32(opt+28)<<32;
+    uint32_t offset=0;
+    if (dll) {
+        if (vm->image_used>UINT32_MAX-65535) return false;
+        offset=(vm->image_used+65535)&~65535u;
+    } else {
+        vm->windows=true;
+        vm->long_mode=wide;
+        vm->base=preferred;
+        if (!vm->child) {
+            if (extra_arena&&((!source->file->data&&extra_capacity>=LEGACY_SIZE)||size>LEGACY_SIZE-STACK_BYTES)) {
+                arena=extra_arena;
+                arena_capacity=extra_capacity;
+            } else {
+                arena=legacy_arena;
+                arena_capacity=LEGACY_SIZE;
+            }
+        }
+    }
+    uint64_t required=(uint64_t)offset+size+STACK_BYTES;
+    uint64_t ceiling=wide?UINT64_MAX:UINT32_MAX;
+    size_t limit=vm->maps_ready?win_map_image_limit():arena_capacity;
+    if (required>limit||required>UINT32_MAX||vm->base>ceiling-required) {
+        vm->image_too_large=true;
+        return false;
+    }
+    arena_size=(size_t)required<LEGACY_SIZE?LEGACY_SIZE:(size_t)required;
+    memset(arena+offset,0,dll?size+STACK_BYTES:arena_size);
+    memset(image_mode+(offset>>12),0,((dll?(size_t)size+STACK_BYTES:arena_size)+4095)>>12);
+    struct pe_image image={
+        .offset=offset,.size=size,.entry_rva=entry,.imports=directory(opt,optsize,dirs,1),
+        .tls=directory(opt,optsize,dirs,9),.exceptions=directory(opt,optsize,dirs,3),.exports=directory(opt,optsize,dirs,0),.init=dll&&(entry||directory(opt,optsize,dirs,9).rva)
+    };
+    strcopy(image.name,name?name:source->file->name,sizeof(image.name));
+    uint8_t *base=arena+offset;
+    if (headers_size&&(!image_range(&image,0,headers_size)||!read_executable(source,0,base,headers_size))) return false;
+    unsigned old_code=vm->code_count;
+    for (unsigned i=0;i<count;++i) {
+        const uint8_t *p=opt+optsize+i*40;
+        uint32_t va=le32(p+12), len=le32(p+16), off=le32(p+20);
+        if (!image_range(&image,va,len)||!read_executable(source,off,base+va,len)) goto invalid;
+        unsigned flags=le32(p+36),span=le32(p+8);
+        if (span<len) span=len;
+        if (span&&image_range(&image,va,span)) {
+            unsigned mode=flags&0x20000000?(flags&0x80000000?64:32):(flags&0x80000000?4:2);
+            for (size_t j=(offset+va)>>12;j<=((offset+va+span-1)>>12);++j) image_mode[j]=mode;
+        }
+        if (!(flags&0x20000000)||!len) continue;
+        if (vm->code_count==MAX_PE_CODE) goto invalid;
+        vm->code[vm->code_count++]=(struct code_range){vm->base+offset+va,vm->base+offset+va+len};
+    }
+    if (!pe_relocate(vm,&image,directory(opt,optsize,dirs,5),preferred)) goto invalid;
+    vm->images[vm->image_count++]=image;
+    vm->image_used=offset+size;
+    if (!dll) vm->cpu.ip=vm->base+entry;
+    return true;
+invalid:
+    vm->code_count=old_code;
+    return false;
+}
+static bool same_library(const char *a,const char *b) {
+    while (*a&&*b) {
+        unsigned x=(uint8_t)*a++, y=(uint8_t)*b++;
+        if (x>='A'&&x<='Z') x+=32;
+        if (y>='A'&&y<='Z') y+=32;
+        if (x!=y) return false;
+    }
+    return !*a&&!*b;
+}
+static const struct pe_image *local_image(struct vm *vm,const char *name) {
+    size_t length=strlen(name);
+    if (length<5||!same_library(name+length-4,".dll")) return NULL;
+    for (const char *p=name;*p;++p) if (*p=='/'||*p=='\\'||*p==':') return NULL;
+    for (unsigned i=1;i<vm->image_count;++i)
+        if (same_library(name,vm->images[i].name)) return &vm->images[i];
+    if (vm->child) {
+        char path[GUEST_PATH_MAX];
+        size_t prefix=strlen(vm->image_directory);
+        if (prefix+(prefix!=0)+length>=sizeof(path)) return NULL;
+        memcpy(path,vm->image_directory,prefix);
+        if (prefix) path[prefix++]='/';
+        memcpy(path+prefix,name,length+1);
+        struct exfat_node node;
+        if (disk_guest_stat(path,&node,NULL)!=GUEST_DISK_OK||node.directory||node.length>SIZE_MAX) return NULL;
+        const struct file file={name,NULL,(size_t)node.length};
+        const struct executable source={.file=&file,.node=&node};
+        return pe_map(&source,vm,name,true)?&vm->images[vm->image_count-1]:NULL;
+    }
+    for (unsigned i=0;disk_file_at(i);++i) {
+        const struct file *file=disk_file_at(i);
+        if (disk_is_directory(i)||!same_library(file->name,name)) continue;
+        const struct executable source={.file=file,.index=i};
+        return pe_map(&source,vm,name,true)?&vm->images[vm->image_count-1]:NULL;
+    }
+    return NULL;
+}
+static uint64_t pe_export(struct vm *vm,const struct pe_image *image,const char *symbol,unsigned ordinal) {
+    struct pe_directory dir=image->exports;
+    if (!dir.rva||dir.size<40||!image_range(image,dir.rva,dir.size)) return 0;
+    const uint8_t *base=arena+image->offset;
+    const uint8_t *table=base+dir.rva;
+    uint32_t first=le32(table+16), funcs=le32(table+20), names=le32(table+24);
+    uint32_t addresses=le32(table+28), strings=le32(table+32), ordinals=le32(table+36), idx=funcs;
+    if (funcs>image->size/4||!image_range(image,addresses,funcs*4u)) return 0;
+    if (!symbol) {
+        if (ordinal>=first) idx=ordinal-first;
+    } else {
+        if (names>image->size/4||!image_range(image,strings,names*4u)||
+            !image_range(image,ordinals,names*2u)) return 0;
+        for (unsigned i=0;i<names;++i) {
+            const char *name=image_string(image,le32(base+strings+4*i));
+            if (name&&eq(name,symbol)) { idx=le16(base+ordinals+2*i); break; }
+        }
+    }
+    if (idx>=funcs) return 0;
+    uint32_t target=le32(base+addresses+4*idx);
+    if (!target||!image_range(image,target,1)||(target>=dir.rva&&target-dir.rva<dir.size)) return 0;
+    uint64_t address=vm->base+image->offset+target;
+    for (unsigned i=0;i<vm->code_count;++i)
+        if (address>=vm->code[i].start&&address<vm->code[i].end) return address;
+    return 0;
+}
+
+static const char *const names[WIN_IMPORTS]={
+        [WIN_EXIT]="ExitProcess",[WIN_HANDLE]="GetStdHandle",[WIN_WRITE]="WriteFile",
+        [WIN_ERROR]="GetLastError",[WIN_CREATE_DIR]="CreateDirectoryA",[WIN_CREATE_FILE]="CreateFileA",
+        [WIN_ENCODE_POINTER]="EncodePointer",[WIN_DECODE_POINTER]="DecodePointer",
+        [WIN_CLOSE]="CloseHandle",[WIN_CURRENT_PROCESS]="GetCurrentProcess",[WIN_CURRENT_THREAD]="GetCurrentThread",
+        [WIN_PROCESS_ID]="GetCurrentProcessId",[WIN_THREAD_ID]="GetCurrentThreadId",[WIN_SET_ERROR]="SetLastError",
+        [WIN_LOAD_A]="LoadLibraryA",[WIN_LOAD_W]="LoadLibraryW",[WIN_LOAD_EX_A]="LoadLibraryExA",[WIN_LOAD_EX_W]="LoadLibraryExW",
+        [WIN_MODULE_A]="GetModuleHandleA",[WIN_MODULE_W]="GetModuleHandleW",[WIN_FREE_LIBRARY]="FreeLibrary",[WIN_GET_PROC]="GetProcAddress",
+        [WIN_FLS_ALLOC]="FlsAlloc",[WIN_FLS_FREE]="FlsFree",[WIN_FLS_GET]="FlsGetValue",[WIN_FLS_SET]="FlsSetValue",
+        [WIN_TLS_ALLOC]="TlsAlloc",[WIN_TLS_FREE]="TlsFree",[WIN_TLS_GET]="TlsGetValue",[WIN_TLS_SET]="TlsSetValue",
+        [WIN_ADD_VEH]="AddVectoredExceptionHandler",[WIN_REMOVE_VEH]="RemoveVectoredExceptionHandler",
+        [WIN_RAISE_EXCEPTION]="RaiseException",
+        [WIN_DEBUG_BREAK]="DebugBreak",[WIN_DEBUGGER_PRESENT]="IsDebuggerPresent",
+        [WIN_QUERY_PROCESS_ID]="GetProcessId",[WIN_QUERY_THREAD_ID]="GetThreadId",
+        [WIN_PROCESS_EXIT_CODE]="GetExitCodeProcess",[WIN_THREAD_STACK_LIMITS]="GetCurrentThreadStackLimits",
+        [WIN_ENUM_LOCALES_W]="EnumSystemLocalesW",[WIN_ENUM_LOCALES]="EnumSystemLocalesEx",[WIN_USER_LOCALE]="GetUserDefaultLocaleName",
+        [WIN_SYSTEM_LOCALE]="GetSystemDefaultLocaleName",[WIN_COMPARE_STRING]="CompareStringW",[WIN_COMPARE_ORDINAL]="CompareStringOrdinal",
+        [WIN_CREATE_FILE_W]="CreateFileW",
+        [WIN_READ]="ReadFile",
+        [WIN_MODULE_FILENAME]="GetModuleFileNameW",
+        [WIN_CREATE_PROCESS]="CreateProcessW",[WIN_WAIT_SINGLE]="WaitForSingleObject",
+        [WIN_RESUME_THREAD]="ResumeThread",[WIN_THREAD_EXIT_CODE]="GetExitCodeThread",
+        [WIN_COMMAND_W]="GetCommandLineW",[WIN_COMMAND_A]="GetCommandLineA",
+        [WIN_CREATE_THREAD]="CreateThread",[WIN_SWITCH_THREAD]="SwitchToThread",
+        [WIN_REMOTE_THREAD]="CreateRemoteThread",
+        [WIN_SUSPEND_THREAD]="SuspendThread",[WIN_EXIT_THREAD]="ExitThread",
+        [WIN_WAIT_MANY]="WaitForMultipleObjects",
+        [WIN_EXPAND]="ExpandEnvironmentStringsW",[WIN_ENV]="GetEnvironmentVariableW",
+        [WIN_WINDIR]="GetWindowsDirectoryW",[WIN_SYSDIR]="GetSystemDirectoryW",
+        [WIN_TEMP_PATH]="GetTempPathW",
+        [WIN_FORMAT_A]="FormatMessageA",[WIN_FORMAT_W]="FormatMessageW",[WIN_LOCAL_FREE]="LocalFree",
+        [WIN_GET_ENV_BLOCK]="GetEnvironmentStringsW",[WIN_FREE_ENV_BLOCK]="FreeEnvironmentStringsW",
+        [WIN_FLUSH_FILE]="FlushFileBuffers",
+        [WIN_FILETIME_SYSTEM]="FileTimeToSystemTime",
+        [WIN_ACP]="GetACP",
+        [WIN_OEMCP]="GetOEMCP",
+        [WIN_CONSOLE_CP]="GetConsoleOutputCP",
+        [WIN_SYSTEM_ID]="GetSystemDefaultLCID",
+        [WIN_USER_ID]="GetUserDefaultLCID",
+        [WIN_THREAD_LOCALE]="GetThreadLocale",
+        [WIN_USER_LANG]="GetUserDefaultLangID",
+        [WIN_VALID_LOCALE]="IsValidLocale",
+        [WIN_CPINFO]="GetCPInfo",
+        [WIN_TO_WIDE]="MultiByteToWideChar",
+        [WIN_TO_BYTES]="WideCharToMultiByte",
+        [WIN_HOSTNAME]="GetComputerNameExW",
+        [WIN_GET_MODE]="GetConsoleMode",
+        [WIN_SET_MODE]="SetConsoleMode",
+        [WIN_DRIVE_TYPE]="GetDriveTypeW",
+        [WIN_CPU_NUMBER]="GetCurrentProcessorNumber",
+        [WIN_SCREEN_INFO]="GetConsoleScreenBufferInfo",
+        [WIN_READ_CONSOLE]="ReadConsoleW",
+        [WIN_WRITE_CONSOLE]="WriteConsoleW",
+        [WIN_DEBUG_A]="OutputDebugStringA",
+        [WIN_DEBUG_W]="OutputDebugStringW",
+        [WIN_LOCAL_TIME]="GetLocalTime",
+        [WIN_SYSTEM_TIME]="GetSystemTime",
+        [WIN_FILE_TIME_NOW]="GetSystemTimeAsFileTime",
+        [WIN_TIMEZONE]="GetTimeZoneInformation",
+        [WIN_TICK]="GetTickCount",
+        [WIN_TICK64]="GetTickCount64",
+        [WIN_PERF_COUNTER]="QueryPerformanceCounter",
+        [WIN_PERF_FREQ]="QueryPerformanceFrequency",
+        [WIN_DATE_FORMAT]="GetDateFormatW",[WIN_TIME_FORMAT]="GetTimeFormatW",[WIN_LOCALE_INFO]="GetLocaleInfoW",
+        [WIN_TOPOLOGY]="GetLogicalProcessorInformation",
+        [WIN_SYSTEM_INFO]="GetSystemInfo",
+        [WIN_NATIVE_INFO]="GetNativeSystemInfo",
+        [WIN_CPU_FEATURE]="IsProcessorFeaturePresent",
+        [WIN_MEM_STATUS]="GlobalMemoryStatusEx",
+        [WIN_PROC_MEM]="K32GetProcessMemoryInfo",
+        [WIN_WOW64]="IsWow64Process",
+        [WIN_MODULE_EX]="GetModuleHandleExW",
+        [WIN_PC_HEADER]="RtlPcToFileHeader",
+        [WIN_STARTUP_INFO]="GetStartupInfoW",
+        [WIN_COUNT_HANDLES]="GetProcessHandleCount",
+        [WIN_SET_STD]="SetStdHandle",
+        [WIN_SET_SHUTDOWN]="SetProcessShutdownParameters",
+        [WIN_GET_SHUTDOWN]="GetProcessShutdownParameters",
+        [WIN_VALID_CP]="IsValidCodePage",
+        [WIN_MODULE_INFO]="K32GetModuleInformation",
+        [WIN_VERSION_EX]="GetVersionExW",
+        [WIN_PRODUCT]="GetProductInfo",
+        [WIN_CONDITION_MASK]="VerSetConditionMask",
+        [WIN_VERIFY_VERSION]="VerifyVersionInfoW",
+        [WIN_GET_MITIGATION]="GetProcessMitigationPolicy",
+        [WIN_SET_MITIGATION]="SetProcessMitigationPolicy",
+        [WIN_PROCESS_TIMES]="GetProcessTimes",
+        [WIN_PRIORITY]="GetThreadPriority",
+        [WIN_SET_PRIORITY]="SetThreadPriority",
+        [WIN_PRIORITY_BOOST]="GetThreadPriorityBoost",
+        [WIN_SET_PRIORITY_BOOST]="SetThreadPriorityBoost",
+        [WIN_AFFINITY]="SetThreadAffinityMask",
+        [WIN_CYCLE_TIME]="QueryThreadCycleTime",
+        [WIN_CTYPE]="GetStringTypeW",[WIN_LCMAP]="LCMapStringW",
+        [WIN_ICMP_A]="lstrcmpiA",[WIN_ICMP_W]="lstrcmpiW",
+        [WIN_CONTEXT]="GetThreadContext",[WIN_WOW_CONTEXT]="Wow64GetThreadContext",
+        [WIN_CAPTURE_CONTEXT]="RtlCaptureContext",
+        [WIN_INIT_ONCE]="InitOnceExecuteOnce",
+        [WIN_SLIST_INIT]="InitializeSListHead",
+        [WIN_SLIST_FLUSH]="InterlockedFlushSList",
+        [WIN_CV_INIT]="InitializeConditionVariable",
+        [WIN_CV_WAKE]="WakeConditionVariable",
+        [WIN_CV_WAKE_ALL]="WakeAllConditionVariable",
+        [WIN_CV_WAIT]="SleepConditionVariableSRW",
+        [WIN_PERFORMANCE]="K32GetPerformanceInfo",
+        [WIN_WORKING_SET]="K32QueryWorkingSetEx",
+        [WIN_MAPPED_NAME]="K32GetMappedFileNameW",
+        [WIN_PREFETCH]="PrefetchVirtualMemory",
+        [WIN_READ_MEMORY]="ReadProcessMemory",
+        [WIN_WRITE_MEMORY]="WriteProcessMemory",
+        [WIN_OPEN_PROCESS]="OpenProcess",[WIN_TERMINATE]="TerminateProcess",
+        [WIN_NT_CLOSE]="NtClose",[WIN_NT_QUERY_PROCESS]="NtQueryInformationProcess",
+        [WIN_NT_INIT_STRING]="RtlInitUnicodeString",
+        [WIN_NT_CREATE]="NtCreateKey",[WIN_NT_OPEN]="NtOpenKeyEx",[WIN_NT_DELETE]="NtDeleteKey",
+        [WIN_NT_SET]="NtSetValueKey",[WIN_NT_QUERY]="NtQueryValueKey",[WIN_NT_OBJECT]="NtQueryObject",
+        [WIN_NT_KEY_PATH]="RtlFormatCurrentUserKeyPath",[WIN_NT_FREE_STRING]="RtlFreeUnicodeString",
+        [WIN_WER]="WerRegisterRuntimeExceptionModule",[WIN_PRNG]="ProcessPrng",[WIN_TIMEGETTIME]="timeGetTime",
+        [WIN_REGISTER_WAIT]="RegisterWaitForSingleObject",[WIN_CANCEL_WAIT]="UnregisterWaitEx",
+        [WIN_VIRTUALALLOC]="VirtualAlloc",
+        [WIN_VIRTUALALLOCEX]="VirtualAllocEx",
+        [WIN_VIRTUALFREE]="VirtualFree",
+        [WIN_VIRTUALFREEEX]="VirtualFreeEx",
+        [WIN_VIRTUALPROTECT]="VirtualProtect",
+        [WIN_VIRTUALPROTECTEX]="VirtualProtectEx",
+        [WIN_VIRTUALQUERY]="VirtualQuery",
+        [WIN_VIRTUALQUERYEX]="VirtualQueryEx",
+        [WIN_DISCARDVIRTUALMEMORY]="DiscardVirtualMemory",
+        [WIN_RTLCAPTURESTACKBACKTRACE]="RtlCaptureStackBackTrace",
+        [WIN_RTLLOOKUPFUNCTIONENTRY]="RtlLookupFunctionEntry",
+        [WIN_RTLVIRTUALUNWIND]="RtlVirtualUnwind",
+        [WIN_RTLUNWIND]="RtlUnwind",
+        [WIN_RTLUNWINDEX]="RtlUnwindEx",
+        [WIN_CTRL_HANDLER]="SetConsoleCtrlHandler",[WIN_DLL_DIRS]="SetDefaultDllDirectories",
+        [WIN_SET_FILTER]="SetUnhandledExceptionFilter",[WIN_FILTER]="UnhandledExceptionFilter",
+        [WIN_END_FILE]="SetEndOfFile",[WIN_CHANGE_FILE]="SetFileInformationByHandle",
+        [WIN_SET_ENV]="SetEnvironmentVariableW",[WIN_SET_THREAD_INFO]="SetThreadInformation",[WIN_LOCAL_TZ]="SystemTimeToTzSpecificLocalTime",
+        [WIN_PUTS]="puts",[WIN_MEMCPY]="memcpy",[WIN_MEMSET]="memset",
+        [WIN_STRLEN]="strlen",[WIN_MEMMOVE]="memmove",[WIN_MEMCHR]="memchr",[WIN_MEMCMP]="memcmp",
+        [WIN_STRCMP]="strcmp",[WIN_STRNCMP]="strncmp",[WIN_STRNLEN]="strnlen"
+    };
+#include "win_builtin.inc"
+static bool pe_imports(struct vm *vm,const struct pe_image *image) {
+    uint32_t rva=image->imports.rva, size=image->imports.size;
+    const uint8_t *base=arena+image->offset;
+    if (!rva&&!size) return true;
+    if (!rva||!image_range(image,rva,size)) return false;
+    unsigned stride=vm->long_mode?8:4;
+    for (uint32_t i=0;i+20<=size;i+=20) {
+        const uint8_t *descriptor=base+rva+i;
+        uint32_t module=le32(descriptor+12), iat=le32(descriptor+16), lookup=le32(descriptor);
+        if (!module&&!iat&&!lookup)
+            return !le32(descriptor+4)&&!le32(descriptor+8);
+        if (!iat||!module||module>=image->size) return false;
+        if (!lookup) lookup=iat;
+        uint64_t module_addr=vm->base+image->offset+module;
+        const char *dll=image_string(image,module);
+        if (!dll) return false;
+        ++vm->import_modules;
+        bool crt=arena_string(vm,module_addr,"msvcrt.dll",true)||arena_string(vm,module_addr,"ucrtbase.dll",true);
+        bool ntdll=arena_string(vm,module_addr,"ntdll.dll",true);
+        bool kernel=arena_string(vm,module_addr,"kernel32.dll",true)||arena_string(vm,module_addr,"kernelbase.dll",true);
+        /* These contracts are listed in Wine 10.0's dlls/apisetschema/apisetschema.spec. */
+        crt=crt||arena_string(vm,module_addr,"api-ms-win-crt-string-l1-1-0.dll",true);
+        static const char *const core_contracts[]={
+            "api-ms-win-core-file-l1-1-0.dll","api-ms-win-core-handle-l1-1-0.dll",
+            "api-ms-win-core-processenvironment-l1-1-0.dll","api-ms-win-core-processthreads-l1-1-3.dll",
+            "api-ms-win-core-synch-l1-1-0.dll","api-ms-win-core-synch-l1-2-0.dll"
+        };
+        for (unsigned k=0;!kernel&&k<sizeof(core_contracts)/sizeof(*core_contracts);++k)
+            kernel=arena_string(vm,module_addr,core_contracts[k],true);
+        bool security=arena_string(vm,module_addr,"advapi32.dll",true);
+        bool version=arena_string(vm,module_addr,"version.dll",true);
+        if (!crt&&!ntdll&&!kernel&&!security&&!version&&
+            (pe_prefix(vm,module_addr,"vcruntime")||pe_prefix(vm,module_addr,"msvcp"))) vm->needs_msvc=true;
+        const struct pe_image *local=(!crt&&!ntdll&&!kernel&&!security&&!version)?local_image(vm,dll):NULL;
+        for (unsigned j=0;;++j) {
+            if (!image_range(image,lookup,(j+1)*stride)||!image_range(image,iat,(j+1)*stride)) return false;
+            const uint8_t *thunk=base+lookup+j*stride;
+            uint32_t spec=le32(thunk), high=vm->long_mode?le32(thunk+4):0;
+            if (!spec&&!high) break;
+            bool by_ordinal=((vm->long_mode?high:spec)&0x80000000u)!=0;
+            const char *symbol=NULL;
+            if (!by_ordinal) {
+                if (high||!image_range(image,spec,3)) return false;
+                symbol=image_string(image,spec+2);
+                if (!symbol) return false;
+            }
+            uint64_t target=local?pe_export(vm,local,symbol,spec&65535):0;
+            unsigned api=WIN_IMPORTS;
+            if (symbol&&(kernel||ntdll||crt)) {
+                unsigned start=kernel?WIN_EXIT:ntdll?WIN_MEMCPY:WIN_PUTS;
+                unsigned end=kernel?WIN_PUTS:ntdll?WIN_IMPORTS:WIN_NT_CLOSE;
+                for (unsigned k=start;k<end;++k) if (eq(symbol,names[k])) { api=k; break; }
+                if (kernel&&api==WIN_IMPORTS) {
+                    unsigned sync=win_sync_import(symbol);
+                    unsigned pipe=win_pipe_import(symbol);
+                    unsigned file=win_file_import(symbol);
+                    unsigned map=win_map_import(symbol);
+                    unsigned iocp=win_iocp_import(symbol);
+                    unsigned job=win_job_import(symbol);
+                    unsigned attr=win_attr_import(symbol);
+                    if (sync) api=SYNC_IMPORT_BASE+sync;
+                    else if (pipe) api=PIPE_IMPORT_BASE+pipe;
+                    else if (file) api=FILE_IMPORT_BASE+file;
+                    else if (map) api=MAP_IMPORT_BASE+map;
+                    else if (iocp) api=IOCP_IMPORT_BASE+iocp;
+                    else if (job) api=JOB_IMPORT_BASE+job;
+                    else if (attr) api=ATTR_IMPORT_BASE+attr;
+                }
+            } else if (symbol&&security) {
+                unsigned service=win_service_import(symbol);
+                unsigned token=win_token_import(symbol);
+                if (service) api=SERVICE_IMPORT_BASE+service;
+                else if (token) api=TOKEN_IMPORT_BASE+token;
+                else api=WIN_IMPORTS+win_security_import(symbol);
+            }
+            if (version&&symbol) {
+                unsigned id=win_version_import(symbol);
+                if (id) api=VERSION_IMPORT_BASE+id;
+            }
+            if (api==WIN_IMPORTS&&!target) {
+                unsupported_import(vm,dll,symbol);
+                continue;
+            }
+            if (vm->import_count==MAX_IMPORT_SLOTS) return false;
+            uint32_t slot=image->offset+iat+j*stride;
+            for (unsigned k=0;k<vm->import_count;++k)
+                if (vm->imports[k].rva==slot) return false;
+            vm->imports[vm->import_count++]=(struct import_slot){slot,api,target};
+            if (target) put_pointer(arena+slot,target,stride);
+            else if (vm->long_mode) put_pointer(arena+slot,WIN_GATE+16*api,stride);
+        }
+    }
+    return false;
+}
+static bool pe_load(const struct executable *source,struct vm *vm) {
+    if (!pe_map(source,vm,NULL,false)) return false;
+    unsigned i=0;
+    while (i<vm->code_count&&(vm->cpu.ip<vm->code[i].start||vm->cpu.ip>=vm->code[i].end)) ++i;
+    if (i==vm->code_count) return false;
+    for (i=0;i<vm->image_count;++i) {
+        if (!pe_imports(vm,&vm->images[i])) return false;
+        if (!vm->long_mode&&!vm->dll_initializer&&vm->images[i].init) vm->dll_initializer=vm->images[i].name;
+    }
+    return !vm->missing_count&&!vm->dll_initializer;
+}
+static bool library_name(struct vm *vm,uint64_t address,bool wide,char name[128]) {
+    if (!address) return false;
+    unsigned length=0;
+    for (;length<127;++length) {
+        unsigned unit=wide?2:1;
+        if (address>UINT64_MAX-(uint64_t)length*unit) return false;
+        const uint8_t *value=read_memory(vm,address+(uint64_t)length*unit,unit);
+        if (!value) return false;
+        unsigned c=wide?le16(value):*value;
+        if (c>126||(c&&c<32)||c=='/'||c=='\\'||c==':') return false;
+        name[length]=(char)c;
+        if (!c) break;
+    }
+    if (!length||length==127) return false;
+    for (unsigned i=0;i<length;++i) if (name[i]=='.') return true;
+    if (length+4>=128) return false;
+    memcpy(name+length,".dll",5);
+    return true;
+}
+static const struct pe_image *loaded_library(const struct vm *vm,const char *name) {
+    for (unsigned i=0;i<vm->image_count;++i)
+        if (same_library(vm->images[i].name,name)) return &vm->images[i];
+    return NULL;
+}
+static const struct pe_image *load_runtime_library(struct vm *vm,const char *name) {
+    unsigned images=vm->image_count, code=vm->code_count, imports=vm->import_count;
+    unsigned modules=vm->import_modules, missing=vm->missing_count;
+    uint32_t used=vm->image_used;
+    size_t previous_arena=arena_size;
+    bool msvc=vm->needs_msvc, too_large=vm->image_too_large;
+    const char *missing_module=vm->missing_module, *missing_symbol=vm->missing_symbol;
+    const struct pe_image *added=local_image(vm,name);
+    if (added) {
+        for (unsigned i=images;i<vm->image_count;++i) {
+            if (vm->images[i].init||!pe_imports(vm,&vm->images[i])||vm->missing_count!=missing) {
+                added=NULL;
+                break;
+            }
+        }
+    }
+    if (added) {
+        struct pe_image *root=&vm->images[images];
+        root->prior_code=code;
+        root->prior_imports=imports;
+        root->prior_modules=modules;
+        root->prior_used=used;
+        root->prior_arena=previous_arena;
+        for (unsigned i=images;i<vm->image_count;i++) vm->images[i].group=images;
+        return added;
+    }
+    vm->image_count=images;
+    vm->code_count=code;
+    vm->import_count=imports;
+    vm->import_modules=modules;
+    vm->missing_count=missing;
+    vm->missing_module=missing_module;
+    vm->missing_symbol=missing_symbol;
+    vm->needs_msvc=msvc;
+    vm->image_too_large=too_large;
+    vm->image_used=used;
+    arena_size=previous_arena;
+    return NULL;
+}
 static bool win_argument(struct vm *vm,unsigned index,uint64_t *arg) {
     const unsigned registers[]={CX,DX,8,9};
-    if (vm->long_mode&&index<4) { *arg=vm->r[registers[index]]; return true; }
+    if (vm->long_mode&&index<4) { *arg=vm->cpu.r[registers[index]]; return true; }
     unsigned stride=vm->long_mode?8:4;
-    const uint8_t *p=memory(vm,vm->r[SP]+index*stride,stride);
+    const uint8_t *p=read_memory(vm,vm->cpu.r[SP]+index*stride,stride);
     if (!p) return false;
     *arg=le32(p);
     if (vm->long_mode) *arg|=(uint64_t)le32(p+4)<<32;
     return true;
 }
-static void status(uint32_t code) {
+static bool release_library(struct vm *vm,uint64_t handle) {
+    unsigned index=0;
+    while (index<vm->image_count&&vm->base+vm->images[index].offset!=handle) index++;
+    if (index==vm->image_count) return false;
+    struct pe_image *image=&vm->images[index];
+    if (image->references) image->references--;
+    else if (image->group) return false;
+    /* Keep static imports and earlier groups alive while later DLLs may use them. */
+    while (vm->image_count) {
+        unsigned start=vm->images[vm->image_count-1].group;
+        if (!start) break;
+        for (unsigned i=start;i<vm->image_count;i++)
+            if (vm->images[i].references||vm->images[i].pinned) return true;
+        const struct pe_image *root=&vm->images[start];
+        vm->code_count=root->prior_code;
+        vm->import_count=root->prior_imports;
+        vm->import_modules=root->prior_modules;
+        vm->image_used=root->prior_used;
+        arena_size=root->prior_arena;
+        vm->image_count=start;
+    }
+    return true;
+}
+static bool module_call(struct vm *vm,unsigned fn) {
+    uint64_t first;
+    if (!win_argument(vm,0,&first)) return false;
+    unsigned args=(fn==WIN_LOAD_EX_W||fn==WIN_LOAD_EX_A)?3:fn==WIN_GET_PROC?2:1;
+    vm->cpu.r[AX]=0;
+    if (fn==WIN_FREE_LIBRARY) {
+        vm->cpu.r[AX]=(vm->long_mode&&builtin_id(first))||release_library(vm,first);
+        if (!vm->cpu.r[AX]) vm->cpu.last_error=6;
+    } else if (fn==WIN_GET_PROC) {
+        uint64_t symbol;
+        if (!win_argument(vm,1,&symbol)) return false;
+        const struct pe_image *image=NULL;
+        for (unsigned i=0;i<vm->image_count;++i)
+            if (first==vm->base+vm->images[i].offset) { image=&vm->images[i]; break; }
+        if (vm->long_mode&&builtin_id(first)) {
+            const char *symbol_name=symbol<=65535?NULL:win_string(vm,symbol,128);
+            vm->cpu.r[AX]=builtin_export(builtin_id(first),symbol_name);
+            if (vm->cpu.r[AX]) {
+                unsigned api=(vm->cpu.r[AX]-WIN_GATE)/16,i=0;
+                while (i<vm->gate_count&&vm->gates[i]!=api) ++i;
+                if (i==MAX_IMPORT_SLOTS) vm->cpu.r[AX]=0;
+                else if (i==vm->gate_count) vm->gates[vm->gate_count++]=api;
+            }
+            if (!vm->cpu.r[AX]) {
+                vm->cpu.last_error=127;
+#ifdef ORUX_TRACE_PE_IMPORTS
+                print("Missing export "); print(builtin_modules[builtin_id(first)-1]);
+                print("!"); if (symbol_name) print(symbol_name); print("\n");
+#endif
+            }
+        } else if (!image) vm->cpu.last_error=6;
+        else {
+            const char *name=symbol<=65535?NULL:win_string(vm,symbol,128);
+            if (name||symbol<=65535) vm->cpu.r[AX]=pe_export(vm,image,name,(unsigned)symbol);
+            if (!vm->cpu.r[AX]) vm->cpu.last_error=127;
+        }
+    } else if (!first&&(fn==WIN_MODULE_A||fn==WIN_MODULE_W)) vm->cpu.r[AX]=vm->base;
+    else {
+        char name[128];
+        unsigned dirs=vm->dll_dirs;
+        if (fn==WIN_LOAD_EX_W||fn==WIN_LOAD_EX_A) {
+            uint64_t file,flags;
+            if (!win_argument(vm,1,&file)||!win_argument(vm,2,&flags)) return false;
+            if (flags) dirs=(uint32_t)flags;
+            if (file||(dirs&~0x1e00u)) name[0]=0;
+            else if (!library_name(vm,first,fn==WIN_LOAD_EX_W,name)) name[0]=0;
+        } else if (!library_name(vm,first,fn==WIN_LOAD_W||fn==WIN_MODULE_W,name)) name[0]=0;
+        if (!name[0]) vm->cpu.last_error=87;
+        else if (vm->long_mode&&builtin_index(name)) vm->cpu.r[AX]=builtin_handle(builtin_index(name));
+        else {
+            const struct pe_image *image=loaded_library(vm,name);
+            if (!image&&fn!=WIN_MODULE_A&&fn!=WIN_MODULE_W&&(!dirs||(dirs&0x1200))) image=load_runtime_library(vm,name);
+            if (image) {
+                if (fn!=WIN_MODULE_A&&fn!=WIN_MODULE_W)
+                    vm->images[image-vm->images].references++;
+                vm->cpu.r[AX]=vm->base+image->offset;
+            }
+            else vm->cpu.last_error=126;
+        }
+    }
+    if (!vm->long_mode) vm->cpu.r[SP]+=4*args;
+    return true;
+}
+static void status(struct vm *vm,uint32_t code) {
+    vm->process_exit=true;
+    vm->cpu.exit_code=code;
+    if (vm->child) return;
     print(tr("Cikis kodu: ","Exit code: ")); number(code); print("\n");
 }
 enum call_result { CALL_FAIL, CALL_CONTINUE, CALL_EXIT };
-static enum call_result windows_call(struct vm *vm,uint64_t address) {
-    unsigned fn=0;
-    while (fn<WIN_IMPORTS&&(!vm->iat[fn]||address!=vm->iat[fn])) ++fn;
-    if (fn==WIN_IMPORTS) return CALL_FAIL;
-    if (fn==WIN_ERROR) { vm->r[AX]=vm->last_error; return CALL_CONTINUE; }
+static uint8_t *guest_memory(void *context,uint64_t address,size_t bytes) {
+    return memory(context,address,bytes);
+}
+static const uint8_t *guest_input(void *context,uint64_t address,size_t bytes) {
+    return read_memory(context,address,bytes);
+}
+static bool waitable_guest(void *context,uint64_t handle,bool *ready);
+static struct win_guest windows_guest(struct vm *vm) {
+    return (struct win_guest){.context=vm,.memory=guest_memory,.word=vm->long_mode?8u:4u,.read=guest_input,
+                              .pid=vm->pid,.tid=vm->cpu.tid,.waitable=waitable_guest};
+}
+static bool interpret_loop(struct vm *vm,uint64_t entry_stack);
+static bool cleanup_value(struct vm *vm,uint64_t callback,uint64_t value) {
+    if (!callback||!value) return true;
+    uint64_t regs[16],ip=vm->cpu.ip;
+    bool attaching=vm->cpu.attaching;
+    memcpy(regs,vm->cpu.r,sizeof(regs));
+    unsigned size=vm->long_mode?40:8;
+    uint64_t sp=(regs[SP]&~15ull)-size;
+    if (sp<vm->cpu.stack_low||sp>=vm->cpu.stack_high||!executable_address(vm,callback)) return false;
+    uint8_t *frame=memory(vm,sp,size);
+    if (!frame) return false;
+    memset(frame,0,size);
+    vm->cpu.r[SP]=sp;
+    if (vm->long_mode) vm->cpu.r[CX]=value;
+    else put_u32(frame+4,value);
+    vm->cpu.ip=callback;
+    vm->cpu.attaching=true;
+    if (!interpret_loop(vm,sp)) return false;
+    vm->cpu.attaching=attaching;
+    vm->cpu.ip=ip;
+    memcpy(vm->cpu.r,regs,sizeof(regs));
+    return true;
+}
+static bool cleanup_fiber(struct vm *vm) {
+    for (unsigned i=1;i<64&&!vm->process_exit;++i) {
+        uint64_t value=vm->cpu.fls_values[i];
+        vm->cpu.fls_values[i]=0;
+        if (!cleanup_value(vm,vm->fls_cleanup[i],value)) return false;
+    }
+    return true;
+}
+static bool tls_call(struct vm *vm,unsigned fn) {
+    /* Each thread has one default fiber. FLS and TLS use independent indices. */
+    bool fiber=fn>=WIN_FLS_ALLOC;
+    uint64_t *used=fiber?&vm->fls_used:&vm->tls_used;
+    uint64_t *values=fiber?vm->cpu.fls_values:vm->cpu.tls_values;
+    uint64_t *parked=vm->parked?(fiber?vm->parked->fls_values:vm->parked->tls_values):NULL;
+    uint64_t callback=0;
+    if (fn==WIN_FLS_ALLOC) {
+        if (!win_argument(vm,0,&callback)) return false;
+        if (!vm->long_mode) vm->cpu.r[SP]+=4;
+        if (callback&&!executable_address(vm,callback)) {
+            vm->cpu.r[AX]=UINT32_MAX;
+            vm->cpu.last_error=50;
+            return true;
+        }
+    }
+    if (fiber) fn=WIN_TLS_ALLOC+(fn-WIN_FLS_ALLOC);
+    if (fn==WIN_TLS_ALLOC) {
+        for (unsigned i=fiber?1:0;i<64;++i) {
+            uint64_t bit=(uint64_t)1<<i;
+            if ((*used)&bit) continue;
+            (*used)|=bit;
+            if (fiber) vm->fls_cleanup[i]=callback;
+            values[i]=0;
+            if (parked) parked[i]=0;
+            vm->cpu.r[AX]=i;
+            return true;
+        }
+        vm->cpu.r[AX]=UINT32_MAX;
+        vm->cpu.last_error=8; /* ERROR_NOT_ENOUGH_MEMORY */
+        return true;
+    }
+    uint64_t arg, value;
+    if (!win_argument(vm,0,&arg)||(fn==WIN_TLS_SET&&!win_argument(vm,1,&value))) return false;
+    if (!vm->long_mode) vm->cpu.r[SP]+=fn==WIN_TLS_SET?8:4;
+    unsigned index=(uint32_t)arg;
+    if (index>=64||!((*used)&((uint64_t)1<<index))) {
+        vm->cpu.r[AX]=0;
+        vm->cpu.last_error=87; /* ERROR_INVALID_PARAMETER */
+    } else if (fn==WIN_TLS_GET) {
+        vm->cpu.r[AX]=values[index];
+        vm->cpu.last_error=0;
+    } else {
+        if (fn==WIN_TLS_FREE) {
+            if (fiber) {
+                uint64_t local=values[index],other=parked?parked[index]:0;
+                callback=vm->fls_cleanup[index];
+                vm->fls_cleanup[index]=0;
+                values[index]=0;
+                if (parked) parked[index]=0;
+                if (!cleanup_value(vm,callback,local)||!cleanup_value(vm,callback,other)) return false;
+            }
+            (*used)&=~((uint64_t)1<<index);
+            if (parked) parked[index]=0;
+            value=0;
+        }
+        values[index]=value;
+        vm->cpu.r[AX]=1;
+    }
+    return true;
+}
+/* CONTEXT offsets for integer registers as laid out by the Windows ABI. */
+static const unsigned context32[]={176,172,168,164,196,180,160,156};
+static const unsigned context64[]={120,128,136,144,152,160,168,176,184,192,200,208,216,224,232,240};
+
+static uint64_t read_pointer(const uint8_t *p,unsigned word) {
+    if (word==1) return *p;
+    if (word==2) return le16(p);
+    return le32(p)|(word==8?(uint64_t)le32(p+4)<<32:0);
+}
+static void write_locale(uint8_t *target,const char *name) {
+    do { *target++=(uint8_t)*name; *target++=0; } while (*name++);
+}
+static enum call_result locale_next(struct vm *vm,bool more) {
+    struct locale_walk *walk=&vm->cpu.locales;
+    unsigned word=vm->long_mode?8:4;
+    while (more&&walk->next<2*option_count(false)) {
+        unsigned index=walk->next++;
+        bool neutral=(index&1)!=0;
+        unsigned flags=1|(neutral?0x10:0x20);
+        if (walk->legacy) {
+            if (neutral||(walk->filter&&!(walk->filter&3))) continue;
+        } else if (walk->filter&&!(walk->filter&flags)) continue;
+        uint8_t *frame=memory(vm,walk->frame,64);
+        if (!frame) return CALL_FAIL;
+        memset(frame,0,64);
+        if (walk->legacy) {
+            uint32_t id=windows_locale_id(index/2);
+            for (unsigned i=0;i<8;++i) frame[40+2*i]="0123456789abcdef"[(id>>(28-4*i))&15];
+        } else write_locale(frame+40,windows_locale_name(index/2,neutral));
+        if (vm->long_mode) {
+            vm->cpu.r[CX]=walk->frame+40;
+            vm->cpu.r[DX]=flags;
+            vm->cpu.r[8]=walk->param;
+        } else {
+            put_pointer(frame+word,walk->frame+40,word);
+            put_pointer(frame+2*word,flags,word);
+            put_pointer(frame+3*word,walk->param,word);
+        }
+        vm->cpu.r[SP]=walk->frame;
+        vm->cpu.ip=walk->callback;
+        return CALL_CONTINUE;
+    }
+    vm->cpu.r[SP]=walk->sp+(vm->long_mode?0:walk->legacy?8:16);
+    vm->cpu.ip=walk->ip;
+    vm->cpu.r[AX]=1;
+    *walk=(struct locale_walk){0};
+    return CALL_CONTINUE;
+}
+static enum call_result exception_next(struct vm *vm) {
+    struct exception_dispatch *exc=&vm->cpu.exception;
+    for (;exc->next<exc->count;) {
+        uint32_t handle=exc->handlers[exc->next++];
+        unsigned i=0;
+        while (i<vm->handler_count&&vm->handlers[i].handle!=handle) ++i;
+        if (handle&&i==vm->handler_count) continue;
+        uint64_t callback=handle?vm->handlers[i].callback:vm->exception_filter;
+        if (!callback||!executable_address(vm,callback)) continue;
+        unsigned word=vm->long_mode?8:4;
+        unsigned size=vm->long_mode?40:8;
+        uint8_t *frame=memory(vm,exc->callback_stack,size);
+        if (!frame) return CALL_FAIL;
+        memset(frame,0,size);
+        memcpy(vm->cpu.r,exc->registers,sizeof(vm->cpu.r));
+        vm->cpu.zero=exc->zero;
+        vm->cpu.carry=exc->carry;
+        vm->cpu.sign=exc->sign;
+        vm->cpu.overflow=exc->overflow;
+        vm->cpu.r[SP]=exc->callback_stack;
+        if (vm->long_mode) vm->cpu.r[CX]=exc->pointers;
+        else put_pointer(frame+word,exc->pointers,word);
+        vm->cpu.ip=callback;
+        return CALL_CONTINUE;
+    }
+    status(vm,exc->code);
+    return CALL_EXIT;
+}
+static enum call_result exception_return(struct vm *vm) {
+    struct exception_dispatch *exc=&vm->cpu.exception;
+    if ((uint32_t)vm->cpu.r[AX]!=UINT32_MAX) return exception_next(vm);
+    if (exc->flags&1) {
+        status(vm,0xc0000025u); /* STATUS_NONCONTINUABLE_EXCEPTION */
+        return CALL_EXIT;
+    }
+    unsigned word=vm->long_mode?8:4, count=vm->long_mode?16:8;
+    const unsigned *offsets=vm->long_mode?context64:context32;
+    const uint8_t *context=read_memory(vm,exc->context,vm->long_mode?1232:716);
+    if (!context) return CALL_FAIL;
+    uint64_t target=read_pointer(context+(vm->long_mode?248:184),word);
+    uint64_t stack=read_pointer(context+offsets[SP],word);
+    if (!executable_address(vm,target)||stack<vm->cpu.stack_low||stack>vm->cpu.stack_high-word)
+        return CALL_FAIL;
+    for (unsigned i=0;i<count;++i) vm->cpu.r[i]=read_pointer(context+offsets[i],word);
+    uint32_t flags=le32(context+(vm->long_mode?68:192));
+    vm->cpu.zero=(flags&64)!=0;
+    vm->cpu.carry=(flags&1)!=0;
+    vm->cpu.sign=(flags&128)!=0;
+    vm->cpu.overflow=(flags&2048)!=0;
+    vm->cpu.ip=target;
+    exc->active=false;
+    return CALL_CONTINUE;
+}
+static enum call_result dispatch_exception(struct vm *vm,uint32_t code,uint32_t flags,uint64_t fault_address,
+                                           unsigned nargs,const uint64_t *parameters) {
+    struct exception_dispatch *exc=&vm->cpu.exception;
+    if (exc->active) return CALL_FAIL;
+    unsigned word=vm->long_mode?8:4, parameters_offset=vm->long_mode?32:20;
+    exc->code=code;
+    exc->flags=flags;
+    if (!vm->handler_count&&!vm->exception_filter) {
+        status(vm,exc->code);
+        return CALL_EXIT;
+    }
+    unsigned context_size=vm->long_mode?1232:716;
+    unsigned context_span=(context_size+15)&~15u;
+    uint64_t top=vm->cpu.r[SP]&~(uint64_t)15;
+    unsigned frame_bytes=vm->long_mode?40:8;
+    unsigned reserved=160+context_span+16+frame_bytes;
+    if (top<vm->cpu.stack_low||top-vm->cpu.stack_low<reserved) return CALL_FAIL;
+    uint64_t record_address=top-160;
+    exc->context=record_address-context_span;
+    exc->pointers=exc->context-16;
+    exc->callback_stack=exc->pointers-frame_bytes;
+    uint8_t *area=memory(vm,exc->callback_stack,reserved);
+    if (!area) return CALL_FAIL;
+    memset(area,0,reserved);
+    uint8_t *record=area+frame_bytes+16+context_span;
+    uint8_t *context=area+frame_bytes+16;
+    uint8_t *pointers=area+frame_bytes;
+    put_u32(record,exc->code);
+    put_u32(record+4,exc->flags);
+    put_pointer(record+8+word,fault_address,word);
+    put_u32(record+8+2*word,nargs);
+    for (unsigned i=0;i<nargs;++i) put_pointer(record+parameters_offset+i*word,parameters[i],word);
+    const unsigned *offsets=vm->long_mode?context64:context32;
+    for (unsigned i=0;i<(vm->long_mode?16u:8u);++i) put_pointer(context+offsets[i],vm->cpu.r[i],word);
+    put_pointer(context+(vm->long_mode?248:184),vm->cpu.ip,word);
+    put_u32(context+(vm->long_mode?48:0),vm->long_mode?0x00100003:0x00010003);
+    put_u32(context+(vm->long_mode?68:192),0x202|(vm->cpu.zero?64:0)|
+            (vm->cpu.carry?1:0)|(vm->cpu.sign?128:0)|(vm->cpu.overflow?2048:0));
+    put_pointer(pointers,record_address,word);
+    put_pointer(pointers+word,exc->context,word);
+    exc->active=true;
+    memcpy(exc->registers,vm->cpu.r,sizeof(vm->cpu.r));
+    exc->zero=vm->cpu.zero;
+    exc->carry=vm->cpu.carry;
+    exc->sign=vm->cpu.sign;
+    exc->overflow=vm->cpu.overflow;
+    exc->count=vm->handler_count;
+    exc->next=0;
+    for (unsigned i=0;i<exc->count;++i) exc->handlers[i]=vm->handlers[i].handle;
+    if (vm->exception_filter) exc->handlers[exc->count++]=0;
+    return exception_next(vm);
+}
+static enum call_result raise_exception(struct vm *vm) {
+    uint64_t args[4];
+    for (unsigned i=0;i<4;++i) if (!win_argument(vm,i,&args[i])) return CALL_FAIL;
+    unsigned word=vm->long_mode?8:4;
+    unsigned count=args[3]?(uint32_t)args[2]:0;
+    if (count>MAX_EXCEPTION_ARGS) count=MAX_EXCEPTION_ARGS;
+    uint64_t parameters[MAX_EXCEPTION_ARGS];
+    if (count) {
+        const uint8_t *values=read_memory(vm,args[3],count*word);
+        if (!values) return CALL_FAIL;
+        for (unsigned i=0;i<count;++i) parameters[i]=read_pointer(values+i*word,word);
+    }
+    if (!vm->long_mode) vm->cpu.r[SP]+=16;
+    return dispatch_exception(vm,(uint32_t)args[0]&~0x10000000u,(uint32_t)args[1]&1,vm->cpu.ip,count,parameters);
+}
+static enum call_result vectored_call(struct vm *vm,unsigned fn) {
+    if (fn==WIN_RAISE_EXCEPTION) return raise_exception(vm);
+    uint64_t first,callback;
+    if (!win_argument(vm,0,&first)||(fn==WIN_ADD_VEH&&!win_argument(vm,1,&callback))) return CALL_FAIL;
+    if (!vm->long_mode) vm->cpu.r[SP]+=fn==WIN_ADD_VEH?8:4;
+    vm->cpu.r[AX]=0;
+    if (fn==WIN_ADD_VEH) {
+        if (!executable_address(vm,callback)) { vm->cpu.last_error=87; return CALL_CONTINUE; }
+        if (vm->handler_count==MAX_VEH||vm->next_handler==UINT32_MAX) {
+            vm->cpu.last_error=8;
+            return CALL_CONTINUE;
+        }
+        unsigned position=vm->handler_count;
+        if ((uint32_t)first) {
+            for (unsigned i=position;i>0;--i) vm->handlers[i]=vm->handlers[i-1];
+            position=0;
+        }
+        uint32_t handle=++vm->next_handler;
+        vm->handlers[position]=(struct vectored_handler){handle,callback};
+        ++vm->handler_count;
+        vm->cpu.r[AX]=handle;
+    } else {
+        for (unsigned i=0;i<vm->handler_count;++i) {
+            if (vm->handlers[i].handle!=first) continue;
+            --vm->handler_count;
+            for (;i<vm->handler_count;++i) vm->handlers[i]=vm->handlers[i+1];
+            vm->cpu.r[AX]=1;
+            break;
+        }
+    }
+    return CALL_CONTINUE;
+}
+static const struct import_slot *windows_import(const struct vm *vm,uint64_t address) {
+    unsigned slot=0;
+    uint64_t rva=address-vm->base;
+    while (slot<vm->import_count&&rva!=vm->imports[slot].rva) ++slot;
+    return slot==vm->import_count?NULL:&vm->imports[slot];
+}
+enum { CHILD_RECORDS=8, CHILD_HANDLE_BASE=0x55000000 };
+enum process_phase { PROCESS_UNUSED, PROCESS_SUSPENDED, PROCESS_READY, PROCESS_EXITED };
+struct child_process {
+    uint64_t process_handle, thread_handle;
+    uint32_t pid, tid, code,open_refs;
+    enum process_phase phase;
+    struct guest_worker remote[WORKERS];
+};
+static struct child_process children[CHILD_RECORDS];
+static struct vm child_vm;
+static struct child_process *pending_child;
+static char child_directory[GUEST_PATH_MAX];
+static uint8_t *child_memory, *child_end;
+static size_t child_image_size;
+static bool child_initialized;
+static unsigned child_serial;
+extern uint8_t win_state_begin[], win_state_end[], win_state_saved[], win_state_child[];
+
+static bool interpret(struct vm *vm);
+static uint64_t initialize_vm(struct vm *vm);
+#ifdef __x86_64__
+static uint64_t elf_read_tsc(void) {
+    uint32_t low,high;
+    __asm__ volatile("lfence; rdtsc" : "=a"(low),"=d"(high) :: "memory");
+    return ((uint64_t)high<<32)|low;
+}
+
+static bool elf_monotonic_time(uint64_t *seconds,uint64_t *nanoseconds) {
+    static uint64_t origin,frequency,last;
+    if (!frequency) {
+        const uint16_t divider=11932;
+        uint8_t speaker=inb(0x61);
+        outb(0x61,speaker&~3u);
+        outb(0x43,0xb0);
+        outb(0x42,(uint8_t)divider);
+        outb(0x42,(uint8_t)(divider>>8));
+        origin=elf_read_tsc();
+        outb(0x61,(speaker&~2u)|1);
+        unsigned spin=0;
+        while (!(inb(0x61)&0x20)&&++spin<2000000) __asm__ volatile("pause");
+        uint64_t elapsed=elf_read_tsc()-origin;
+        outb(0x61,speaker);
+        if (spin==2000000||!elapsed||elapsed>UINT64_MAX/1193182) return false;
+        frequency=elapsed*1193182/divider;
+        if (!frequency||frequency>UINT64_MAX/UINT64_C(1000000000)) { frequency=0; return false; }
+    }
+    uint64_t now=elf_read_tsc();
+    if (now<last) now=last;
+    last=now;
+    uint64_t elapsed=now-origin;
+    *seconds=elapsed/frequency;
+    *nanoseconds=(elapsed%frequency)*UINT64_C(1000000000)/frequency;
+    return true;
+}
+
+/* Kernel C is built with SSE disabled. These blocks own the scratch XMM registers. */
+static uint64_t elf_double_from_int(uint64_t value, bool wide) {
+    uint64_t result;
+    if (wide) __asm__("cvtsi2sdq %1, %%xmm0; movq %%xmm0, %0" : "=r"(result) : "r"(value));
+    else __asm__("cvtsi2sdl %k1, %%xmm0; movq %%xmm0, %0" : "=r"(result) : "r"(value));
+    return result;
+}
+
+static bool elf_scalar_compare(struct vm *vm,uint64_t *dest,uint64_t value,bool wide) {
+    uint32_t predicate;
+    if (!fetch(vm,1,&predicate)) return false;
+    uint8_t equal,below,unordered;
+#define COMPARE_FP(op) __asm__("movq %3, %%xmm0; " op " %4, %%xmm0; sete %0; setb %1; setp %2" : "=r"(equal),"=r"(below),"=r"(unordered) : "r"(*dest),"m"(value))
+    if (wide) COMPARE_FP("ucomisd");
+    else COMPARE_FP("ucomiss");
+#undef COMPARE_FP
+    bool match=(predicate&3)==3?unordered:!unordered&&
+        ((predicate&3)==0?equal:(predicate&3)==1?below:below||equal);
+    uint64_t mask=wide?UINT64_MAX:UINT32_MAX;
+    *dest=(*dest&~mask)|((match!=!!(predicate&4))?mask:0);
+    return true;
+}
+
+static void elf_double_math(uint64_t dest[2], const uint64_t src[2], uint32_t op, bool packed) {
+#define ELF_SSE(instruction) \
+    __asm__ volatile("movupd %1, %%xmm0; movupd %2, %%xmm1; " instruction " %%xmm1, %%xmm0; movupd %%xmm0, %0" \
+        : "=m"(*(uint64_t (*)[2])dest) : "m"(*(uint64_t (*)[2])dest), "m"(*(const uint64_t (*)[2])src))
+    if (packed&&op==0x5c) ELF_SSE("subpd");
+    else if (packed&&(op==0x58||op==0x7c)) ELF_SSE("addpd");
+    else if (packed&&op==0x59) ELF_SSE("mulpd");
+    else if (packed&&op==0x5d) ELF_SSE("minpd");
+    else if (packed&&op==0x5f) ELF_SSE("maxpd");
+    else if (packed&&op==0x51) ELF_SSE("sqrtpd");
+    else if (packed) ELF_SSE("divpd");
+    else if (op==0x58) ELF_SSE("addsd");
+    else if (op==0x51) ELF_SSE("sqrtsd");
+    else if (op==0x59) ELF_SSE("mulsd");
+    else if (op==0x5c) ELF_SSE("subsd");
+    else if (op==0x5f) ELF_SSE("maxsd");
+    else if (op==0x5e) ELF_SSE("divsd");
+    else ELF_SSE("minsd");
+#undef ELF_SSE
+}
+#endif
+
+static void elf_notify(const char *path,unsigned event) {
+    size_t length=strlen(path);
+    for (unsigned i=0;i<ELF_WATCH_COUNT;i++) {
+        unsigned id=elf_watches[i].owner;
+        if (!id||!(event&elf_watches[i].mask)) continue;
+        size_t n=strlen(elf_watches[i].path);
+        if (length<n||memcmp(path,elf_watches[i].path,n)) continue;
+        const char *name=path+n;
+        if (*name) {
+            if (*name++!='/') continue;
+            bool nested=false;
+            for (const char *p=name;*p;p++) if (*p=='/') nested=true;
+            if (nested) continue;
+        }
+        unsigned bytes=*name?(strlen(name)+4)&~3u:0;
+        struct elf_socket *s=&elf_sockets[id-1];
+        if (16+bytes>sizeof(s->data)-s->length) continue;
+        uint8_t *entry=s->data+s->length;
+        memset(entry,0,16+bytes);
+        put_u32(entry,i+1);
+        put_u32(entry+4,event);
+        put_u32(entry+12,bytes);
+        if (bytes) memcpy(entry+16,name,strlen(name));
+        s->length+=16+bytes;
+    }
+}
+
+static int elf_inotify(struct vm *vm,uint64_t *r) {
+    if (r[AX]==253||r[AX]==294) {
+        unsigned fd=0,id=0,flags=r[AX]==294?r[DI]:0;
+        if (flags&~0x80800u) return -22;
+        while (fd<ELF_FD_SLOTS&&vm->linux_files[fd].open) ++fd;
+        while (id<ELF_FD_SLOTS&&elf_sockets[id].references) ++id;
+        if (fd==ELF_FD_SLOTS||id==ELF_FD_SLOTS) return -24;
+        memset(&vm->linux_files[fd],0,sizeof(vm->linux_files[fd]));
+        vm->linux_files[fd].open=true;
+        vm->linux_files[fd].socket=id+1;
+        vm->linux_files[fd].descriptor_flags=!!(flags&0x80000);
+        elf_sockets[id]=(struct elf_socket){.references=1,.notify=true,.flags=flags&0x800};
+        return fd+3;
+    }
+    if (r[DI]<3||r[DI]>=ELF_FD_LIMIT||!vm->linux_files[r[DI]-3].open) return -9;
+    unsigned id=vm->linux_files[r[DI]-3].socket;
+    if (!id||!elf_sockets[id-1].notify) return -22;
+    if (r[AX]==255) {
+        if (!r[SI]||r[SI]>ELF_WATCH_COUNT||elf_watches[r[SI]-1].owner!=id) return -22;
+        elf_watches[r[SI]-1].owner=0;
+        return 0;
+    }
+    const char *path=win_string(vm,r[SI],4096);
+    if (!path) return -14;
+    size_t n=strlen(path);
+    if (n>=ELF_TMP_PATH) return -36;
+    struct exfat_node node;
+    if (!elf_tmp_stat(path,&node)&&!disk_system_stat(path,&node)) return -2;
+    unsigned slot=ELF_WATCH_COUNT;
+    for (unsigned i=0;i<ELF_WATCH_COUNT;i++) {
+        if (!elf_watches[i].owner&&slot==ELF_WATCH_COUNT) slot=i;
+        if (elf_watches[i].owner==id&&!memcmp(path,elf_watches[i].path,n+1)) {
+            slot=i;
+            break;
+        }
+    }
+    if (slot==ELF_WATCH_COUNT) return -28;
+    elf_watches[slot].owner=id;
+    elf_watches[slot].mask=r[DX];
+    memcpy(elf_watches[slot].path,path,n+1);
+    return slot+1;
+}
+
+/* Local socketpair IPC. Keep passed handles alive until recvmsg or close.
+ * Backpressure preserves the boundary of the pending control message. */
+static int elf_message(struct vm *vm,uint64_t fd,uint64_t ptr,unsigned flags,bool send) {
+    if (fd<3||fd>=ELF_FD_LIMIT||!vm->linux_files[fd-3].open) return -9;
+    unsigned id=vm->linux_files[fd-3].socket;
+    if (!id) return -88;
+    struct elf_socket *s=&elf_sockets[id-1];
+    if (s->event||s->notify||s->listening) return -95;
+    uint8_t *msg=memory_access(vm,ptr,56,!send,NULL);
+    if (!msg) return -14;
+    uint64_t count=disk_le64(msg+24),control=disk_le64(msg+32),capacity=disk_le64(msg+40);
+    if (count>1024) return -90;
+    const uint8_t *iov=read_memory(vm,disk_le64(msg+16),count*16);
+    if (count&&!iov) return -14;
+    if (send) {
+        if (!s->peer) return -32;
+        s=&elf_sockets[s->peer-1];
+        if (s->length||s->rights_count) return -11;
+    } else if (!s->length) return s->peer?-11:0;
+    unsigned prefix=s->packet?4:0;
+    if (!send&&s->length<prefix) return -5;
+    unsigned limit=send?sizeof(s->data)-prefix:prefix?le32(s->data):s->length;
+    if (!send&&limit>s->length-prefix) return -5;
+    unsigned n=0;
+    for (unsigned i=0;i<count;i++) {
+        uint64_t len=disk_le64(iov+16*i+8);
+        if (len>limit-n) {
+            if (send&&prefix) return -90;
+            len=limit-n;
+        }
+        if (!len) continue;
+        uint8_t *p=memory_access(vm,disk_le64(iov+16*i),len,!send,NULL);
+        if (!p) return -14;
+        if (send) memcpy(s->data+prefix+n,p,len);
+        else memcpy(p,s->data+prefix+n,len);
+        n+=len;
+    }
+    if (!n) return 0;
+    if (send) {
+        if (capacity) {
+            const uint8_t *c=read_memory(vm,control,capacity);
+            if (!c) return -14;
+            if (capacity<16||disk_le64(c)<16||disk_le64(c)>capacity) return -22;
+            if (le32(c+8)!=1||le32(c+12)!=1) return -95;
+            uint64_t num=(disk_le64(c)-16)/4;
+            if (num>16) return -90;
+            for (unsigned i=0;i<num;i++) {
+                unsigned from=le32(c+16+4*i);
+                if (from<3||from>=ELF_FD_LIMIT||!vm->linux_files[from-3].open) return -9;
+                s->rights[i]=vm->linux_files[from-3];
+                if (s->rights[i].socket==(unsigned)(s-elf_sockets)+1) return -22;
+            }
+            for (unsigned i=0;i<num;i++) {
+                struct elf_file *f=&s->rights[i];
+                if (f->socket) ++elf_sockets[f->socket-1].references;
+                if (f->temporary) ++elf_tmp_files[f->temp_slot-1].refs;
+            }
+            s->rights_count=num;
+        }
+        if (prefix) put_u32(s->data,n);
+        s->length=n+prefix;
+    } else {
+        unsigned num=s->rights_count,used=0;
+        if (num) {
+            if (flags&2) return -95;
+            if (capacity<16+4*num) return -90;
+            unsigned free_count=0;
+            for (unsigned i=0;i<ELF_FD_SLOTS;i++) free_count+=!vm->linux_files[i].open;
+            if (free_count<num) return -24;
+            used=16+4*num;
+            if ((used&7)&&capacity>=used+4) used+=4;
+            uint8_t *c=memory(vm,control,used);
+            if (!c) return -14;
+            memset(c,0,used);
+            put_pointer(c,16+4*num,8);
+            put_u32(c+8,1); put_u32(c+12,1);
+            unsigned slot=0;
+            for (unsigned i=0;i<num;i++) {
+                while (vm->linux_files[slot].open) ++slot;
+                vm->linux_files[slot]=s->rights[i];
+                vm->linux_files[slot].descriptor_flags=(flags&0x40000000)!=0;
+                put_u32(c+16+i*4,slot+3);
+            }
+            s->rights_count=0;
+        }
+        put_u32(msg+8,0);
+        put_pointer(msg+40,used,8);
+        put_u32(msg+48,prefix&&n<limit?32:0);
+        if (!(flags&2)) {
+            unsigned consumed=prefix?prefix+limit:n;
+            s->length-=consumed;
+            memmove(s->data,s->data+consumed,s->length);
+        }
+    }
+    return n;
+}
+
+static int inet_call(struct vm *vm,struct inet_endpoint *e,uint64_t *r) {
+    unsigned op=r[AX];
+    if (op==42) {
+        if (r[DX]<16) return -22;
+        const uint8_t *a=read_memory(vm,r[SI],16);
+        int result=a?inet_connect(e,a):-14;
+        print("inet connect result ");number((uint32_t)(result<0?-result:result));print("\n");
+        return result;
+    }
+    if (op==51||op==52||op==55) {
+        bool opt=op==55;
+        uint8_t *len=memory(vm,opt?r[8]:r[DX],4),buf[16];
+        if (!len) return -14;
+        unsigned n=le32(len),size=opt?4:16;
+        if (n>size) n=size;
+        if (opt) {
+            uint32_t value=0;
+            if (r[SI]==1) {
+                if (r[DX]==3) value=e->udp?2:1; /* SO_TYPE */
+                else if (r[DX]==4) value=e->reset?104:0; /* SO_ERROR */
+                else if (r[DX]==7||r[DX]==8) value=65536;
+                else if (r[DX]==2||r[DX]==6||r[DX]==9||r[DX]==15) value=1;
+                else return -92;
+            } else if (r[SI]==0&&(r[DX]==1||r[DX]==2||r[DX]==3||r[DX]==4||
+                r[DX]==5||r[DX]==8||r[DX]==9||r[DX]==10||r[DX]==12||r[DX]==15||r[DX]==16)) {
+                value=0;
+            } else return -92;
+            put_u32(buf,value);
+        } else {
+            if (op==52&&!e->c.dest) return -107;
+            inet_name(e,buf,op==52);
+        }
+        uint8_t *out=memory(vm,opt?r[10]:r[SI],n);
+        if (!out) return -14;
+        memcpy(out,buf,n);
+        put_u32(len,n);
+        return 0;
+    }
+    if (op==54) {
+        if (!r[8]||!read_memory(vm,r[10],r[8]>16?16:r[8])) return -14;
+        if (r[SI]==6&&r[DX]==1&&!e->udp) return 0; /* no Nagle buffering */
+        if (r[SI]==1&&(r[DX]==2||r[DX]==3||r[DX]==4||r[DX]==5||r[DX]==6||
+            r[DX]==7||r[DX]==8||r[DX]==9||r[DX]==10||r[DX]==13||r[DX]==15||
+            r[DX]==17||r[DX]==20||r[DX]==21||r[DX]==30||r[DX]==34)) return 0;
+        if (r[SI]==0&&(r[DX]==1||r[DX]==2||r[DX]==3||r[DX]==4||r[DX]==5||
+            r[DX]==8||r[DX]==9||r[DX]==10||r[DX]==12||r[DX]==15||r[DX]==16)) return 0;
+        return -92;
+    }
+    bool send=op==1||op==44||op==46;
+    uint64_t addr=r[SI],size=r[DX],flags=op>=44?r[10]:0;
+    uint8_t *msg=NULL;
+    if (op==46||op==47) {
+        msg=memory_access(vm,r[SI],56,!send,NULL);
+        if (!msg) return -14;
+        flags=r[DX];
+        uint64_t count=disk_le64(msg+24);
+        if (!count) return 0;
+        if (count>1024||(e->udp&&count>1)) return -90;
+        const uint8_t *v=read_memory(vm,disk_le64(msg+16),16);
+        if (!v) return -14;
+        addr=disk_le64(v); size=disk_le64(v+8);
+    }
+    if (send) {
+        uint64_t to=msg?disk_le64(msg):op==44?r[8]:0;
+        if (to) {
+            if (!e->udp||(msg?le32(msg+8):r[9])<16) return -22;
+            const uint8_t *a=read_memory(vm,to,16);
+            if (!a) return -14;
+            int result=inet_connect(e,a);
+            if (result) { print("inet sendto connect failed ");number((uint32_t)-result);print("\n");return result; }
+        }
+        if (size>1472&&e->udp) return -90;
+        if (size>512) size=512;
+        const uint8_t *p=read_memory(vm,addr,size);
+        return p?inet_send(e,p,size):-14;
+    }
+    if (size>sizeof(e->buf)) size=sizeof(e->buf);
+    uint8_t *p=memory(vm,addr,size);
+    if (!p) return -14;
+    uint64_t from=msg?disk_le64(msg):op==45?r[8]:0;
+    if (from) {
+        uint8_t *len=msg?msg+8:memory(vm,r[9],4);
+        if (!len) return -14;
+        unsigned n=le32(len)>16?16:le32(len);
+        uint8_t *out=memory(vm,from,n),name[16];
+        if (!out) return -14;
+        inet_name(e,name,true);
+        memcpy(out,name,n); put_u32(len,16);
+    }
+    if (msg) { put_pointer(msg+40,0,8); put_u32(msg+48,0); }
+    return inet_recv(e,p,size,flags&2);
+}
+/* readv/writev on a TCP stream return the bytes transferred so far. */
+static int inet_vector(struct vm *vm,struct inet_endpoint *e,const uint64_t *r) {
+    if (e->udp) return -95;
+    if (r[DX]>1024) return -22;
+    int total=0;
+    for (uint64_t i=0;i<r[DX];i++) {
+        if (r[SI]>UINT64_MAX-16*i) return total?total:-14;
+        const uint8_t *v=read_memory(vm,r[SI]+16*i,16);
+        if (!v) return total?total:-14;
+        uint64_t address=disk_le64(v), length=disk_le64(v+8);
+        if (!length) continue;
+        size_t chunk=length>512?512:(size_t)length;
+        int moved;
+        if (r[AX]==20) {
+            const uint8_t *data=read_memory(vm,address,chunk);
+            moved=data?inet_send(e,data,chunk):-14;
+        } else {
+            uint8_t *data=memory(vm,address,chunk);
+            moved=data?inet_recv(e,data,chunk,false):-14;
+        }
+        if (moved<=0) return total?total:moved;
+        total+=moved;
+        if ((uint64_t)moved<length) break;
+    }
+    return total;
+}
+static int inet_mmsg_call(struct vm *vm,struct inet_endpoint *e,uint64_t *r,bool send) {
+    uint64_t count=r[DX],base=r[SI];
+    if (count>32) return -90;
+    unsigned completed=0;
+    for (;completed<count;++completed) {
+        uint8_t *length=memory(vm,base+(uint64_t)completed*64+56,4);
+        if (!length) return completed?(int)completed:-14;
+        uint64_t call[16];
+        memcpy(call,r,sizeof(call));
+        call[AX]=send?46:47;
+        call[SI]=base+(uint64_t)completed*64;
+        call[DX]=r[10];
+        int result=inet_call(vm,e,call);
+        if (result<0) return completed?(int)completed:result;
+        put_u32(length,(uint32_t)result);
+    }
+    return (int)completed;
+}
+static int elf_netlink_call(struct vm *vm,struct elf_socket *s,uint64_t *r) {
+    unsigned op=(unsigned)r[AX];
+    if (op==49||op==42) {
+        const uint8_t *a=read_memory(vm,r[SI],2);
+        return r[DX]>=2&&a&&le16(a)==16?0:-97;
+    }
+    if (op==54||op==48) return 0;
+    if (op==51||op==52) {
+        uint8_t *len=memory(vm,r[DX],4),*out=memory(vm,r[SI],12),name[12]={16};
+        if (!len||!out) return -14;
+        unsigned n=le32(len); if (n>12) n=12;
+        memcpy(out,name,n); put_u32(len,12); return 0;
+    }
+    if (op==55) {
+        uint8_t *len=memory(vm,r[8],4),*out=memory(vm,r[10],4);
+        if (!len||!out) return -14;
+        unsigned n=le32(len); if (n>4) n=4;
+        if (n) memset(out,0,n);
+        put_u32(len,n); return 0;
+    }
+    if (op==44||op==46) {
+        uint8_t request[512]; size_t used=0;
+        if (op==44) {
+            used=r[DX]>sizeof(request)?sizeof(request):(size_t)r[DX];
+            const uint8_t *p=read_memory(vm,r[SI],used);
+            if (used&&!p) return -14;
+            if (used) memcpy(request,p,used);
+        } else {
+            uint8_t *msg=memory(vm,r[SI],56);
+            if (!msg) return -14;
+            uint64_t count=disk_le64(msg+24),base=disk_le64(msg+16);
+            if (count>32) return -90;
+            for (uint64_t i=0;i<count;i++) {
+                const uint8_t *iov=read_memory(vm,base+i*16,16);
+                if (!iov) return -14;
+                uint64_t n=disk_le64(iov+8);
+                if (n>sizeof(request)-used) return -90;
+                const uint8_t *p=read_memory(vm,disk_le64(iov),n);
+                if (n&&!p) return -14;
+                if (n) memcpy(request+used,p,(size_t)n);
+                used+=(size_t)n;
+            }
+        }
+        s->length=(unsigned)netlink_route_snapshot(request,used,s->data,sizeof(s->data));
+        s->offset=0;
+        return (int)used;
+    }
+    if (op==45||op==47) {
+        uint8_t *msg=NULL;
+        uint64_t count=0,base=0,flags=op==45?r[10]:r[DX];
+        size_t capacity=0;
+        if (op==45) capacity=r[DX]>sizeof(s->data)?sizeof(s->data):(size_t)r[DX];
+        else {
+            msg=memory(vm,r[SI],56);
+            if (!msg) return -14;
+            count=disk_le64(msg+24); base=disk_le64(msg+16);
+            if (count>32) return -90;
+            for (uint64_t i=0;i<count;i++) {
+                const uint8_t *iov=read_memory(vm,base+i*16,16);
+                if (!iov) return -14;
+                size_t n=(size_t)disk_le64(iov+8);
+                capacity+=n>sizeof(s->data)-capacity?sizeof(s->data)-capacity:n;
+            }
+        }
+        if (s->offset>=s->length) return -11;
+        size_t n=s->length-s->offset; if (n>capacity) n=capacity;
+        if (op==45) {
+            uint8_t *out=memory(vm,r[SI],n);
+            if (n&&!out) return -14;
+            if (n) memcpy(out,s->data+s->offset,n);
+            if (r[8]) {
+                uint8_t *addr=memory(vm,r[8],12),*len=memory(vm,r[9],4),name[12]={16};
+                if (!addr||!len) return -14;
+                unsigned alen=le32(len); if (alen>12) alen=12;
+                memcpy(addr,name,alen); put_u32(len,12);
+            }
+        } else {
+            size_t copied=0;
+            for (uint64_t i=0;i<count&&copied<n;i++) {
+                const uint8_t *iov=read_memory(vm,base+i*16,16);
+                size_t part=(size_t)disk_le64(iov+8); if (part>n-copied) part=n-copied;
+                uint8_t *out=memory(vm,disk_le64(iov),part);
+                if (part&&!out) return -14;
+                if (part) memcpy(out,s->data+s->offset+copied,part);
+                copied+=part;
+            }
+            if (disk_le64(msg)) {
+                uint8_t *out=memory(vm,disk_le64(msg),12),name[12]={16};
+                if (!out) return -14;
+                unsigned alen=le32(msg+8); if (alen>12) alen=12;
+                memcpy(out,name,alen); put_u32(msg+8,12);
+            }
+            put_pointer(msg+40,0,8); put_u32(msg+48,0);
+        }
+        if (!(flags&2)) {
+            s->offset+=(unsigned)n;
+            if (s->offset>=s->length) s->offset=s->length=0;
+        }
+        return (int)n;
+    }
+    return -92;
+}
+static int elf_unix_socket(struct vm *vm,uint64_t *r) {
+    unsigned op=r[AX],fd=0,id=0;
+    while (fd<ELF_FD_SLOTS&&vm->linux_files[fd].open) ++fd;
+    while (id<ELF_FD_SLOTS&&elf_sockets[id].references) ++id;
+    unsigned flags=0;
+    if (op==41) {
+        if (r[DI]==16) {
+            uint64_t type=r[SI]&~UINT64_C(0x80800);
+            if ((type!=1&&type!=2&&type!=3)||r[DX]) return -93;
+            if (fd==ELF_FD_SLOTS||id==ELF_FD_SLOTS) return -24;
+            elf_sockets[id]=(struct elf_socket){.references=1,.netlink=true,.flags=2|(r[SI]&0x800)};
+            vm->linux_files[fd]=(struct elf_file){.open=true,.socket=id+1,.descriptor_flags=!!(r[SI]&0x80000)};
+            return (int)fd+3;
+        }
+        if (r[DI]==2) {
+            uint64_t type=r[SI]&~UINT64_C(0x80800);
+            if (type!=1&&type!=2) return -94;
+            if (r[DX]&&r[DX]!=(type==1?6:17)) return -93;
+            if (fd==ELF_FD_SLOTS||id==ELF_FD_SLOTS) return -24;
+            elf_sockets[id]=(struct elf_socket){.references=1,.network=true,
+                .flags=2|(r[SI]&0x800),.endpoint={.udp=type==2}};
+            vm->linux_files[fd]=(struct elf_file){.open=true,.socket=id+1,.descriptor_flags=!!(r[SI]&0x80000)};
+            print("IPv4 socket ");number(type);print(" fd ");number(fd+3);print("\n");
+            return (int)fd+3;
+        }
+        if (r[DI]!=1) return -97;
+        if ((r[SI]&~UINT64_C(0x80800))!=1) return -94;
+        if (r[DX]) return -93;
+        if (fd==ELF_FD_SLOTS||id==ELF_FD_SLOTS) return -24;
+        flags=r[SI];
+        elf_sockets[id]=(struct elf_socket){.references=1};
+    } else {
+        if (r[DI]<3||r[DI]>=ELF_FD_LIMIT||!vm->linux_files[r[DI]-3].open) return -9;
+        unsigned handle=vm->linux_files[r[DI]-3].socket;
+        if (!handle||elf_sockets[handle-1].event) return -88;
+        struct elf_socket *s=&elf_sockets[handle-1];
+        if (s->network) return -95;
+        if (op==51||op==52) {
+            if (op==52&&!s->peer) return -107;
+            const struct elf_socket *named=op==52?&elf_sockets[s->peer-1]:s;
+            uint8_t *length=memory(vm,r[DX],4);
+            if (!length) return -14;
+            unsigned size=2+named->name_len;
+            bool pathname=named->name_len&&named->name[0];
+            if (pathname) ++size;
+            unsigned copied=le32(length);
+            if (copied>size) copied=size;
+            if (copied) {
+                uint8_t *out=memory(vm,r[SI],copied);
+                if (!out) return -14;
+                uint8_t address[111]={1,0};
+                memcpy(address+2,named->name,named->name_len);
+                memcpy(out,address,copied);
+            }
+            put_u32(length,size);
+            return 0;
+        }
+        if (op==50) {
+            if (!s->name_len||s->peer) return -22;
+            s->listening=true;
+            return 0;
+        }
+        if (op==42||op==49) {
+            if (r[DX]<3||r[DX]>110) return -22;
+            const uint8_t *addr=read_memory(vm,r[SI],r[DX]);
+            if (!addr) return -14;
+            if (le16(addr)!=1) return -97;
+            const uint8_t *name=addr+2;
+            unsigned len=r[DX]-2;
+            if (*name) for (unsigned i=1;i<len;i++) if (!name[i]) { len=i; break; }
+            struct elf_socket *listener=NULL;
+            for (unsigned i=0;i<ELF_FD_SLOTS;i++) {
+                struct elf_socket *other=&elf_sockets[i];
+                if (other->references&&other->name_len==len&&!memcmp(other->name,name,len)) {
+                    listener=other;
+                    break;
+                }
+            }
+            if (op==49) {
+                if (s->name_len) return -22;
+                if (listener) return -98;
+                memcpy(s->name,name,len);
+                s->name_len=len;
+                return 0;
+            }
+            if (s->peer) return -106;
+            if (s->listening) return -22;
+            if (!listener) return *name?-2:-111;
+            if (!listener->listening) return -111;
+            if (listener->pending) return -11;
+            if (id==ELF_FD_SLOTS) return -24;
+            elf_sockets[id]=(struct elf_socket){.references=1,.peer=handle,.flags=2};
+            s->peer=listener->pending=id+1;
+            return 0;
+        }
+        if (!s->listening) return -22;
+        if (!s->pending) return -11;
+        if (fd==ELF_FD_SLOTS) return -24;
+        if (op==288) flags=r[10];
+        if (flags&~0x80800u) return -22;
+        if (r[SI]) {
+            uint8_t *size=memory(vm,r[DX],4);
+            if (!size) return -14;
+            unsigned n=le32(size);
+            if (n>2) n=2;
+            if (n) {
+                uint8_t *address=memory(vm,r[SI],n);
+                if (!address) return -14;
+                address[0]=1;
+                if (n==2) address[1]=0;
+            }
+            put_u32(size,2);
+        }
+        id=s->pending-1;
+        s->pending=0;
+    }
+    elf_sockets[id].flags=2|(flags&0x800);
+    memset(&vm->linux_files[fd],0,sizeof(vm->linux_files[fd]));
+    vm->linux_files[fd].open=true;
+    vm->linux_files[fd].socket=id+1;
+    vm->linux_files[fd].descriptor_flags=(flags&0x80000)!=0;
+    return fd+3;
+}
+
+static bool guest_condition(const struct vm *vm,unsigned code) {
+    bool condition;
+    switch (code>>1) {
+    case 0: condition=vm->cpu.overflow; break;
+    case 1: condition=vm->cpu.carry; break;
+    case 2: condition=vm->cpu.zero; break;
+    case 3: condition=vm->cpu.carry||vm->cpu.zero; break;
+    case 4: condition=vm->cpu.sign; break;
+    case 5: condition=vm->cpu.parity; break;
+    case 6: condition=vm->cpu.sign!=vm->cpu.overflow; break;
+    default: condition=vm->cpu.zero||vm->cpu.sign!=vm->cpu.overflow; break;
+    }
+    return condition!=((code&1)!=0);
+}
+
+static void print_guest_address(uint64_t value) {
+    static const char digits[]="0123456789abcdef";
+    char out[19]="0x";
+    for (unsigned i=0;i<16;++i) out[2+i]=digits[(value>>(60-4*i))&15];
+    print(out);
+}
+
+static bool interpret_loop(struct vm *vm,uint64_t entry_stack);
+static bool run_worker(struct vm *vm,struct guest_worker *worker);
+
+static void release_child_record(struct child_process *child) {
+    if (child->open_refs||child->phase!=PROCESS_EXITED||child->process_handle||child->thread_handle) return;
+    for (unsigned i=0;i<WORKERS;++i)
+        if (child->remote[i].handle) return;
+    *child=(struct child_process){0};
+}
+
+static void reset_windows_state(void) {
+    win_security_reset();
+    win_token_reset();
+    win_service_reset();
+    win_sync_reset();
+    win_pipe_reset();
+    win_iocp_reset();
+    win_job_reset();
+    win_file_reset();
+}
+static struct child_process *child_handle(const struct vm *vm,uint64_t handle,bool thread) {
+    if (vm->child||handle<CHILD_HANDLE_BASE) return NULL;
+    for (unsigned i=0;i<CHILD_RECORDS;++i) {
+        struct child_process *child=&children[i];
+        if (handle==(thread?child->thread_handle:child->process_handle)) return child;
+    }
+    return NULL;
+}
+enum { PROC_TERMINATE=1, PROC_READ=16, PROC_WRITE=32, PROC_QUERY=0x400,
+       PROC_LIMITED=0x1000, PROC_SYNC=0x100000 };
+static struct process_ref *process_ref(struct vm *vm,uint64_t handle) {
+    if (!handle) return NULL;
+    for (unsigned i=0;i<32;i++)
+        if (vm->process_refs[i].handle==handle) return &vm->process_refs[i];
+    return NULL;
+}
+static bool self_access(struct vm *vm,uint64_t handle,unsigned rights) {
+    if (handle==(vm->long_mode?UINT64_MAX:UINT32_MAX)) return true;
+    struct process_ref *ref=process_ref(vm,handle);
+    return ref&&!ref->child&&(ref->access&rights)==rights;
+}
+static bool close_process_ref(struct vm *vm,uint64_t handle) {
+    struct process_ref *ref=process_ref(vm,handle);
+    if (!ref) return false;
+    if (ref->child) {
+        --ref->child->open_refs;
+        release_child_record(ref->child);
+    }
+    *ref=(struct process_ref){0};
+    return true;
+}
+static bool close_child_handle(const struct vm *vm,uint64_t handle) {
+    struct child_process *child=child_handle(vm,handle,false);
+    if (child) child->process_handle=0;
+    else {
+        child=child_handle(vm,handle,true);
+        if (!child) return false;
+        child->thread_handle=0;
+    }
+    release_child_record(child);
+    return true;
+}
+static uint32_t process_error(unsigned status) {
+    switch (status) {
+    case GUEST_DISK_MISSING: return 2;
+    case GUEST_DISK_MISSING_PARENT: return 3;
+    case GUEST_DISK_UNAVAILABLE: return 50;
+    default: return 123;
+    }
+}
+static bool copy_command(const struct win_guest *guest,uint64_t address,uint16_t *out,unsigned capacity) {
+    if (!address) { out[0]=0; return true; }
+    for (unsigned i=0;i<capacity;++i) {
+        unsigned offset=i*2;
+        if (address>UINT64_MAX-offset) return false;
+        const uint8_t *p=win_guest_input(guest,address+offset,2);
+        if (!p) return false;
+        out[i]=le16(p);
+        if (!out[i]) return true;
+    }
+    return false;
+}
+static unsigned application_path(const struct win_guest *guest,const uint64_t *args,char *path) {
+    if (args[0]) return win_file_resolve(guest,args[0],0,path);
+    const uint16_t *line=child_vm.command_line;
+    unsigned start=0,end;
+    while (line[start]==' '||line[start]=='\t') ++start;
+    bool quoted=line[start]=='"';
+    if (quoted) ++start;
+    for (end=start;line[end];++end) {
+        if (quoted?line[end]=='"':line[end]==' '||line[end]=='\t') break;
+    }
+    if (end==start||(quoted&&line[end]!='"')) return 87;
+    return win_file_resolve(guest,args[1]+2u*start,end-start,path);
+}
+static unsigned spawn_child(struct vm *vm,const uint64_t *args) {
+    enum { CREATE_SUSPENDED=4, CREATE_UNICODE_ENVIRONMENT=0x400, EXTENDED_STARTUPINFO_PRESENT=0x80000 };
+    const struct win_guest guest=windows_guest(vm);
+    unsigned startup_size=guest.word==8?104:68, flags=(uint32_t)args[5];
+    bool extended=(flags&EXTENDED_STARTUPINFO_PRESENT)!=0;
+    unsigned info_size=startup_size+(extended?guest.word:0);
+    const uint8_t *startup=win_guest_input(&guest,args[8],info_size);
+    uint8_t *info=args[9]?memory(vm,args[9],guest.word*2+8):NULL;
+    if (!info||!startup||le32(startup)<info_size) return 87;
+    if (vm->child||args[2]||args[3]||args[6]||
+        (flags&~(CREATE_SUSPENDED|CREATE_UNICODE_ENVIRONMENT|EXTENDED_STARTUPINFO_PRESENT))||
+        le32(startup+(guest.word==8?60:44))) return 50;
+    if (pending_child||child_serial>=0x00800000u) return 8;
+    struct win_start_attributes attributes={0};
+    if (extended) {
+        unsigned error=win_attr_startup(&guest,read_pointer(startup+startup_size,guest.word),&attributes);
+        if (error) return error;
+    }
+    unsigned inheritance=win_file_prepare_inheritance(&guest,(uint32_t)args[4]!=0,
+                                                       attributes.handles,attributes.handles_size);
+    if (inheritance) return inheritance;
+    unsigned slot=0;
+    while (slot<CHILD_RECORDS&&children[slot].phase!=PROCESS_UNUSED) ++slot;
+    if (slot==CHILD_RECORDS) return 8;
+    child_vm=(struct vm){.child=true};
+    if (!copy_command(&guest,args[1],child_vm.command_line,1024)) return 87;
+    char path[GUEST_PATH_MAX];
+    unsigned error=application_path(&guest,args,path);
+    if (error) return error;
+    size_t name=0;
+    for (size_t i=0;path[i];++i) if (path[i]=='/') name=i+1;
+    struct exfat_node node;
+    enum guest_disk_result located=disk_guest_stat(path,&node,NULL);
+    if (located==GUEST_DISK_MISSING&&!args[0]) {
+        size_t length=strlen(path);
+        const char *extension=path+name;
+        while (*extension&&*extension!='.') ++extension;
+        if (!*extension&&length+5<=sizeof(path)) {
+            memcpy(path+length,".exe",5);
+            located=disk_guest_stat(path,&node,NULL);
+        }
+    }
+    if (located!=GUEST_DISK_OK) return process_error(located);
+    if (node.directory||node.length>SIZE_MAX) return 193;
+    child_vm.installer=same_library(path+name,"setup.exe");
+    if (name) {
+        memcpy(child_vm.image_directory,path,name-1);
+        child_vm.image_directory[name-1]=0;
+    }
+    if (args[7]) {
+        error=win_file_resolve(&guest,args[7],0,child_directory);
+        if (error) return error;
+        struct exfat_node directory;
+        if (disk_guest_stat(child_directory,&directory,NULL)!=GUEST_DISK_OK||!directory.directory) return 267;
+    } else strcopy(child_directory,win_file_cwd(),sizeof(child_directory));
+
+    uint8_t *parent_arena=arena;
+    size_t parent_size=ARENA,parent_capacity=arena_capacity;
+    bool shared_storage=arena==extra_arena;
+    size_t high=shared_storage?win_map_backing_floor():extra_capacity;
+    size_t low=shared_storage?ARENA:0;
+    if (!extra_arena||high<low||high-low<LEGACY_SIZE) return 8;
+    arena=extra_arena+low;
+    arena_capacity=high-low;
+    const struct file file={path+name,NULL,(size_t)node.length};
+    const struct executable source={.file=&file,.node=&node};
+    bool loaded=pe_load(&source,&child_vm);
+    child_image_size=ARENA;
+    child_end=extra_arena+high;
+    if (loaded) {
+        child_memory=child_end-child_image_size;
+        memmove(child_memory,arena,child_image_size);
+    }
+    arena=parent_arena;
+    arena_size=parent_size;
+    arena_capacity=parent_capacity;
+    if (!loaded) return child_vm.image_too_large?8:child_vm.missing_module?126:193;
+    win_file_commit_inheritance();
+    if (shared_storage) win_map_child_reservation((size_t)(child_memory-arena),child_image_size);
+    struct child_process *child=&children[slot];
+    uint32_t pid=2+child_serial*2;
+    uint64_t handle=CHILD_HANDLE_BASE+2u*child_serial++;
+    *child=(struct child_process){.process_handle=handle,.thread_handle=handle+1,
+                                  .pid=pid,.tid=pid+1,.phase=flags&CREATE_SUSPENDED?PROCESS_SUSPENDED:PROCESS_READY};
+    pending_child=child;
+    child_initialized=false;
+    child_vm.pid=child->pid;
+    child_vm.cpu.tid=child->tid;
+    put_pointer(info,child->process_handle,guest.word);
+    put_pointer(info+guest.word,child->thread_handle,guest.word);
+    put_u32(info+2*guest.word,child->pid);
+    put_u32(info+2*guest.word+4,child->tid);
+    return 0;
+}
+struct arena_context {
+    uint8_t *address;
+    size_t size,capacity;
+};
+
+static bool enter_child(struct arena_context *parent,size_t minimum_free) {
+    *parent=(struct arena_context){arena,ARENA,arena_capacity};
+    size_t state_size=(size_t)(win_state_end-win_state_begin);
+    if (!child_initialized) {
+        bool shared_storage=arena==extra_arena;
+        size_t low=shared_storage?win_map_child_workspace():0;
+        uint8_t *workspace=extra_arena+low;
+        if (workspace>child_memory) return false;
+        if (minimum_free) {
+            size_t available=(size_t)(child_memory-workspace);
+            size_t padding=(-child_image_size)&4095;
+            if (padding>available||minimum_free>available-padding) return false;
+            size_t needed=minimum_free+padding;
+            size_t spare=((available-needed)/2)&~(size_t)4095;
+            workspace=child_memory-needed-spare;
+            if (shared_storage)
+                win_map_child_reservation((size_t)(workspace-arena),(size_t)(child_end-workspace));
+        }
+        memmove(workspace,child_memory,child_image_size);
+        child_memory=workspace;
+    }
+    memcpy(win_state_saved,win_state_begin,state_size);
+    arena=child_memory;
+    arena_size=child_image_size;
+    arena_capacity=(size_t)(child_end-child_memory);
+    if (child_initialized) {
+        memcpy(win_state_begin,win_state_child,state_size);
+        win_file_refresh();
+    } else {
+        reset_windows_state();
+        win_file_child_paths(child_directory,child_vm.image_directory);
+        win_file_apply_inheritance();
+        win_file_refresh();
+        (void)initialize_vm(&child_vm);
+        child_initialized=true;
+    }
+    return true;
+}
+
+static void leave_child(const struct arena_context *parent,bool exited) {
+    size_t state_size=(size_t)(win_state_end-win_state_begin);
+    if (!exited) {
+        child_image_size=ARENA;
+        memcpy(win_state_child,win_state_begin,state_size);
+    } else child_initialized=false;
+    arena=parent->address;
+    arena_size=parent->size;
+    arena_capacity=parent->capacity;
+    memcpy(win_state_begin,win_state_saved,state_size);
+    if (exited) {
+        if (arena==extra_arena) win_map_child_reservation(0,0);
+        win_file_finish_inheritance();
+    }
+    win_file_refresh();
+}
+
+static void finish_child(uint32_t code) {
+    struct child_process *child=pending_child;
+    for (unsigned i=0;i<WORKERS;++i) {
+        struct guest_worker *worker=&child_vm.workers[i];
+        if (!worker->external||!worker->handle) continue;
+        child->remote[i]=*worker;
+        if (worker->phase!=WORKER_EXITED) child->remote[i].code=code;
+        child->remote[i].phase=WORKER_EXITED;
+    }
+    child->code=code;
+    child->phase=PROCESS_EXITED;
+    pending_child=NULL;
+    release_child_record(child);
+}
+
+#ifdef ORUX_TRACE_PE_IMPORTS
+static uint64_t pe_trace[256][3];
+static unsigned pe_step;
+#endif
+#include "win_loader.inc"
+static void run_child(void) {
+    if (!pending_child||pending_child->phase!=PROCESS_READY) return;
+    struct arena_context parent;
+    if (!enter_child(&parent,0)) return;
+    for (unsigned i=0;i<WORKERS&&!child_vm.process_exit;++i)
+        (void)run_worker(&child_vm,&child_vm.workers[i]);
+    bool exited=child_vm.process_exit||start_program(&child_vm,child_vm.cpu.r[SP]);
+    finish_child(exited?child_vm.cpu.exit_code:0xc000001du);
+    leave_child(&parent,true);
+}
+static unsigned worker_serial;
+
+static struct guest_worker *worker_handle(struct vm *vm,uint64_t handle) {
+    if (handle<WORKER_HANDLE_BASE) return NULL;
+    for (unsigned i=0;i<WORKERS;++i)
+        if (!vm->workers[i].external&&vm->workers[i].handle==handle) return &vm->workers[i];
+    if (vm->child) return NULL;
+    if (pending_child) {
+        for (unsigned i=0;i<WORKERS;++i)
+            if (child_vm.workers[i].external&&child_vm.workers[i].handle==handle) return &child_vm.workers[i];
+    }
+    for (unsigned i=0;i<CHILD_RECORDS;++i) {
+        if (children[i].phase!=PROCESS_EXITED) continue;
+        for (unsigned j=0;j<WORKERS;++j)
+            if (children[i].remote[j].handle==handle) return &children[i].remote[j];
+    }
+    return NULL;
+}
+static bool close_worker_handle(struct vm *vm,uint64_t handle) {
+    struct guest_worker *worker=worker_handle(vm,handle);
+    if (!worker) return false;
+    worker->handle=0;
+    if (worker->phase==WORKER_EXITED) *worker=(struct guest_worker){0};
+    if (!vm->child) {
+        for (unsigned i=0;i<CHILD_RECORDS;++i)
+            release_child_record(&children[i]);
+    }
+    return true;
+}
+static uint32_t spawn_worker(struct vm *caller,struct vm *target,const uint64_t *a) {
+    uint32_t flags=(uint32_t)a[4];
+    if (a[0]||(flags&~0x10004u)) return 50;
+    uint8_t *tid=a[5]?memory(caller,a[5],4):NULL;
+    if ((a[5]&&!tid)||!executable_address(target,a[2])) return 87;
+    uint64_t size=a[1]?a[1]:STACK_BYTES;
+    if (size>SIZE_MAX-4095) return 8;
+    size=(size+4095)&~4095ull;
+    unsigned slot=0;
+    while (slot<WORKERS&&target->workers[slot].phase!=WORKER_FREE) ++slot;
+    if (slot==WORKERS||worker_serial>=0x1000000u) return 8;
+    bool external=caller!=target;
+    struct arena_context parent;
+    if (external&&!enter_child(&parent,(size_t)size)) return 8;
+    uint64_t stack=win_map_stack((size_t)size);
+    if (external) leave_child(&parent,false);
+    if (!stack) return 8;
+    uint32_t serial=worker_serial++;
+    struct guest_worker *worker=&target->workers[slot];
+    *worker=(struct guest_worker){.handle=WORKER_HANDLE_BASE+serial,.start=a[2],.argument=a[3],
+                                  .stack=stack,.stack_size=(size_t)size,.tid=0x10000u+serial,
+                                  .suspended=(flags&4)!=0,.phase=WORKER_QUEUED,.external=external};
+    if (tid) put_u32(tid,worker->tid);
+    caller->cpu.r[AX]=worker->handle;
+    return 0;
+}
+static bool run_worker(struct vm *vm,struct guest_worker *worker) {
+    if (vm->parked||worker->phase!=WORKER_QUEUED||worker->suspended) return false;
+    struct thread_context primary=vm->cpu;
+    vm->parked=&primary;
+    worker->phase=WORKER_RUNNING;
+#ifdef __x86_64__
+    worker->sched.started=elf_read_tsc();
+    vm->primary_sched.cycles+=worker->sched.started-vm->primary_sched.started;
+#endif
+    uint64_t stack_high=worker->stack+worker->stack_size;
+    uint64_t sp=stack_high-(vm->long_mode?40:worker->wait_callback?12:8);
+    vm->cpu=(struct thread_context){.ip=worker->start,.stack_low=worker->stack,.stack_high=stack_high,.tid=worker->tid};
+    vm->cpu.r[SP]=sp;
+    unsigned token=win_token_park_thread();
+    bool exited=false;
+    if (vm->long_mode) {
+        if (!setup_teb(vm)) goto worker_done;
+        vm->cpu.r[CX]=worker->argument;
+        if (worker->wait_callback) vm->cpu.r[DX]=worker->timed_out;
+        exited=interpret_loop(vm,sp);
+    } else {
+        uint8_t *argument=memory(vm,sp+4,worker->wait_callback?8:4);
+        if (argument) {
+            if (worker->wait_callback) put_u32(argument+4,worker->timed_out);
+            put_u32(argument,(uint32_t)worker->argument);
+            exited=interpret_loop(vm,sp);
+        }
+    }
+worker_done:
+    if (exited&&!vm->process_exit) exited=cleanup_fiber(vm);
+    if (vm->cpu.teb) win_map_release(vm->cpu.teb,VIEW_TEB);
+    worker->code=exited?vm->cpu.exit_code:0xc000001du;
+    worker->phase=WORKER_EXITED;
+    win_sync_thread_exit(worker->tid);
+    win_token_restore_thread(token);
+    win_map_stack_release(worker->stack);
+    if (vm->process_exit) primary.exit_code=vm->cpu.exit_code;
+#ifdef __x86_64__
+    vm->primary_sched.started=elf_read_tsc();
+    worker->sched.cycles=vm->primary_sched.started-worker->sched.started;
+#endif
+    vm->cpu=primary;
+    vm->parked=NULL;
+    if (!worker->handle) *worker=(struct guest_worker){0};
+    return true;
+}
+#include "win_wait.inc"
+#include "win_control.inc"
+#include "win_output.inc"
+static bool run_ready_worker(struct vm *vm) {
+    if (dispatch_wait(vm)) return true;
+    struct guest_worker *best=NULL;
+    for (unsigned i=0;i<WORKERS;++i) {
+        struct guest_worker *w=&vm->workers[i];
+        if (w->phase!=WORKER_QUEUED||w->suspended) continue;
+        if (!best||w->sched.priority-w->sched.throttled>best->sched.priority-best->sched.throttled) best=w;
+    }
+    return best&&run_worker(vm,best);
+}
+static bool run_ready_remote(struct vm *vm) {
+    if (vm->child||vm->parked||!pending_child) return false;
+    for (unsigned i=0;i<WORKERS;++i) {
+        struct guest_worker *worker=&child_vm.workers[i];
+        if (!worker->external||worker->phase!=WORKER_QUEUED||worker->suspended) continue;
+        struct arena_context parent;
+        if (!enter_child(&parent,0)) return false;
+        bool ran=run_worker(&child_vm,worker);
+        bool exited=child_vm.process_exit;
+        if (exited) finish_child(child_vm.cpu.exit_code);
+        leave_child(&parent,exited);
+        return ran;
+    }
+    return false;
+}
+static bool waitable_guest(void *context,uint64_t handle,bool *ready) {
+    struct vm *vm=context;
+    struct process_ref *ref=process_ref(vm,handle);
+    if (ref) {
+        if (!(ref->access&PROC_SYNC)) return false;
+        *ready=ref->child&&ref->child->phase==PROCESS_EXITED;
+        return true;
+    }
+    const struct guest_worker *worker=worker_handle(vm,handle);
+    if (worker) {
+        *ready=worker->phase==WORKER_EXITED;
+        return true;
+    }
+    const struct child_process *child=child_handle(vm,handle,false);
+    if (!child) child=child_handle(vm,handle,true);
+    if (!child) return false;
+    *ready=child->phase==PROCESS_EXITED;
+    return true;
+}
+static bool wait_control(struct vm *vm,bool multiple) {
+    unsigned count=multiple?4:2, timeout_index=count-1;
+    unsigned id=win_sync_import(multiple?"WaitForMultipleObjects":"WaitForSingleObject");
+    uint64_t args[4];
+    for (unsigned i=0;i<count;++i) if (!win_argument(vm,i,&args[i])) return false;
+    if (!vm->long_mode) vm->cpu.r[SP]+=4*count;
+    unsigned timeout=(uint32_t)args[timeout_index];
+    args[timeout_index]=0;
+    const struct win_guest guest=windows_guest(vm);
+    for (unsigned dispatched=0;;++dispatched) {
+        if (!win_sync_call(id,&guest,args,&vm->cpu.r[AX],&vm->cpu.last_error)) return false;
+        if (!timeout||vm->cpu.r[AX]!=258||vm->process_exit) return true;
+        if (dispatched>=WORKERS) break;
+        if (run_ready_worker(vm)) {
+            if (vm->process_exit) return true;
+            continue;
+        }
+        if (run_ready_remote(vm)) continue;
+        if (vm->child||vm->parked||!pending_child||pending_child->phase!=PROCESS_READY) break;
+        run_child();
+    }
+    args[timeout_index]=timeout;
+    return win_sync_call(id,&guest,args,&vm->cpu.r[AX],&vm->cpu.last_error);
+}
+static bool worker_control(struct vm *vm,unsigned fn) {
+    if (fn==WIN_SWITCH_THREAD) {
+        bool ran=run_ready_worker(vm)||run_ready_remote(vm);
+        vm->cpu.r[AX]=ran;
+        return true;
+    }
+    bool remote=fn==WIN_REMOTE_THREAD;
+    unsigned count=remote?7:6;
+    uint64_t args[7];
+    for (unsigned i=0;i<count;++i) if (!win_argument(vm,i,&args[i])) return false;
+    struct vm *target=vm;
+    uint32_t error=0;
+    if (remote&&args[0]!=(vm->long_mode?UINT64_MAX:UINT32_MAX)) {
+        const struct child_process *child=child_handle(vm,args[0],false);
+        if (!child||child!=pending_child) error=6;
+        else target=&child_vm;
+    }
+    if (!error) error=spawn_worker(vm,target,args+remote);
+    if (error) { vm->cpu.r[AX]=0; vm->cpu.last_error=error; }
+    if (!vm->long_mode) vm->cpu.r[SP]+=4*count;
+    return true;
+}
+static bool child_control(struct vm *vm,unsigned fn) {
+    if (fn==WIN_COMMAND_W||fn==WIN_COMMAND_A) {
+        vm->cpu.r[AX]=vm->command_address;
+        if (vm->command_address&&fn==WIN_COMMAND_A) vm->cpu.r[AX]+=sizeof(vm->command_line);
+        return true;
+    }
+    if (fn==WIN_CREATE_PROCESS) {
+        uint64_t args[10];
+        for (unsigned i=0;i<10;++i) if (!win_argument(vm,i,&args[i])) return false;
+        unsigned error=spawn_child(vm,args);
+        vm->cpu.r[AX]=!error;
+        if (error) vm->cpu.last_error=error;
+        if (!vm->long_mode) vm->cpu.r[SP]+=40;
+        return true;
+    }
+    uint64_t handle;
+    if (!win_argument(vm,0,&handle)) return false;
+    if (!vm->long_mode) vm->cpu.r[SP]+=4;
+    struct guest_worker *worker=worker_handle(vm,handle);
+    struct child_process *child=child_handle(vm,handle,true);
+    vm->cpu.r[AX]=UINT32_MAX;
+    if (worker) {
+        if (worker->phase!=WORKER_QUEUED) vm->cpu.last_error=50;
+        else if (fn==WIN_SUSPEND_THREAD&&worker->suspended==127) vm->cpu.last_error=156;
+        else {
+            vm->cpu.r[AX]=worker->suspended;
+            if (fn==WIN_SUSPEND_THREAD) ++worker->suspended;
+            else if (worker->suspended) --worker->suspended;
+        }
+    } else if (!child) vm->cpu.last_error=6;
+    else if (fn==WIN_SUSPEND_THREAD) vm->cpu.last_error=50;
+    else {
+        bool suspended=child->phase==PROCESS_SUSPENDED;
+        if (suspended) child->phase=PROCESS_READY;
+        vm->cpu.r[AX]=suspended;
+    }
+    return true;
+}
+
+static bool process_query(struct vm *vm,unsigned fn) {
+    uint64_t first,second=0;
+    bool exit_code=fn==WIN_PROCESS_EXIT_CODE||fn==WIN_THREAD_EXIT_CODE;
+    bool thread=fn==WIN_QUERY_THREAD_ID||fn==WIN_THREAD_EXIT_CODE;
+    unsigned count=exit_code||fn==WIN_THREAD_STACK_LIMITS?2:1;
+    if (!win_argument(vm,0,&first)||(count==2&&!win_argument(vm,1,&second))) return false;
+    unsigned word=vm->long_mode?8:4;
+    if (!vm->long_mode) vm->cpu.r[SP]+=4*count;
+    if (fn==WIN_THREAD_STACK_LIMITS) {
+        uint8_t *low=first?memory(vm,first,word):NULL, *high=second?memory(vm,second,word):NULL;
+        if (!low||!high) return false;
+        put_pointer(low,vm->cpu.stack_low,word);
+        put_pointer(high,vm->cpu.stack_high,word);
+        return true;
+    }
+    uint64_t own=vm->long_mode?UINT64_MAX:UINT32_MAX;
+    if (thread) --own;
+    struct process_ref *ref=thread?NULL:process_ref(vm,first);
+    if (ref&&!(ref->access&PROC_LIMITED)) {
+        vm->cpu.last_error=5; vm->cpu.r[AX]=0; return true;
+    }
+    if (ref&&!ref->child) first=own;
+    const struct guest_worker *worker=thread?worker_handle(vm,first):NULL;
+    const struct child_process *child=ref?ref->child:first==own?NULL:child_handle(vm,first,thread);
+    if (first!=own&&!child&&!worker) {
+        vm->cpu.last_error=6; /* ERROR_INVALID_HANDLE */
+        vm->cpu.r[AX]=0;
+        return true;
+    }
+    if (exit_code) {
+        uint8_t *code=second?memory(vm,second,4):NULL;
+        if (!code) { vm->cpu.last_error=87; vm->cpu.r[AX]=0; return true; }
+        uint32_t value=worker&&worker->phase==WORKER_EXITED?worker->code:
+                       child&&child->phase==PROCESS_EXITED?child->code:259;
+        put_u32(code,value);
+        vm->cpu.r[AX]=1;
+    } else {
+        vm->cpu.r[AX]=thread?(worker?worker->tid:child?child->tid:vm->cpu.tid):(child?child->pid:vm->pid);
+    }
+    return true;
+}
+/* Read-only defaults for the Windows guest. Names are ASCII, values are
+   widened on output. Preserve all other UTF-16 units during expansion. */
+#define WIN_ROOT_PATH "C:\\Windows"
+#define WIN_TMP_PATH WIN_ROOT_PATH "\\Temp"
+static const struct { const char *key,*value; } guest_vars[]={
+        {"SYSTEMROOT",WIN_ROOT_PATH},{"WINDIR",WIN_ROOT_PATH},{"SYSTEMDRIVE","C:"},
+        {"TEMP",WIN_TMP_PATH},{"TMP",WIN_TMP_PATH},{"OS","Windows_NT"},
+        {"PROGRAMFILES","C:\\Program Files"},{"PROGRAMDATA","C:\\ProgramData"},
+        {"PROCESSOR_ARCHITECTURE",NULL},
+        {"PATH",WIN_ROOT_PATH "\\System32;" WIN_ROOT_PATH}
+    };
+#include "win_env.inc"
+static enum call_result guest_environment_call(struct vm *vm,unsigned fn) {
+    bool input=fn==WIN_EXPAND||fn==WIN_ENV;
+    uint64_t a,b,c=0;
+    if (!win_argument(vm,0,&a)||!win_argument(vm,1,&b)||
+        (input&&!win_argument(vm,2,&c))) return CALL_FAIL;
+    uint64_t dest=input||fn==WIN_TEMP_PATH?b:a;
+    uint32_t capacity=input?c:fn==WIN_TEMP_PATH?a:b;
+    const char *value=fn==WIN_TEMP_PATH?WIN_TMP_PATH "\\":
+        fn==WIN_SYSDIR?WIN_ROOT_PATH "\\System32":WIN_ROOT_PATH;
+    const uint8_t *src=NULL;
+    unsigned n=0;
+    if (input) {
+        for (;n<32768;n++) {
+            const uint8_t *unit=read_memory(vm,a+2*n,2);
+            if (!unit) return CALL_FAIL;
+            if (!le16(unit)) break;
+        }
+        if (n==32768||!(src=read_memory(vm,a,2*(n+1)))) return CALL_FAIL;
+        if (fn==WIN_ENV) {
+            if (!vm->long_mode) vm->cpu.r[SP]+=12;
+            unsigned end,pos=env_find(src,n,&end);
+            if (pos==env_used) { vm->cpu.r[AX]=0; vm->cpu.last_error=203; return CALL_CONTINUE; }
+            pos+=n+1;
+            unsigned size=end-pos;
+            vm->cpu.r[AX]=size;
+            if (capacity>=size) {
+                uint8_t *out=memory(vm,dest,2*size);
+                if (!out) return CALL_FAIL;
+                memcpy(out,env_units+pos,2*size);
+                vm->cpu.r[AX]=size-1;
+                vm->cpu.last_error=0;
+            }
+            return CALL_CONTINUE;
+        }
+    }
+    if (!vm->long_mode) vm->cpu.r[SP]+=input?12:8;
+    if (!value) { vm->cpu.last_error=203; vm->cpu.r[AX]=0; return CALL_CONTINUE; }
+    unsigned len=fn==WIN_EXPAND?guest_expand(src,n,NULL):strlen(value);
+    vm->cpu.r[AX]=len+1;
+    if (capacity<=len) return CALL_CONTINUE;
+    uint8_t *out=memory(vm,dest,2*(len+1));
+    if (!out) return CALL_FAIL;
+    if (fn==WIN_EXPAND) {
+        if (dest<a+2*(n+1)&&a<dest+2*(len+1)) {
+            vm->cpu.last_error=87; vm->cpu.r[AX]=0; return CALL_CONTINUE;
+        }
+        guest_expand(src,n,out);
+    } else {
+        for (unsigned i=0;i<len;i++) { out[2*i]=value[i]; out[2*i+1]=0; }
+        vm->cpu.r[AX]=len;
+    }
+    out[2*len]=out[2*len+1]=0;
+    return CALL_CONTINUE;
+}
+static bool guest_leap_year(unsigned year) {
+    return year%4==0&&(year%100!=0||year%400==0);
+}
+static void write_system_time(uint8_t *out,uint64_t ticks) {
+    /* FILETIME starts on Monday, 1601-01-01. Gregorian years repeat every 400 years. */
+    uint64_t ms=ticks/10000;
+    unsigned days=ms/86400000, time=ms%86400000;
+    unsigned weekday=(days+1)%7,year=1601+400*(days/146097);
+    days%=146097;
+    while (days>=365u+guest_leap_year(year)) {
+        days-=365u+guest_leap_year(year);
+        year++;
+    }
+    static const unsigned lengths[]={31,28,31,30,31,30,31,31,30,31,30,31};
+    unsigned month=0;
+    while (month<11) {
+        unsigned length=lengths[month]+(month==1&&guest_leap_year(year));
+        if (days<length) break;
+        days-=length;
+        month++;
+    }
+    uint16_t fields[]={year,month+1,weekday,days+1,time/3600000,
+                       time/60000%60,time/1000%60,time%1000};
+    memcpy(out,fields,sizeof(fields));
+}
+#include "win_timezone.inc"
+static enum call_result guest_clock_call(struct vm *vm,unsigned fn) {
+    uint64_t address=0,seconds=0,nanos=0;
+    bool tick=fn==WIN_TICK||fn==WIN_TICK64;
+    if (!tick) {
+        if (!win_argument(vm,0,&address)) return CALL_FAIL;
+        if (!vm->long_mode) vm->cpu.r[SP]+=4;
+    }
+    if (tick||fn==WIN_PERF_COUNTER||fn==WIN_PERF_FREQ) {
+#ifdef __x86_64__
+        if (!elf_monotonic_time(&seconds,&nanos)) return CALL_FAIL;
+#else
+        if (!rtc_epoch(&seconds)) return CALL_FAIL;
+#endif
+        if (tick) {
+            uint64_t ms=seconds*1000+nanos/1000000;
+            vm->cpu.r[AX]=fn==WIN_TICK?(uint32_t)ms:ms;
+            if (!vm->long_mode&&fn==WIN_TICK64) vm->cpu.r[DX]=ms>>32;
+        } else {
+            uint8_t *out=memory(vm,address,8);
+            if (!out) return CALL_FAIL;
+            put_pointer(out,fn==WIN_PERF_FREQ?10000000:seconds*10000000+nanos/100,8);
+            vm->cpu.r[AX]=1;
+        }
+        return CALL_CONTINUE;
+    }
+    /* BasicOS exposes its RTC as UTC, without a local daylight-saving rule. */
+    if (fn==WIN_TIMEZONE) {
+        uint8_t *out=memory(vm,address,172);
+        if (!out) return CALL_FAIL;
+        memset(out,0,172);
+        write_locale(out+4,"UTC");
+        write_locale(out+88,"UTC");
+        vm->cpu.r[AX]=0;
+        return CALL_CONTINUE;
+    }
+    uint8_t *out=memory(vm,address,fn==WIN_FILE_TIME_NOW?8:16);
+    if (!out||!rtc_epoch(&seconds)) return CALL_FAIL;
+    uint64_t ticks=(seconds+UINT64_C(11644473600))*10000000;
+    if (fn==WIN_FILE_TIME_NOW) put_pointer(out,ticks,8);
+    else write_system_time(out,ticks);
+    return CALL_CONTINUE;
+}
+static enum call_result guest_filetime_system(struct vm *vm) {
+    uint64_t source,target;
+    if (!win_argument(vm,0,&source)||!win_argument(vm,1,&target)) return CALL_FAIL;
+    const uint8_t *in=read_memory(vm,source,8);
+    uint8_t *out=memory(vm,target,16);
+    if (!in||!out) return CALL_FAIL;
+    uint64_t ticks=disk_le64(in);
+    if (!vm->long_mode) vm->cpu.r[SP]+=8;
+    if (ticks>>63) {
+        vm->cpu.last_error=87;
+        vm->cpu.r[AX]=0;
+        return CALL_CONTINUE;
+    }
+    write_system_time(out,ticks);
+    vm->cpu.r[AX]=1;
+    return CALL_CONTINUE;
+}
+static const char *guest_error_text(uint32_t id) {
+    switch (id) {
+    case 0: return "The operation completed successfully.";
+    case 1: return "Incorrect function.";
+    case 2: return "The system cannot find the file specified.";
+    case 3: return "The system cannot find the path specified.";
+    case 5: return "Access is denied.";
+    case 6: return "The handle is invalid.";
+    case 8: return "Not enough memory resources are available to process this command.";
+    case 14: return "Not enough storage is available to complete this operation.";
+    case 18: return "There are no more files.";
+    case 32: return "The process cannot access the file because it is being used by another process.";
+    case 50: return "The request is not supported.";
+    case 80: return "The file exists.";
+    case 87: return "The parameter is incorrect.";
+    case 109: return "The pipe has been ended.";
+    case 112: return "There is not enough space on the disk.";
+    case 120: return "This function is not supported on this system.";
+    case 122: return "The data area passed to a system call is too small.";
+    case 126: return "The specified module could not be found.";
+    case 127: return "The specified procedure could not be found.";
+    case 183: return "Cannot create a file when that file already exists.";
+    case 203: return "The system could not find the environment option that was entered.";
+    case 259: return "No more data is available.";
+    case 995: return "The I/O operation has been aborted because of either a thread exit or an application request.";
+    case 997: return "Overlapped I/O operation is in progress.";
+    case 1168: return "Element not found.";
+    case 1460: return "This operation returned because the timeout period expired.";
+    default: return NULL;
+    }
+}
+static enum call_result guest_format_message(struct vm *vm,bool wide) {
+    uint64_t a[7];
+    for (unsigned i=0;i<7;i++) if (!win_argument(vm,i,&a[i])) return CALL_FAIL;
+    if (!vm->long_mode) vm->cpu.r[SP]+=28;
+    vm->cpu.r[AX]=0;
+    unsigned flags=a[0],capacity=a[5],step=wide?2:1,word=vm->long_mode?8:4;
+    bool allocate=flags&0x100;
+    if (!(flags&0x1000)||(flags&0xc00)||!a[4]) { vm->cpu.last_error=87; return CALL_CONTINUE; }
+    const char *text=guest_error_text(a[2]);
+    if (!text) { vm->cpu.last_error=317; return CALL_CONTINUE; }
+    unsigned n=strlen(text),len=n+((flags&255)?0:2);
+    uint8_t *out;
+    if (allocate) {
+        uint8_t *slot=memory(vm,a[4],word);
+        if (!slot) return CALL_FAIL;
+        if (capacity<len+1) capacity=len+1;
+        if (capacity>65536/step) { vm->cpu.last_error=234; return CALL_CONTINUE; }
+        uint64_t addr=win_map_private(capacity*step,VIEW_LOCAL);
+        if (!addr) { vm->cpu.last_error=8; return CALL_CONTINUE; }
+        out=win_map_memory(addr,capacity*step,true,NULL);
+        if (!out) { win_map_release(addr,VIEW_LOCAL); return CALL_FAIL; }
+        put_pointer(slot,addr,word);
+    } else {
+        if (capacity<=len) { vm->cpu.last_error=122; return CALL_CONTINUE; }
+        out=memory(vm,a[4],(len+1)*step);
+        if (!out) return CALL_FAIL;
+    }
+    memset(out,0,(len+1)*step);
+    for (unsigned i=0;i<n;i++) out[i*step]=text[i];
+    if (len>n) { out[n*step]='\r'; out[(n+1)*step]='\n'; }
+    vm->cpu.r[AX]=len;
+    return CALL_CONTINUE;
+}
+static bool guest_processor_feature(unsigned feature) {
+    uint32_t eax=1,ebx,ecx=0,edx;
+    __asm__ volatile("cpuid" : "+a"(eax),"=b"(ebx),"+c"(ecx),"=d"(edx));
+    /* Mirror the interpreter's CPUID feature mask. */
+    switch (feature) {
+    case 2: return edx&(1u<<8);   /* CMPXCHG8B */
+    case 6: return edx&(1u<<25);  /* SSE */
+    case 8: return edx&(1u<<4);   /* RDTSC */
+    case 10: return edx&(1u<<26); /* SSE2 */
+    case 13: return ecx&1;        /* SSE3 */
+    case 14: return ecx&(1u<<13); /* CMPXCHG16B */
+    default: return false;
+    }
+}
+static enum call_result guest_system_query(struct vm *vm,unsigned fn) {
+    unsigned word=vm->long_mode?8:4;
+    unsigned count=fn==WIN_PROC_MEM||fn==WIN_MODULE_EX?3:
+        fn==WIN_TOPOLOGY||fn==WIN_WOW64||fn==WIN_PC_HEADER?2:1;
+    uint64_t a[3]={0};
+    for (unsigned i=0;i<count;i++) if (!win_argument(vm,i,&a[i])) return CALL_FAIL;
+    if (!vm->long_mode) vm->cpu.r[SP]+=count*4;
+    vm->cpu.r[AX]=0;
+    if (fn==WIN_CPU_FEATURE) {
+        vm->cpu.r[AX]=guest_processor_feature(a[0]);
+        return CALL_CONTINUE;
+    }
+    if (fn==WIN_MODULE_EX||fn==WIN_PC_HEADER) {
+        unsigned flags=fn==WIN_MODULE_EX?(uint32_t)a[0]:6;
+        uint64_t key=fn==WIN_MODULE_EX?a[1]:a[0];
+        uint8_t *out=memory(vm,a[count-1],word);
+        if (!out||!a[count-1]||(flags&~7u)||(flags&3)==3) {
+            vm->cpu.last_error=87;
+            return CALL_CONTINUE;
+        }
+        const struct pe_image *image=NULL;
+        if (flags&4) {
+            for (unsigned i=0;i<vm->image_count;i++) {
+                const struct pe_image *candidate=&vm->images[i];
+                if (key-vm->base-candidate->offset<candidate->size) { image=candidate; break; }
+            }
+        } else if (!key) image=&vm->images[0];
+        else {
+            char name[128];
+            if (library_name(vm,key,true,name)) image=loaded_library(vm,name);
+        }
+        if (!image) { put_pointer(out,0,word); vm->cpu.last_error=126; return CALL_CONTINUE; }
+        struct pe_image *entry=&vm->images[image-vm->images];
+        if (flags&1) entry->pinned=true;
+        else if (!(flags&2)) entry->references++;
+        put_pointer(out,vm->base+entry->offset,word);
+        vm->cpu.r[AX]=fn==WIN_PC_HEADER?vm->base+entry->offset:1;
+        return CALL_CONTINUE;
+    }
+    if (fn==WIN_TOPOLOGY) {
+        /* One virtual package, one core and one NUMA node. */
+        unsigned stride=word==8?32:24;
+        uint8_t *size=memory(vm,a[1],4);
+        if (!size) return CALL_FAIL;
+        unsigned capacity=le32(size);
+        put_u32(size,stride*3);
+        if (!a[0]||capacity<stride*3) { vm->cpu.last_error=122; return CALL_CONTINUE; }
+        uint8_t *out=memory(vm,a[0],stride*3);
+        if (!out) return CALL_FAIL;
+        memset(out,0,stride*3);
+        for (unsigned i=0;i<3;i++) {
+            put_pointer(out+i*stride,1,word);
+            put_u32(out+i*stride+word,i==2?3:i);
+        }
+        vm->cpu.r[AX]=1;
+        return CALL_CONTINUE;
+    }
+    uint64_t top=vm->long_mode?UINT64_C(0x00007fff00000000):0xffff0000u;
+    if (fn==WIN_SYSTEM_INFO||fn==WIN_NATIVE_INFO) {
+        unsigned size=24+3*word;
+        uint8_t *out=memory(vm,a[0],size);
+        if (!out) return CALL_FAIL;
+        bool amd64=vm->long_mode||(fn==WIN_NATIVE_INFO&&sizeof(void *)==8);
+        memset(out,0,size);
+        out[0]=amd64?9:0;
+        put_u32(out+4,4096);
+        put_pointer(out+8,65536,word);
+        put_pointer(out+8+word,top-1,word);
+        put_pointer(out+8+word*2,1,word);
+        put_u32(out+8+word*3,1);
+        put_u32(out+12+word*3,amd64?8664:586);
+        put_u32(out+16+word*3,65536);
+        out[20+word*3]=6;
+        return CALL_CONTINUE;
+    }
+    uint64_t total=arena_capacity,free_bytes=win_map_backing_floor();
+    free_bytes=free_bytes>arena_size?free_bytes-arena_size:0;
+    uint64_t used=total-free_bytes;
+    if (fn==WIN_MEM_STATUS) {
+        uint8_t *out=memory(vm,a[0],64);
+        if (!out||le32(out)!=64||!total) { vm->cpu.last_error=87; return CALL_CONTINUE; }
+        put_u32(out+4,used*100/total);
+        put_pointer(out+8,total,8);
+        put_pointer(out+16,free_bytes,8);
+        put_pointer(out+24,total,8);
+        put_pointer(out+32,free_bytes,8);
+        put_pointer(out+40,top-65536,8);
+        put_pointer(out+48,top-65536-used,8);
+        put_pointer(out+56,0,8);
+    } else {
+        if (!self_access(vm,a[0],PROC_LIMITED)) {
+            vm->cpu.last_error=6;
+            return CALL_CONTINUE;
+        }
+        if (fn==WIN_WOW64) {
+            uint8_t *out=memory(vm,a[1],4);
+            if (!out) return CALL_FAIL;
+            put_u32(out,!vm->long_mode&&sizeof(void *)==8);
+        } else {
+            unsigned size=8+8*word;
+            if ((uint32_t)a[2]<size) { vm->cpu.last_error=122; return CALL_CONTINUE; }
+            if ((uint32_t)a[2]>=size+word) size+=word;
+            uint8_t *out=memory(vm,a[1],size);
+            if (!out) return CALL_FAIL;
+            memset(out,0,size);
+            put_u32(out,size);
+            put_pointer(out+8,used,word);
+            put_pointer(out+8+word,used,word);
+            put_pointer(out+8+6*word,used,word);
+            put_pointer(out+8+7*word,used,word);
+            if (size==8+9*word) put_pointer(out+8+8*word,used,word);
+        }
+    }
+    vm->cpu.r[AX]=1;
+    return CALL_CONTINUE;
+}
+static unsigned process_handle_count(const struct vm *vm) {
+    unsigned n=win_security_handle_count()+win_sync_handle_count()+win_job_handle_count()+
+        win_token_handle_count()+win_pipe_handle_count()+win_file_handle_count()+
+        win_map_handle_count()+win_iocp_handle_count();
+    for (unsigned i=0;i<3;i++) n+=!(vm->closed_console&(1u<<i));
+    for (unsigned i=0;i<32;i++) n+=vm->process_refs[i].handle!=0;
+    n+=vm->output_path[0]!=0;
+    for (unsigned i=0;i<WORKERS;i++)
+        n+=vm->workers[i].handle&&!vm->workers[i].external;
+    if (vm->child) return n;
+    if (pending_child) for (unsigned i=0;i<WORKERS;i++)
+        n+=child_vm.workers[i].external&&child_vm.workers[i].handle;
+    for (unsigned i=0;i<CHILD_RECORDS;i++) {
+        n+=children[i].process_handle!=0;
+        n+=children[i].thread_handle!=0;
+        if (children[i].phase==PROCESS_EXITED)
+            for (unsigned j=0;j<WORKERS;j++) n+=children[i].remote[j].handle!=0;
+    }
+    return n;
+}
+#include "win_system.inc"
+static enum call_result scheduling_query(struct vm *vm,unsigned fn) {
+    unsigned count=fn==WIN_SET_THREAD_INFO?4:fn==WIN_PROCESS_TIMES?5:fn==WIN_PRIORITY?1:2;
+    uint64_t a[5]={0};
+    for (unsigned i=0;i<count;i++) if (!win_argument(vm,i,&a[i])) return CALL_FAIL;
+    if (!vm->long_mode) vm->cpu.r[SP]+=count*4;
+    vm->cpu.r[AX]=fn==WIN_PRIORITY?0x7fffffff:0;
+    uint64_t self=vm->long_mode?UINT64_MAX:UINT32_MAX;
+    if (fn==WIN_PROCESS_TIMES) {
+        if (!self_access(vm,a[0],PROC_LIMITED)) { vm->cpu.last_error=6; return CALL_CONTINUE; }
+        uint64_t elapsed=0;
+#ifdef __x86_64__
+        uint64_t sec,ns;
+        if (elf_monotonic_time(&sec,&ns)) elapsed=sec*10000000+ns/100-vm->started_at;
+#endif
+        /* The cooperative PE interpreter has no separate kernel accounting. */
+        uint64_t values[]={vm->created_at,0,0,elapsed};
+        for (unsigned i=0;i<4;i++) {
+            uint8_t *out=memory(vm,a[i+1],8);
+            if (!out) return CALL_FAIL;
+            put_pointer(out,values[i],8);
+        }
+        vm->cpu.r[AX]=1;
+        return CALL_CONTINUE;
+    }
+    struct guest_worker *w=NULL;
+    if (a[0]==self-1) {
+        if (vm->parked) for (unsigned i=0;i<WORKERS;i++)
+            if (vm->workers[i].phase==WORKER_RUNNING) w=&vm->workers[i];
+    } else if (!(w=worker_handle(vm,a[0]))) {
+        vm->cpu.last_error=6;
+        return CALL_CONTINUE;
+    }
+    struct scheduling *sched=w?&w->sched:&vm->primary_sched;
+    if (fn==WIN_PRIORITY) {
+        vm->cpu.r[AX]=(uint32_t)sched->priority;
+        return CALL_CONTINUE;
+    }
+    if (fn==WIN_SET_THREAD_INFO) {
+        unsigned kind=(uint32_t)a[1],size=(uint32_t)a[3];
+        if (kind!=0&&kind!=3) { vm->cpu.last_error=50; return CALL_CONTINUE; }
+        const uint8_t *p=size==(kind?12u:4u)?read_memory(vm,a[2],size):NULL;
+        if (!p||(kind==0&&(!le32(p)||le32(p)>5))||
+            (kind==3&&(le32(p)!=1||le32(p+4)>1||(le32(p+8)&~le32(p+4))))) {
+            vm->cpu.last_error=87;
+            return CALL_CONTINUE;
+        }
+        if (!kind) sched->memory_priority=le32(p);
+        else sched->throttled=le32(p+8)!=0;
+    } else if (fn==WIN_SET_PRIORITY) {
+        int priority=(int32_t)a[1];
+        if ((priority< -2||priority>2)&&priority!=-15&&priority!=15) {
+            vm->cpu.last_error=87;
+            return CALL_CONTINUE;
+        }
+        sched->priority=priority;
+    } else if (fn==WIN_SET_PRIORITY_BOOST) sched->no_boost=(uint32_t)a[1]!=0;
+    else if (fn==WIN_PRIORITY_BOOST) {
+        uint8_t *out=memory(vm,a[1],4);
+        if (!out) return CALL_FAIL;
+        put_u32(out,sched->no_boost);
+    } else if (fn==WIN_AFFINITY) {
+        if (a[1]!=1) { vm->cpu.last_error=87; return CALL_CONTINUE; }
+    } else {
+#ifdef __x86_64__
+        uint8_t *out=memory(vm,a[1],8);
+        if (!out) return CALL_FAIL;
+        uint64_t cycles=sched->cycles;
+        if (!w||w->phase==WORKER_RUNNING) cycles+=elf_read_tsc()-sched->started;
+        put_pointer(out,cycles,8);
+#else
+        vm->cpu.last_error=50;
+        return CALL_CONTINUE;
+#endif
+    }
+    vm->cpu.r[AX]=1;
+    return CALL_CONTINUE;
+}
+static void export_context(uint8_t *out,const struct thread_context *cpu,bool wide,unsigned flags) {
+    unsigned word=wide?8:4;
+    const unsigned *offsets=wide?context64:context32;
+    put_u32(out+(wide?48:0),flags);
+    for (unsigned i=0;i<(wide?16u:8u);i++) {
+        bool control=i==SP||(!wide&&i==BP);
+        if (flags&(control?1:2)) put_pointer(out+offsets[i],cpu->r[i],word);
+    }
+    if (flags&1) {
+        put_pointer(out+(wide?248:184),cpu->ip,word);
+        put_u32(out+(wide?68:192),0x202|(cpu->zero?64:0)|(cpu->parity?4:0)|
+                (cpu->carry?1:0)|(cpu->sign?128:0)|(cpu->overflow?2048:0));
+        put_pointer(out+(wide?56:188),wide?0x33:0x23,wide?2:4);
+        put_pointer(out+(wide?66:200),0x2b,wide?2:4);
+    }
+    if (flags&4) {
+        for (unsigned i=0;i<4;i++)
+            put_pointer(out+(wide?58+2*i:152-4*i),i==2?0x53:0x2b,wide?2:4);
+    }
+    if (flags&16) memset(out+(wide?72:4),0,word*6);
+    if ((wide&&(flags&8))||(!wide&&(flags&32))) {
+        uint8_t *fx=out+(wide?256:204);
+        memset(fx,0,512);
+        memcpy(fx,cpu->fx_legacy,160);
+        memcpy(fx+160,cpu->xmm,wide?256:128);
+        if (wide) put_u32(out+52,le32(fx+24));
+    }
+}
+static enum call_result context_query(struct vm *vm,unsigned fn) {
+    bool capture=fn==WIN_CAPTURE_CONTEXT;
+    uint64_t handle=0,address;
+    if ((!capture&&!win_argument(vm,0,&handle))||!win_argument(vm,capture?0:1,&address)) return CALL_FAIL;
+    if (!vm->long_mode) vm->cpu.r[SP]+=capture?4:8;
+    bool wide=vm->long_mode&&fn!=WIN_WOW_CONTEXT;
+    unsigned size=wide?1232:716;
+    uint8_t *out=address?memory(vm,address,size):NULL;
+    if (!out) return CALL_FAIL;
+    if (capture) {
+        memset(out,0,size);
+        export_context(out,&vm->cpu,wide,wide?0x10000f:0x10027);
+        return CALL_CONTINUE;
+    }
+    unsigned flags=le32(out+(wide?48:0));
+    vm->cpu.r[AX]=0;
+    if ((flags&0xff0000u)!=(wide?0x100000u:0x10000u)) {
+        vm->cpu.last_error=87;
+        return CALL_CONTINUE;
+    }
+    struct guest_worker *worker=worker_handle(vm,handle);
+    const struct thread_context *cpu=NULL;
+    struct thread_context initial={0};
+    if (worker&&worker->phase==WORKER_QUEUED) {
+        if ((worker->external?child_vm.long_mode:vm->long_mode)!=wide) {
+            vm->cpu.last_error=87;
+            return CALL_CONTINUE;
+        }
+        initial.ip=worker->start;
+        initial.r[SP]=worker->stack+worker->stack_size-(wide?40:8);
+        if (wide) initial.r[CX]=worker->argument;
+        cpu=&initial;
+    } else if (pending_child&&child_handle(vm,handle,true)==pending_child&&child_vm.long_mode==wide) {
+        if (!child_initialized) {
+            struct arena_context parent;
+            if (!enter_child(&parent,0)) { vm->cpu.last_error=8; return CALL_CONTINUE; }
+            leave_child(&parent,false);
+        }
+        cpu=&child_vm.cpu;
+    } else if (wide==vm->long_mode&&handle==(wide?UINT64_MAX-1:UINT32_MAX-1)) cpu=&vm->cpu;
+    if (!cpu) { vm->cpu.last_error=6; return CALL_CONTINUE; }
+    export_context(out,cpu,wide,flags);
+    vm->cpu.r[AX]=1;
+    return CALL_CONTINUE;
+}
+#include "win_process.inc"
+#include "win_memory.inc"
+#include "win_unwind.inc"
+#include "win_nt.inc"
+#include "win_callbacks.inc"
+#include "win_sddl.inc"
+static enum call_result windows_call(struct vm *vm,const struct import_slot *slot) {
+    unsigned fn=slot->api;
+    if (fn==WIN_SDDL) return convert_sddl(vm);
+    if (fn==WIN_TIMEGETTIME) {
+#ifdef __x86_64__
+        uint64_t sec,ns;
+        vm->cpu.r[AX]=elf_monotonic_time(&sec,&ns)?(uint32_t)(sec*1000+ns/1000000):0;
+#else
+        uint64_t sec;
+        vm->cpu.r[AX]=rtc_epoch(&sec)?(uint32_t)(sec*1000):0;
+#endif
+        return CALL_CONTINUE;
+    }
+    if (fn==WIN_PRNG) {
+        uint64_t p,n;
+        if (!win_argument(vm,0,&p)||!win_argument(vm,1,&n)) return CALL_FAIL;
+        uint8_t *out=n<=UINT32_MAX?memory(vm,p,n):NULL;
+        vm->cpu.r[AX]=!n||(out&&rng_read(out,n));
+        if (!vm->long_mode) vm->cpu.r[SP]+=8;
+        return CALL_CONTINUE;
+    }
+    if (fn==WIN_WER||(fn>=WIN_NT_CREATE&&fn<WIN_IMPORTS)) return native_call(vm,fn);
+    if (fn==WIN_LOCAL_TZ) return timezone_call(vm);
+    if (fn==WIN_SET_THREAD_INFO) return scheduling_query(vm,fn);
+    if (fn==WIN_SET_ENV) return env_set(vm);
+    if (fn==WIN_END_FILE||fn==WIN_CHANGE_FILE) return change_file(vm,fn);
+    if (fn>=WIN_CTRL_HANDLER&&fn<=WIN_FILTER) return control_call(vm,fn);
+    if (fn>=WIN_RTLCAPTURESTACKBACKTRACE&&fn<=WIN_RTLUNWINDEX) return unwind_call(vm,fn);
+    if (fn>=WIN_VIRTUALALLOC&&fn<=WIN_DISCARDVIRTUALMEMORY) return virtual_call(vm,fn);
+    if (fn==WIN_REGISTER_WAIT||fn==WIN_CANCEL_WAIT) return registered_wait_call(vm,fn);
+    if (fn==WIN_OPEN_PROCESS||fn==WIN_TERMINATE||fn==WIN_NT_QUERY_PROCESS||fn==WIN_NT_INIT_STRING)
+        return guest_process_call(vm,fn);
+    if (fn>=WIN_PERFORMANCE&&fn<=WIN_WRITE_MEMORY) return pe_memory_query(vm,fn);
+    if (fn==WIN_INIT_ONCE) return once_start(vm);
+    if (fn>=WIN_SLIST_INIT&&fn<=WIN_CV_WAIT) return guest_sync_control(vm,fn);
+    if (fn>=WIN_CONTEXT&&fn<=WIN_CAPTURE_CONTEXT) return context_query(vm,fn);
+    if (fn>=WIN_VERSION_EX&&fn<=WIN_VERIFY_VERSION) return version_query(vm,fn);
+    if (fn==WIN_GET_MITIGATION||fn==WIN_SET_MITIGATION) return mitigation_query(vm,fn==WIN_SET_MITIGATION);
+    if (fn>=WIN_PROCESS_TIMES&&fn<=WIN_CYCLE_TIME) return scheduling_query(vm,fn);
+    if (fn==WIN_FORMAT_A||fn==WIN_FORMAT_W) return guest_format_message(vm,fn==WIN_FORMAT_W);
+    if (fn==WIN_GET_ENV_BLOCK) { vm->cpu.r[AX]=guest_env_block(vm); return CALL_CONTINUE; }
+    if (fn==WIN_FREE_ENV_BLOCK||fn==WIN_LOCAL_FREE) {
+        uint64_t address;
+        if (!win_argument(vm,0,&address)) return CALL_FAIL;
+        if (!vm->long_mode) vm->cpu.r[SP]+=4;
+        bool local=fn==WIN_LOCAL_FREE;
+        bool ok=(local&&!address)||win_map_release(address,local?VIEW_LOCAL:VIEW_ENV);
+        if (!ok) vm->cpu.last_error=6;
+        vm->cpu.r[AX]=local?(ok?0:address):ok;
+        return CALL_CONTINUE;
+    }
+    if (fn==WIN_FILETIME_SYSTEM) return guest_filetime_system(vm);
+    if (fn>=WIN_EXPAND&&fn<=WIN_TEMP_PATH) return guest_environment_call(vm,fn);
+    if (fn==WIN_WAIT_SINGLE||fn==WIN_WAIT_MANY) {
+        if (!wait_control(vm,fn==WIN_WAIT_MANY)) return CALL_FAIL;
+        return vm->process_exit?CALL_EXIT:CALL_CONTINUE;
+    }
+    if (fn==WIN_CREATE_PROCESS||fn==WIN_RESUME_THREAD||fn==WIN_SUSPEND_THREAD||
+        fn==WIN_COMMAND_W||fn==WIN_COMMAND_A) {
+        if (!child_control(vm,fn)) return CALL_FAIL;
+        return vm->process_exit?CALL_EXIT:CALL_CONTINUE;
+    }
+    if (fn==WIN_CREATE_THREAD||fn==WIN_REMOTE_THREAD||fn==WIN_SWITCH_THREAD) {
+        if (!worker_control(vm,fn)) return CALL_FAIL;
+        return vm->process_exit?CALL_EXIT:CALL_CONTINUE;
+    }
+    if (fn>=WIN_LOAD_A&&fn<=WIN_GET_PROC) return module_call(vm,fn)?CALL_CONTINUE:CALL_FAIL;
+    if (fn==WIN_MODULE_FILENAME) {
+        uint64_t handle,buffer,units;
+        if (!win_argument(vm,0,&handle)||!win_argument(vm,1,&buffer)||!win_argument(vm,2,&units)) return CALL_FAIL;
+        const char *name=handle?NULL:vm->images[0].name;
+        for (unsigned i=0;handle&&i<vm->image_count;++i) {
+            if (vm->base+vm->images[i].offset!=handle) continue;
+            name=vm->images[i].name;
+            break;
+        }
+        const struct win_guest guest=windows_guest(vm);
+        vm->cpu.r[AX]=win_file_module_name(&guest,name,buffer,(uint32_t)units,&vm->cpu.last_error);
+        if (!vm->long_mode) vm->cpu.r[SP]+=12;
+        return CALL_CONTINUE;
+    }
+    if (fn>=WIN_TLS_ALLOC&&fn<=WIN_FLS_SET) return tls_call(vm,fn)?CALL_CONTINUE:CALL_FAIL;
+    if (fn>=WIN_ADD_VEH&&fn<=WIN_RAISE_EXCEPTION) return vectored_call(vm,fn);
+    if (fn==WIN_DEBUG_BREAK) return dispatch_exception(vm,0x80000003u,0,vm->cpu.ip,0,NULL);
+    if (fn==WIN_DEBUGGER_PRESENT) {
+        vm->cpu.r[AX]=0; /* The interpreter does not attach a Windows debugger to the guest. */
+        return CALL_CONTINUE;
+    }
+    if ((fn>=WIN_QUERY_PROCESS_ID&&fn<=WIN_THREAD_STACK_LIMITS)||fn==WIN_THREAD_EXIT_CODE)
+        return process_query(vm,fn)?CALL_CONTINUE:CALL_FAIL;
+    if (fn==WIN_ENUM_LOCALES||fn==WIN_ENUM_LOCALES_W) {
+        bool legacy=fn==WIN_ENUM_LOCALES_W;
+        unsigned count=legacy?2:4;
+        uint64_t args[4]={0};
+        for (unsigned i=0;i<count;++i) if (!win_argument(vm,i,&args[i])) return CALL_FAIL;
+        uint64_t sp=vm->cpu.r[SP];
+        if (args[3]||!executable_address(vm,args[0])||vm->cpu.locales.callback) {
+            vm->cpu.last_error=vm->cpu.locales.callback?50:87;
+            vm->cpu.r[AX]=0;
+            if (!vm->long_mode) vm->cpu.r[SP]+=4*count;
+            return CALL_CONTINUE;
+        }
+        if (sp<vm->cpu.stack_low||sp-vm->cpu.stack_low<88) return CALL_FAIL;
+        vm->cpu.locales=(struct locale_walk){.legacy=legacy,.callback=args[0],.param=args[2],.filter=(uint32_t)args[1],
+            .frame=(sp&~UINT64_C(15))-72,.sp=sp,.ip=vm->cpu.ip};
+        return locale_next(vm,true);
+    }
+    if (fn==WIN_USER_LOCALE||fn==WIN_SYSTEM_LOCALE) {
+        uint64_t address,count;
+        if (!win_argument(vm,0,&address)||!win_argument(vm,1,&count)) return CALL_FAIL;
+        const char *name=windows_locale_name(current_option(false),false);
+        unsigned units=strlen(name)+1;
+        uint8_t *out=address?memory(vm,address,2*units):NULL;
+        vm->cpu.r[AX]=0;
+        if (!address||(int32_t)count<=0) vm->cpu.last_error=87;
+        else if ((uint32_t)count<units) vm->cpu.last_error=122;
+        else if (!out) vm->cpu.last_error=87;
+        else { write_locale(out,name); vm->cpu.r[AX]=units; }
+        if (!vm->long_mode) vm->cpu.r[SP]+=8;
+        return CALL_CONTINUE;
+    }
+    if (fn>=WIN_TOPOLOGY&&fn<=WIN_PC_HEADER) return guest_system_query(vm,fn);
+    if (fn>=WIN_DATE_FORMAT&&fn<=WIN_LOCALE_INFO) {
+        bool query=fn==WIN_LOCALE_INFO;
+        unsigned argc=query?4:6;
+        uint64_t a[6]={0};
+        for (unsigned i=0;i<argc;i++) if (!win_argument(vm,i,&a[i])) return CALL_FAIL;
+        if (!vm->long_mode) vm->cpu.r[SP]+=argc*4;
+        uint16_t now[8]={0};
+        if (!query&&!a[2]) {
+            uint64_t seconds;
+            if (!rtc_epoch(&seconds)) return CALL_FAIL;
+            write_system_time((uint8_t *)now,(seconds+UINT64_C(11644473600))*10000000);
+        }
+        const struct win_guest guest=windows_guest(vm);
+        vm->cpu.r[AX]=win_calendar(&guest,a,query,fn==WIN_DATE_FORMAT,now,&vm->cpu.last_error);
+        return CALL_CONTINUE;
+    }
+    if (fn>=WIN_LOCAL_TIME&&fn<=WIN_PERF_FREQ) return guest_clock_call(vm,fn);
+    if (fn>=WIN_SCREEN_INFO&&fn<=WIN_DEBUG_W) {
+        unsigned argc=fn==WIN_SCREEN_INFO?2:fn>=WIN_DEBUG_A?1:5;
+        uint64_t a[5]={0};
+        for (unsigned i=0;i<argc;i++) if (!win_argument(vm,i,&a[i])) return CALL_FAIL;
+        if (!vm->long_mode) vm->cpu.r[SP]+=argc*4;
+        vm->cpu.r[AX]=0;
+        if (fn==WIN_DEBUG_A||fn==WIN_DEBUG_W) {
+            unsigned step=fn==WIN_DEBUG_A?1:2;
+            for (uint64_t pos=a[0];pos&&pos<=UINT64_MAX-step;pos+=step) {
+                const uint8_t *unit=read_memory(vm,pos,step);
+                if (!unit||!(step==1?*unit:le16(unit))) break;
+                if (step==1) printn(unit,1);
+                else win_print_wide(unit,1);
+            }
+            return CALL_CONTINUE;
+        }
+        if (fn==WIN_READ_CONSOLE?a[0]!=0x7fff0001:(a[0]!=1&&a[0]!=2)) {
+            vm->cpu.last_error=6;
+            return CALL_CONTINUE;
+        }
+        if (fn==WIN_SCREEN_INFO) {
+            uint8_t *out=memory(vm,a[1],22);
+            if (!out) return CALL_FAIL;
+            uint16_t fields[11];
+            ui_console_info(fields);
+            memcpy(out,fields,sizeof(fields));
+        } else {
+            unsigned count=(uint32_t)a[2],done=0;
+            uint8_t *result=a[3]?memory(vm,a[3],4):NULL;
+            if (a[4]||(a[3]&&!result)||count>UINT32_MAX/2) {
+                vm->cpu.last_error=87;
+                return CALL_CONTINUE;
+            }
+            if (fn==WIN_WRITE_CONSOLE) {
+                const uint8_t *src=read_memory(vm,a[1],2*count);
+                if (count&&!src) return CALL_FAIL;
+                win_print_wide(src,count);
+                done=count;
+            } else {
+                uint8_t *dst=memory(vm,a[1],2*count);
+                if (count&&!dst) return CALL_FAIL;
+                unsigned mode=vm->console_configured[1]?vm->console_mode[1]:7;
+                while (done<count) {
+                    uint8_t c=console_read_key();
+                    if (c==3&&(mode&1)) { vm->cpu.last_error=995; return CALL_CONTINUE; }
+                    if ((mode&2)&&c==8) {
+                        if (done) { --done; if (mode&4) print("\b"); }
+                        continue;
+                    }
+                    bool end=c=='\r'||c=='\n';
+                    dst[2*done]=end?'\r':c;
+                    dst[2*done+1]=0;
+                    done++;
+                    if (mode&4) { if (end) print("\n"); else printn(&c,1); }
+                    if (!(mode&2)) break;
+                    if (end) {
+                        if (done<count) { dst[2*done]='\n'; dst[2*done+1]=0; ++done; }
+                        break;
+                    }
+                }
+            }
+            if (result) put_u32(result,done);
+        }
+        vm->cpu.r[AX]=1;
+        return CALL_CONTINUE;
+    }
+    if (fn>=WIN_COUNT_HANDLES&&fn<=WIN_MODULE_INFO) {
+        unsigned count=fn==WIN_MODULE_INFO?4:fn==WIN_VALID_CP?1:2;
+        uint64_t a[4]={0};
+        for (unsigned i=0;i<count;i++) if (!win_argument(vm,i,&a[i])) return CALL_FAIL;
+        if (!vm->long_mode) vm->cpu.r[SP]+=count*4;
+        vm->cpu.r[AX]=0;
+        if (fn==WIN_VALID_CP) {
+            unsigned cp=a[0];
+            vm->cpu.r[AX]=cp==437||cp==1252||cp==65001;
+            return CALL_CONTINUE;
+        }
+        if (fn==WIN_SET_STD) {
+            unsigned index=(uint32_t)-10-(uint32_t)a[0];
+            if (index>=3) { vm->cpu.last_error=6; return CALL_CONTINUE; }
+            vm->standard[index]=a[1];
+        } else if (fn==WIN_SET_SHUTDOWN) {
+            if ((uint32_t)a[0]>1023||(uint32_t)a[1]>1) { vm->cpu.last_error=87; return CALL_CONTINUE; }
+            vm->shutdown_order=a[0];
+            vm->shutdown_flags=a[1];
+        } else if (fn==WIN_GET_SHUTDOWN) {
+            uint8_t *order=memory(vm,a[0],4),*flags=memory(vm,a[1],4);
+            if (!order||!flags) return CALL_FAIL;
+            put_u32(order,vm->shutdown_order);
+            put_u32(flags,vm->shutdown_flags);
+        } else if (!self_access(vm,a[0],PROC_LIMITED)) {
+            vm->cpu.last_error=6;
+            return CALL_CONTINUE;
+        } else if (fn==WIN_COUNT_HANDLES) {
+            uint8_t *out=memory(vm,a[1],4);
+            if (!out) return CALL_FAIL;
+            put_u32(out,process_handle_count(vm));
+        } else {
+            unsigned word=vm->long_mode?8:4;
+            if ((uint32_t)a[3]<3*word) { vm->cpu.last_error=122; return CALL_CONTINUE; }
+            unsigned i=0;
+            if (a[1]) while (i<vm->image_count&&vm->base+vm->images[i].offset!=a[1]) i++;
+            if (i==vm->image_count) { vm->cpu.last_error=126; return CALL_CONTINUE; }
+            const struct pe_image *image=&vm->images[i];
+            uint8_t *out=memory(vm,a[2],3*word);
+            if (!out) return CALL_FAIL;
+            uint64_t base=vm->base+image->offset;
+            put_pointer(out,base,word);
+            put_pointer(out+word,image->size,word);
+            put_pointer(out+2*word,image->entry_rva?base+image->entry_rva:0,word);
+        }
+        vm->cpu.r[AX]=1;
+        return CALL_CONTINUE;
+    }
+    if (fn==WIN_STARTUP_INFO) {
+        uint64_t address;
+        if (!win_argument(vm,0,&address)) return CALL_FAIL;
+        if (!vm->long_mode) vm->cpu.r[SP]+=4;
+        unsigned size=vm->long_mode?104:68,word=vm->long_mode?8:4;
+        uint8_t *out=memory(vm,address,size);
+        if (!out) return CALL_FAIL;
+        memset(out,0,size);
+        put_u32(out,size);
+        put_pointer(out+size-3*word,0x7fff0001,word);
+        put_pointer(out+size-2*word,1,word);
+        put_pointer(out+size-word,2,word);
+        return CALL_CONTINUE;
+    }
+    if (fn==WIN_CPU_NUMBER) {
+        vm->cpu.r[AX]=0; /* One virtual processor per PE interpreter. */
+        return CALL_CONTINUE;
+    }
+    if (fn==WIN_HOSTNAME) {
+        uint64_t kind,buffer,size;
+        if (!win_argument(vm,0,&kind)||!win_argument(vm,1,&buffer)||!win_argument(vm,2,&size)) return CALL_FAIL;
+        if (!vm->long_mode) vm->cpu.r[SP]+=12;
+        uint8_t *count=size?memory(vm,size,4):NULL;
+        vm->cpu.r[AX]=0;
+        if (!count||(uint32_t)kind>7) { vm->cpu.last_error=87; return CALL_CONTINUE; }
+        const char *name=(kind&3)==2?"":(kind&3)==0?"BASICOS":"BasicOS";
+        unsigned len=strlen(name);
+        if (le32(count)<=len) {
+            put_u32(count,len+1);
+            vm->cpu.last_error=234;
+        } else {
+            uint8_t *out=buffer?memory(vm,buffer,2*(len+1)):NULL;
+            if (!out) { vm->cpu.last_error=87; return CALL_CONTINUE; }
+            write_locale(out,name);
+            put_u32(count,len);
+            vm->cpu.r[AX]=1;
+        }
+        return CALL_CONTINUE;
+    }
+    if (fn==WIN_GET_MODE||fn==WIN_SET_MODE) {
+        uint64_t handle,arg;
+        if (!win_argument(vm,0,&handle)||!win_argument(vm,1,&arg)) return CALL_FAIL;
+        if (!vm->long_mode) vm->cpu.r[SP]+=8;
+        bool input=handle==0x7fff0001;
+        vm->cpu.r[AX]=0;
+        if (!input&&handle!=1&&handle!=2) { vm->cpu.last_error=6; return CALL_CONTINUE; }
+        if (fn==WIN_GET_MODE) {
+            uint8_t *out=arg?memory(vm,arg,4):NULL;
+            if (!out) { vm->cpu.last_error=87; return CALL_CONTINUE; }
+            put_u32(out,vm->console_configured[input]?vm->console_mode[input]:input?7:3);
+        } else {
+            unsigned mode=arg;
+            if ((mode&~(input?7u:3u))||(input&&(mode&4)&&!(mode&2))) {
+                vm->cpu.last_error=87;
+                return CALL_CONTINUE;
+            }
+            vm->console_configured[input]=true;
+            vm->console_mode[input]=mode;
+        }
+        vm->cpu.r[AX]=1;
+        return CALL_CONTINUE;
+    }
+    if (fn==WIN_DRIVE_TYPE) {
+        uint64_t path;
+        if (!win_argument(vm,0,&path)) return CALL_FAIL;
+        if (!vm->long_mode) vm->cpu.r[SP]+=4;
+        char resolved[GUEST_PATH_MAX];
+        const struct win_guest guest=windows_guest(vm);
+        struct exfat_node node;
+        vm->cpu.r[AX]=!path||(!win_file_resolve(&guest,path,0,resolved)&&
+            disk_guest_stat(resolved,&node,NULL)==GUEST_DISK_OK&&node.directory)?3:1;
+        return CALL_CONTINUE;
+    }
+    if (fn>=WIN_ACP&&fn<=WIN_TO_BYTES) {
+        unsigned count=fn==WIN_TO_BYTES?8:fn==WIN_TO_WIDE?6:fn>=WIN_VALID_LOCALE?2:0;
+        uint64_t args[8]={0};
+        for (unsigned i=0;i<count;i++) if (!win_argument(vm,i,&args[i])) return CALL_FAIL;
+        if (!vm->long_mode) vm->cpu.r[SP]+=4*count;
+        const struct win_guest guest=windows_guest(vm);
+        uint32_t locale=windows_locale_id(current_option(false));
+        switch (fn) {
+        case WIN_ACP: vm->cpu.r[AX]=1252; break;
+        case WIN_OEMCP: vm->cpu.r[AX]=437; break;
+        case WIN_CONSOLE_CP: vm->cpu.r[AX]=65001; break;
+        case WIN_SYSTEM_ID: case WIN_USER_ID: case WIN_THREAD_LOCALE:
+            vm->cpu.r[AX]=locale; break;
+        case WIN_USER_LANG: vm->cpu.r[AX]=locale&65535; break;
+        case WIN_VALID_LOCALE:
+            vm->cpu.r[AX]=0;
+            if ((uint32_t)args[1]==1||(uint32_t)args[1]==2)
+                for (unsigned i=0;i<option_count(false);i++)
+                    if (windows_locale_id(i)==(uint32_t)args[0]) { vm->cpu.r[AX]=1; break; }
+            break;
+        case WIN_CPINFO:
+            vm->cpu.r[AX]=win_cp_info(&guest,args[0],args[1],&vm->cpu.last_error);
+            break;
+        default:
+            vm->cpu.r[AX]=win_convert_text(&guest,args,fn==WIN_TO_WIDE,&vm->cpu.last_error);
+        }
+        return CALL_CONTINUE;
+    }
+    if (fn>=WIN_CTYPE&&fn<=WIN_ICMP_W) {
+        unsigned count=fn==WIN_CTYPE?4:fn==WIN_LCMAP?6:2;
+        uint64_t args[6]={0};
+        for (unsigned i=0;i<count;i++) if (!win_argument(vm,i,&args[i])) return CALL_FAIL;
+        const struct win_guest guest=windows_guest(vm);
+        if (count==2) vm->cpu.r[AX]=(uint32_t)win_lstrcmpi(&guest,args,fn==WIN_ICMP_W,&vm->cpu.last_error);
+        else {
+            uint32_t error=0;
+            vm->cpu.r[AX]=win_classify(&guest,args,fn==WIN_LCMAP,&error);
+            if (!vm->cpu.r[AX]) vm->cpu.last_error=error;
+        }
+        if (!vm->long_mode) vm->cpu.r[SP]+=4*count;
+        return CALL_CONTINUE;
+    }
+    if (fn==WIN_COMPARE_STRING||fn==WIN_COMPARE_ORDINAL) {
+        bool ordinal=fn==WIN_COMPARE_ORDINAL;
+        unsigned count=ordinal?5:6;
+        uint64_t args[6];
+        for (unsigned i=0;i<count;++i) if (!win_argument(vm,i,&args[i])) return CALL_FAIL;
+        const struct win_guest guest=windows_guest(vm);
+        vm->cpu.r[AX]=win_compare_string(&guest,args,ordinal,&vm->cpu.last_error);
+        if (!vm->long_mode) vm->cpu.r[SP]+=4*count;
+        return CALL_CONTINUE;
+    }
+    if (fn>ATTR_IMPORT_BASE) {
+        unsigned id=fn-ATTR_IMPORT_BASE, count=win_attr_arity(id);
+        uint64_t args[WIN_ATTR_MAX_ARGS];
+        for (unsigned i=0;i<count;++i) if (!win_argument(vm,i,&args[i])) return CALL_FAIL;
+        const struct win_guest guest=windows_guest(vm);
+        vm->cpu.r[AX]=win_attr_call(id,&guest,args,&vm->cpu.last_error);
+        if (!vm->long_mode) vm->cpu.r[SP]+=4*count;
+        return CALL_CONTINUE;
+    }
+    if (fn>JOB_IMPORT_BASE) {
+        unsigned id=fn-JOB_IMPORT_BASE, count=win_job_arity(id);
+        uint64_t args[WIN_JOB_MAX_ARGS];
+        for (unsigned i=0;i<count;++i) if (!win_argument(vm,i,&args[i])) return CALL_FAIL;
+        const struct win_guest guest=windows_guest(vm);
+        struct win_job_exit exit={0};
+        vm->cpu.r[AX]=win_job_call(id,&guest,args,&vm->cpu.last_error,&exit);
+        if (!vm->long_mode) vm->cpu.r[SP]+=4*count;
+        if (exit.requested) { status(vm,exit.code); return CALL_EXIT; }
+        return CALL_CONTINUE;
+    }
+    if (fn>IOCP_IMPORT_BASE) {
+        unsigned id=fn-IOCP_IMPORT_BASE, count=win_iocp_arity(id);
+        uint64_t args[WIN_IOCP_MAX_ARGS];
+        for (unsigned i=0;i<count;++i) if (!win_argument(vm,i,&args[i])) return CALL_FAIL;
+        const struct win_guest guest=windows_guest(vm);
+        vm->cpu.r[AX]=win_iocp_call(id,&guest,args,&vm->cpu.last_error);
+        if (!vm->long_mode) vm->cpu.r[SP]+=4*count;
+        return CALL_CONTINUE;
+    }
+    if (fn>MAP_IMPORT_BASE) {
+        unsigned id=fn-MAP_IMPORT_BASE, count=win_map_arity(id);
+        uint64_t args[WIN_MAP_MAX_ARGS];
+        for (unsigned i=0;i<count;++i) if (!win_argument(vm,i,&args[i])) return CALL_FAIL;
+        const struct win_guest guest=windows_guest(vm);
+        vm->cpu.r[AX]=win_map_call(id,&guest,args,&vm->cpu.last_error);
+        if (!vm->long_mode) vm->cpu.r[SP]+=4*count;
+        return CALL_CONTINUE;
+    }
+    if (fn>FILE_IMPORT_BASE) {
+        unsigned id=fn-FILE_IMPORT_BASE, word=vm->long_mode?8:4;
+        unsigned count=win_file_arity(id,word);
+        uint64_t args[WIN_FILE_MAX_ARGS];
+        for (unsigned i=0;i<count;++i) if (!win_argument(vm,i,&args[i])) return CALL_FAIL;
+        const struct win_guest guest=windows_guest(vm);
+        if ((id==win_file_import("SetFilePointerEx")||id==win_file_import("GetFileSizeEx"))&&
+            args[0]==3&&vm->output_path[0]) {
+            unsigned error=output_info(vm,id,args);
+            if (error) vm->cpu.last_error=error;
+            vm->cpu.r[AX]=!error;
+        } else vm->cpu.r[AX]=win_file_call(id,&guest,args,&vm->cpu.last_error);
+        if (!vm->long_mode) vm->cpu.r[SP]+=4*count;
+        return CALL_CONTINUE;
+    }
+    if (fn>PIPE_IMPORT_BASE) {
+        unsigned id=fn-PIPE_IMPORT_BASE;
+        unsigned count=win_pipe_arity(id);
+        uint64_t args[WIN_PIPE_MAX_ARGS];
+        for (unsigned i=0;i<count;++i) if (!win_argument(vm,i,&args[i])) return CALL_FAIL;
+        const struct win_guest guest=windows_guest(vm);
+        vm->cpu.r[AX]=win_pipe_call(id,&guest,args,&vm->cpu.last_error);
+        if (!vm->long_mode) vm->cpu.r[SP]+=4*count;
+        return CALL_CONTINUE;
+    }
+    if (fn>WIN_IMPORTS) {
+        bool version=fn>VERSION_IMPORT_BASE, sync=!version&&fn>SYNC_IMPORT_BASE;
+        bool service=!version&&!sync&&fn>SERVICE_IMPORT_BASE, token=!version&&!sync&&!service&&fn>TOKEN_IMPORT_BASE;
+        unsigned id=fn-(version?VERSION_IMPORT_BASE:sync?SYNC_IMPORT_BASE:service?SERVICE_IMPORT_BASE:token?TOKEN_IMPORT_BASE:WIN_IMPORTS);
+        unsigned count=version?win_version_arity(id):sync?win_sync_arity(id):service?win_service_arity(id):token?win_token_arity(id):win_security_arity(id);
+        const struct win_guest guest=windows_guest(vm);
+        uint64_t args[WIN_SERVICE_MAX_ARGS]={0};
+        for (unsigned i=0;i<count;++i) if (!win_argument(vm,i,&args[i])) return CALL_FAIL;
+        if (version) vm->cpu.r[AX]=win_version_call(id,&guest,args,&vm->cpu.last_error);
+        else if (sync) {
+            if (!win_sync_call(id,&guest,args,&vm->cpu.r[AX],&vm->cpu.last_error)) return CALL_FAIL;
+        } else if (service) vm->cpu.r[AX]=win_service_call(id,&guest,args,&vm->cpu.last_error);
+        else if (token) vm->cpu.r[AX]=win_token_call(id,&guest,args,&vm->cpu.last_error);
+        else vm->cpu.r[AX]=win_security_call(id,&guest,args,&vm->cpu.last_error);
+        if (!vm->long_mode) vm->cpu.r[SP]+=4*count;
+        return CALL_CONTINUE;
+    }
+    if (fn==WIN_CURRENT_PROCESS||fn==WIN_CURRENT_THREAD) {
+        vm->cpu.r[AX]=fn==WIN_CURRENT_PROCESS?UINT64_MAX:UINT64_MAX-1;
+        return CALL_CONTINUE;
+    }
+    if (fn==WIN_PROCESS_ID||fn==WIN_THREAD_ID) { vm->cpu.r[AX]=fn==WIN_PROCESS_ID?vm->pid:vm->cpu.tid; return CALL_CONTINUE; }
+    if (fn==WIN_ERROR) { vm->cpu.r[AX]=vm->cpu.last_error; return CALL_CONTINUE; }
     uint64_t first;
     if (!win_argument(vm,0,&first)) return CALL_FAIL;
-    if (fn==WIN_EXIT) { status((uint32_t)first); return CALL_EXIT; }
+    if (fn==WIN_EXIT&& !cleanup_fiber(vm)) return CALL_FAIL;
+    if (fn==WIN_EXIT) { status(vm,(uint32_t)first); return CALL_EXIT; }
+    if (fn==WIN_EXIT_THREAD) {
+        if (!vm->parked) {
+            for (unsigned i=0;i<WORKERS;++i)
+                if (vm->workers[i].phase==WORKER_QUEUED) return CALL_FAIL;
+            status(vm,(uint32_t)first);
+        } else vm->cpu.exit_code=(uint32_t)first;
+        return CALL_EXIT;
+    }
+    if (fn==WIN_ENCODE_POINTER||fn==WIN_DECODE_POINTER) {
+        if (!vm->pointer_cookie) {
+            uint8_t nonce[16];
+            security_nonce(nonce);
+            vm->pointer_cookie=((uint64_t)le32(nonce+4)<<32)|le32(nonce)|1u;
+        }
+        uint64_t value=first^vm->pointer_cookie;
+        vm->cpu.r[AX]=vm->long_mode?value:(uint32_t)value;
+        if (!vm->long_mode) vm->cpu.r[SP]+=4;
+        return CALL_CONTINUE;
+    }
+    if (fn==WIN_SET_ERROR) {
+        vm->cpu.last_error=(uint32_t)first;
+        if (!vm->long_mode) vm->cpu.r[SP]+=4;
+        return CALL_CONTINUE;
+    }
     if (fn==WIN_HANDLE) {
         uint32_t id=(uint32_t)first;
-        vm->last_error=(id==(uint32_t)-11||id==(uint32_t)-12)?0:6;
-        vm->r[AX]=vm->last_error?UINT64_MAX:(id==(uint32_t)-11?1:2);
-        if (!vm->long_mode) vm->r[SP]+=4;
+        vm->cpu.last_error=(id==(uint32_t)-10||id==(uint32_t)-11||id==(uint32_t)-12)?0:6;
+        vm->cpu.r[AX]=vm->cpu.last_error?UINT64_MAX:vm->standard[(uint32_t)-10-id];
+        if (!vm->long_mode) vm->cpu.r[SP]+=4;
         return CALL_CONTINUE;
+    }
+    if (fn==WIN_CREATE_FILE||fn==WIN_CREATE_FILE_W) {
+        bool wide=fn==WIN_CREATE_FILE_W;
+        const struct win_guest guest=windows_guest(vm);
+        if (win_pipe_name(&guest,first,wide)) {
+            uint64_t args[7]={first};
+            for (unsigned i=1;i<7;++i) if (!win_argument(vm,i,&args[i])) return CALL_FAIL;
+            vm->cpu.r[AX]=win_pipe_open(&guest,args,wide,&vm->cpu.last_error);
+            if (!vm->long_mode) vm->cpu.r[SP]+=28;
+            return CALL_CONTINUE;
+        }
+        if (wide) {
+            uint64_t args[7]={first};
+            for (unsigned i=1;i<7;++i) if (!win_argument(vm,i,&args[i])) return CALL_FAIL;
+            vm->cpu.r[AX]=win_file_open(&guest,args,&vm->cpu.last_error);
+            if (!vm->long_mode) vm->cpu.r[SP]+=28;
+            return CALL_CONTINUE;
+        }
     }
     if (fn==WIN_CREATE_DIR||fn==WIN_CREATE_FILE) {
         const char *path=win_string(vm,first,sizeof(vm->output_path));
         bool okay=false;
-        if (!vm->long_mode) vm->r[SP]+=fn==WIN_CREATE_DIR?8:0;
+        if (!vm->long_mode) vm->cpu.r[SP]+=fn==WIN_CREATE_DIR?8:0;
         if (fn==WIN_CREATE_DIR) {
             okay=vm->installer&&path&&disk_winapps_save(path,NULL,0,true,false);
-            vm->r[AX]=okay;
+            vm->cpu.r[AX]=okay;
         } else {
             uint64_t access, mode;
             if (!win_argument(vm,1,&access)||!win_argument(vm,4,&mode)) return CALL_FAIL;
-            if (!vm->long_mode) vm->r[SP]+=28;
+            if (!vm->long_mode) vm->cpu.r[SP]+=28;
             okay=vm->installer&&path&&!vm->output_path[0]&&(access&0x40000000u)&&(mode==1||mode==2);
             if (okay) {
                 strcopy(vm->output_path,path,sizeof(vm->output_path));
-                vm->output_size=0; vm->output_replace=mode==2;
+                vm->output_cursor=vm->output_size=0; vm->output_replace=mode==2;
             }
-            vm->r[AX]=okay?3:UINT64_MAX;
+            vm->cpu.r[AX]=okay?3:UINT64_MAX;
         }
-        vm->last_error=okay?0:5;
+        vm->cpu.last_error=okay?0:5;
         return CALL_CONTINUE;
     }
-    if (fn==WIN_CLOSE) {
-        bool okay=first==1||first==2;
+    if (fn==WIN_FLUSH_FILE) {
+        if (!vm->long_mode) vm->cpu.r[SP]+=4;
+        if (first==3&&vm->output_path[0]) {
+            bool saved=disk_winapps_save(vm->output_path,output,vm->output_size,false,vm->output_replace);
+            win_file_refresh();
+            if (saved) vm->output_replace=true;
+            else vm->cpu.last_error=29;
+            vm->cpu.r[AX]=saved;
+        } else {
+            /* Ordinary CreateFileW disk handles currently have no write access. */
+            vm->cpu.last_error=win_file_valid(first)?5:win_pipe_handle(first)?50:6;
+            vm->cpu.r[AX]=0;
+        }
+        return CALL_CONTINUE;
+    }
+    if (fn==WIN_CLOSE||fn==WIN_NT_CLOSE) {
+        const struct win_guest guest=windows_guest(vm);
+        struct win_job_exit exit={0};
+        unsigned bit=first==0x7fff0001?1:first==1?2:first==2?4:0;
+        bool console=bit&&!(vm->closed_console&bit);
+        vm->closed_console|=bit;
+        bool okay=console||win_key_close(first)||close_process_ref(vm,first)||win_token_close(first)||win_sync_close(first)||
+                  win_pipe_close(&guest,first)||win_file_close(first)||win_map_close(first)||win_iocp_close(first)||
+                  win_job_close(first,&exit)||close_child_handle(vm,first)||close_worker_handle(vm,first);
+        if (exit.requested) { status(vm,exit.code); return CALL_EXIT; }
         if (first==3&&vm->output_path[0]) {
             okay=disk_winapps_save(vm->output_path,output,vm->output_size,false,vm->output_replace);
+            win_file_refresh();
             if (okay) { print("Winapps: "); print(vm->output_path); print("\n"); }
-            vm->output_path[0]=0; vm->output_size=0;
+            vm->output_path[0]=0; vm->output_cursor=vm->output_size=0;
         }
-        if (!vm->long_mode) vm->r[SP]+=4;
-        vm->r[AX]=okay;
-        vm->last_error=okay?0:6;
+        if (!vm->long_mode) vm->cpu.r[SP]+=4;
+        if (fn==WIN_NT_CLOSE) vm->cpu.r[AX]=okay?0:0xc0000008u;
+        else { vm->cpu.r[AX]=okay; vm->cpu.last_error=okay?0:6; }
         return CALL_CONTINUE;
     }
-    if (fn==WIN_WRITE) {
+    if (fn==WIN_READ||fn==WIN_WRITE) {
         uint64_t buffer, count, written, overlap;
         if (!win_argument(vm,1,&buffer)||!win_argument(vm,2,&count)||
             !win_argument(vm,3,&written)||!win_argument(vm,4,&overlap)) return CALL_FAIL;
+        const struct win_guest guest=windows_guest(vm);
+        const uint64_t args[]={first,buffer,count,written,overlap};
+        if (fn==WIN_READ&&first==0x7fff0001) {
+            uint8_t *result=memory(vm,written,4);
+            uint8_t *data=count?memory(vm,buffer,1):NULL;
+            bool valid=result&&(!count||data)&&!overlap;
+            if (valid) {
+                if (count) *data=console_read_key();
+                put_pointer(result,count?1:0,4);
+            }
+            vm->cpu.last_error=valid?0:87;
+            vm->cpu.r[AX]=valid;
+            if (!vm->long_mode) vm->cpu.r[SP]+=20;
+            return CALL_CONTINUE;
+        }
+        if (fn==WIN_READ) {
+            if (!win_file_read(&guest,args,&vm->cpu.r[AX],&vm->cpu.last_error))
+                vm->cpu.r[AX]=win_pipe_read(&guest,args,&vm->cpu.last_error);
+            if (!vm->long_mode) vm->cpu.r[SP]+=20;
+            return CALL_CONTINUE;
+        }
+        if (win_pipe_write(&guest,args,&vm->cpu.r[AX],&vm->cpu.last_error)) {
+            if (!vm->long_mode) vm->cpu.r[SP]+=20;
+            return CALL_CONTINUE;
+        }
         uint32_t len=(uint32_t)count;
         bool disk=first==3&&vm->output_path[0];
-        const uint8_t *data=len<=(disk?sizeof(output)-vm->output_size:4096)?memory(vm,buffer,len):NULL;
+        const uint8_t *data=len<=(disk?sizeof(output)-vm->output_cursor:4096)?read_memory(vm,buffer,len):NULL;
         uint8_t *result=written?memory(vm,written,4):NULL;
-        vm->last_error=(!disk&&first!=1&&first!=2)?6:(!data||overlap||(written&&!result)?87:0);
-        vm->r[AX]=vm->last_error==0;
-        if (!vm->long_mode) vm->r[SP]+=20;
-        if (!vm->last_error) {
+        vm->cpu.last_error=(!disk&&first!=1&&first!=2)?6:(!data||overlap||(written&&!result)?87:0);
+        vm->cpu.r[AX]=vm->cpu.last_error==0;
+        if (!vm->long_mode) vm->cpu.r[SP]+=20;
+        if (!vm->cpu.last_error) {
             if (disk) {
-                memcpy(output+vm->output_size,data,len);
-                vm->output_size+=len;
+                if (len&&vm->output_cursor+len>vm->output_size)
+                    resize_output(vm,vm->output_cursor+len);
+                memcpy(output+vm->output_cursor,data,len);
+                vm->output_cursor+=len;
             } else printn(data,len);
         }
-        if (result) put_u32(result,vm->last_error?0:len);
+        if (result) put_u32(result,vm->cpu.last_error?0:len);
         return CALL_CONTINUE;
     }
-    if (fn==WIN_MEMCPY||fn==WIN_MEMSET) {
+    if (fn>=WIN_MEMCPY&&fn<=WIN_MEMCMP&&fn!=WIN_STRLEN) {
         uint64_t arg,count;
-        if (!win_argument(vm,1,&arg)||!win_argument(vm,2,&count)||count>ARENA) return CALL_FAIL;
-        uint8_t *dest=memory(vm,first,(size_t)count);
-        if (!dest) return CALL_FAIL;
-        if (fn==WIN_MEMCPY) {
-            const uint8_t *src=memory(vm,arg,(size_t)count);
+        if (!win_argument(vm,1,&arg)||!win_argument(vm,2,&count)||count>SIZE_MAX) return CALL_FAIL;
+        if (fn==WIN_MEMCHR||fn==WIN_MEMCMP) {
+            const uint8_t *data=read_memory(vm,first,(size_t)count);
+            if (!data) return CALL_FAIL;
+            if (fn==WIN_MEMCHR) {
+                const uint8_t *found=wine_memchr(data,(uint8_t)arg,(size_t)count);
+                vm->cpu.r[AX]=found?first+(size_t)(found-data):0;
+            } else {
+                const uint8_t *other=read_memory(vm,arg,(size_t)count);
+                if (!other) return CALL_FAIL;
+                vm->cpu.r[AX]=(uint32_t)wine_memcmp(data,other,(size_t)count);
+            }
+            return CALL_CONTINUE;
+        }
+        uint8_t *data=memory(vm,first,(size_t)count);
+        if (!data) return CALL_FAIL;
+        if (fn==WIN_MEMSET) memset(data,(uint8_t)arg,(size_t)count);
+        else {
+            const uint8_t *src=read_memory(vm,arg,(size_t)count);
             if (!src) return CALL_FAIL;
-            memmove(dest,src,(size_t)count);
-        } else memset(dest,(uint8_t)arg,(size_t)count);
-        vm->r[AX]=first;
+            wine_memmove(data,src,(size_t)count);
+        }
+        vm->cpu.r[AX]=first;
         return CALL_CONTINUE;
     }
-    const char *str=win_string(vm,first,4096);
+    if (fn==WIN_STRCMP||fn==WIN_STRNCMP||fn==WIN_STRNLEN) {
+        uint64_t second=0, count=0;
+        if (!win_argument(vm,1,&second)) return CALL_FAIL;
+        if (fn==WIN_STRCMP) {
+            const char *a=win_string(vm,first,SIZE_MAX), *b=win_string(vm,second,SIZE_MAX);
+            if (!a||!b) return CALL_FAIL;
+            vm->cpu.r[AX]=(uint32_t)wine_strcmp(a,b);
+        } else {
+            if (fn==WIN_STRNLEN) count=second;
+            else if (!win_argument(vm,2,&count)) return CALL_FAIL;
+            size_t amax;
+            const uint8_t *a=memory_access(vm,first,0,false,&amax);
+            if (!a) return CALL_FAIL;
+            size_t alen=count<amax?(size_t)count:amax;
+            size_t measured=wine_strnlen((const char *)a,alen);
+            if (count>alen&&measured==alen) return CALL_FAIL;
+            if (fn==WIN_STRNLEN) vm->cpu.r[AX]=measured;
+            else {
+                size_t bmax;
+                const uint8_t *b=memory_access(vm,second,0,false,&bmax);
+                if (!b) return CALL_FAIL;
+                size_t blen=count<bmax?(size_t)count:bmax;
+                if (count>blen&&wine_strnlen((const char *)b,blen)==blen) return CALL_FAIL;
+                size_t compared=alen<blen?alen:blen;
+                vm->cpu.r[AX]=(uint32_t)wine_strncmp((const char *)a,(const char *)b,compared);
+            }
+        }
+        return CALL_CONTINUE;
+    }
+    const char *str=win_string(vm,first,fn==WIN_STRLEN?SIZE_MAX:4096);
     if (!str) return CALL_FAIL;
     size_t len=strlen(str);
     if (fn==WIN_PUTS) { printn(str,len); print("\n"); }
-    vm->r[AX]=fn==WIN_PUTS?len+1:len;
+    vm->cpu.r[AX]=fn==WIN_PUTS?len+1:len;
     return CALL_CONTINUE;
 }
+/* Decode the address of a ModRM memory operand with the default address size. */
+static bool operand_address(struct vm *vm,unsigned modrm,unsigned rex,uint64_t *address) {
+    unsigned mode=modrm>>6, base=modrm&7;
+    uint64_t index=0;
+    bool sib=base==4, has_base=true;
+    uint32_t byte;
+    if (sib) {
+        if (!fetch(vm,1,&byte)) return false;
+        unsigned reg=(byte>>3)&7;
+        if (reg!=4||(rex&2)) index=vm->cpu.r[reg+((rex&2)?8:0)]<<(byte>>6);
+        base=byte&7;
+    }
+    if (!mode&&base==5) has_base=false;
+    int32_t displacement=0;
+    if (mode==1||mode==2||!has_base) {
+        if (!fetch(vm,mode==1?1:4,&byte)) return false;
+        displacement=mode==1?(int8_t)byte:(int32_t)byte;
+    }
+    uint64_t origin=has_base?vm->cpu.r[base+((rex&1)?8:0)]:0;
+    if (!has_base&&!sib&&vm->long_mode&&!vm->address_size_32) origin=vm->cpu.ip;
+    *address=origin+index+(uint64_t)(int64_t)displacement;
+    if (!vm->long_mode||vm->address_size_32) *address=(uint32_t)*address;
+    return true;
+}
+
+static bool shuffle_words(struct vm *vm,unsigned modrm,unsigned rex,bool fs_override,unsigned base) {
+    unsigned dest=((modrm>>3)&7)+((rex&4)?8:0),src=(modrm&7)+((rex&1)?8:0);
+    uint16_t lanes[8],result[8];
+    if (modrm<192) {
+        uint64_t address;
+        if (!operand_address(vm,modrm,rex,&address)) return false;
+        if ((modrm&0xc7)==5) ++address;
+        if (fs_override) address+=vm->linux_fs_base;
+        const uint8_t *source=read_memory(vm,address,16);
+        if (!source) return false;
+        memcpy(lanes,source,16);
+    } else memcpy(lanes,vm->cpu.xmm[src],16);
+    uint32_t control;
+    if (!fetch(vm,1,&control)) return false;
+    memcpy(result,lanes,16);
+    for (unsigned i=0;i<4;++i) result[base+i]=lanes[base+((control>>(2*i))&3)];
+    memcpy(vm->cpu.xmm[dest],result,16);
+    return true;
+}
+
+
+static uint64_t initialize_vm(struct vm *vm) {
+    uint64_t *r=vm->cpu.r;
+    r[SP]=vm->base+ARENA-(vm->windows&&vm->long_mode?24:16);
+    if (vm->elf_dynamic) {
+        uint64_t *stack=(uint64_t *)(void *)(vm->elf_space->stack+ELF_STACK_BYTES-4096);
+        memset(stack,0,4096);
+        uint64_t base=vm->base+vm->elf_space->size-4096;
+        unsigned count=0;
+        stack[count++]=1;
+        stack[count++]=base+2048;
+        strcopy((char *)stack+2048,vm->elf_path,512);
+        size_t text=2048+strlen(vm->elf_path)+1;
+        const char *argument=vm->elf_arguments;
+        while (*argument&&count<120&&text<3900) {
+            while (*argument==' '||*argument=='\t') ++argument;
+            if (!*argument) break;
+            const char *end=argument;
+            while (*end&&*end!=' '&&*end!='\t') ++end;
+            size_t length=(size_t)(end-argument);
+            if (length>=3900-text) break;
+            stack[count++]=base+text;
+            memcpy((char *)stack+text,argument,length);
+            ((char *)stack)[text+length]=0;
+            text+=length+1;
+            ++stack[0];
+            argument=end;
+        }
+        stack[count++]=0; /* argv */
+        const char *env[]={"PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin","LANG=C","TERM=dumb",
+                           eq(vm->elf_path,"/opt/google/chrome/chrome")?"HOME=/tmp":
+                           security_authorized()?"HOME=/root":"HOME=/home/basic"};
+        for (unsigned i=0;i<sizeof(env)/sizeof(*env);++i) {
+            size_t bytes=strlen(env[i])+1;
+            if (text+bytes>4016) break;
+            stack[count++]=base+text;
+            memcpy((char *)stack+text,env[i],bytes);
+            text+=bytes;
+        }
+        stack[count++]=0; /* envp */
+        unsigned uid=security_authorized()?0:1000;
+        const uint64_t auxv[]={3,vm->elf_phdr,4,vm->elf_phsize,5,vm->elf_phnum,6,4096,
+            7,vm->elf_interp_base,9,vm->elf_entry,11,uid,12,uid,13,uid,14,uid,23,0,
+            25,base+4016,31,base+2048,0,0};
+        memcpy(stack+count,auxv,sizeof(auxv));
+        security_nonce((uint8_t *)stack+4016);
+        r[SP]=base;
+    }
+    uint64_t entry_stack=r[SP];
+    if (vm->windows) {
+        vm->cpu.stack_low=vm->base+STACK;
+        vm->cpu.stack_high=vm->base+ARENA;
+        vm->image_used=(uint32_t)ARENA; /* Keep dynamically loaded images above the live stack. */
+        win_map_reset(arena,arena_capacity,&arena_size,vm->base,vm->long_mode);
+        env_init(vm->long_mode);
+        vm->maps_ready=true;
+        uint64_t epoch;
+        if (rtc_epoch(&epoch)) vm->created_at=(epoch+UINT64_C(11644473600))*10000000;
+#ifdef __x86_64__
+        uint64_t sec,ns;
+        if (elf_monotonic_time(&sec,&ns)) vm->started_at=sec*10000000+ns/100;
+        vm->primary_sched.started=elf_read_tsc();
+#endif
+        vm->standard[0]=0x7fff0001;
+        vm->standard[1]=1;
+        vm->standard[2]=2;
+        vm->shutdown_order=0x280;
+        if (vm->command_line[0]||win_file_default_command(vm->images[0].name,vm->command_line,1024)) {
+            uint64_t address=vm->long_mode?0x00007fff00000000ull:0xffff0000u;
+            if (vm->base+ARENA<=address) {
+                vm->command_address=address;
+                unsigned out=0;
+                for (unsigned i=0;vm->command_line[i];++i) {
+                    unsigned c=vm->command_line[i];
+                    if (c>=0xd800&&c<=0xdbff&&vm->command_line[i+1]>=0xdc00&&vm->command_line[i+1]<=0xdfff) ++i;
+                    vm->ansi_command[out++]=win_ansi_encode((uint16_t)c);
+                }
+                vm->ansi_command[out]=0;
+            }
+        }
+    }
+    return entry_stack;
+}
 static bool interpret(struct vm *vm) {
-    uint64_t *r=vm->r;
-    r[SP]=vm->base+ARENA-16;
-    for (unsigned fuel=0;fuel<10000;++fuel) {
+    return start_program(vm,initialize_vm(vm));
+}
+static struct render_slot {
+    struct vm task;
+    uint64_t stack;
+    unsigned pid,status;
+    bool active;
+} render_slots[RENDER_SLOTS];
+
+static const struct executable *running_elf;
+static bool exec_pending,renderer_yield;
+
+static char exec_strings[16384];
+static size_t exec_offsets[192],exec_count,exec_size;
+static size_t exec_env_offsets[192],exec_env_count;
+
+static bool capture_exec(struct vm *vm,uint64_t argv,uint64_t envp) {
+    exec_size=exec_count=exec_env_count=0;
+    bool render=false;
+    for (;exec_count<192;exec_count++) {
+        const uint8_t *a=read_memory(vm,argv+8*exec_count,8);
+        if (!a) return false;
+        if (!disk_le64(a)) break;
+        const char *s=win_string(vm,disk_le64(a),sizeof(exec_strings)-exec_size);
+        if (!s) return false;
+        size_t n=strlen(s)+1;
+        if (n>sizeof(exec_strings)-exec_size) return false;
+        if (eq(s,"--type=renderer")||eq(s,"--type=zygote")||eq(s,"--type=utility")||eq(s,"--type=gpu-process")||
+            starts(s,"--utility-sub-type=")) render=true;
+        exec_offsets[exec_count]=exec_size;
+        memcpy(exec_strings+exec_size,s,n);
+        exec_size+=n;
+    }
+    if (!render||exec_count==192) return false;
+    if (!envp) return true;
+    for (;exec_env_count<192;exec_env_count++) {
+        const uint8_t *entry=read_memory(vm,envp+8*exec_env_count,8);
+        if (!entry) return false;
+        uint64_t address=disk_le64(entry);
+        if (!address) return true;
+        const char *value=win_string(vm,address,sizeof(exec_strings)-exec_size);
+        if (!value) return false;
+        size_t length=strlen(value)+1;
+        if (length>sizeof(exec_strings)-exec_size) return false;
+        exec_env_offsets[exec_env_count]=exec_size;
+        memcpy(exec_strings+exec_size,value,length);
+        exec_size+=length;
+    }
+    return false;
+}
+static void drop_file(struct elf_file *f) {
+    if (!f->open) return;
+    if (f->temporary) elf_tmp_release(f->temp_slot);
+    if (f->socket) elf_socket_close(f->socket);
+    f->open=false;
+}
+static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_slot *slot) {
+    struct vm *task=&slot->task;
+    struct elf_address_space *space=&render_spaces[slot-render_slots];
+    size_t room=parent->elf_map_limit-parent->elf_map_next;
+    unsigned active=0;
+    for (unsigned i=0;i<RENDER_SLOTS;i++) active+=render_slots[i].pid!=0;
+    /* Reserve enough for the ELF image, resources and initial heap when
+       the equal split would leave the first renderer unable to map its data. */
+    size_t capacity=room/(1+RENDER_SLOTS-active);
+    if (capacity<448u*1024*1024&&room>=896u*1024*1024)
+        capacity=448u*1024*1024;
+    capacity&=~(size_t)4095;
+    print("ELF child "); number(forked->pid); print(" capacity MiB "); number(capacity>>20); print("\n");
+    if (capacity<ELF_STACK_BYTES+parent->elf_interp_base-parent->base) return false;
+    uint64_t previous_limit=parent->elf_map_limit;
+    parent->elf_map_limit-=capacity;
+    uint8_t *saved_extra=extra_arena,*saved_arena=arena;
+    size_t saved_capacity=extra_capacity,saved_size=arena_size,saved_max=arena_capacity;
+    extra_arena=parent->elf_space->storage+(parent->elf_map_limit-parent->base);
+    extra_capacity=capacity;
+    memset(task,0,sizeof(*task));
+    task->pid=task->cpu.tid=forked->pid;
+    task->linux_thread_serial=task->pid-1;
+    task->elf_child_process=true;
+    task->elf_path=parent->elf_path;
+    put_pointer(task->cpu.fx_legacy,0x037f,2);
+    put_pointer(task->cpu.fx_legacy+24,0x1f80,4);
+    bool ok=elf_load(running_elf,task)&&task->elf_dynamic;
+    if (ok) {
+        task->null_stdio=forked->null_stdio;
+        task->elf_closed_stdio=forked->elf_closed_stdio;
+        for (unsigned i=0;i<ELF_FD_SLOTS;i++) {
+            struct elf_file *f=&forked->linux_files[i];
+            if (!f->open||f->descriptor_flags) continue;
+            task->linux_files[i]=*f;
+            f->open=false;
+        }
+        initialize_vm(task);
+        if (task->elf_space&&forked->elf_space) {
+            memset(task->elf_space->epoll,0,sizeof(task->elf_space->epoll));
+            memset(task->elf_space->watches,0,sizeof(task->elf_space->watches));
+            for (unsigned i=0;i<ELF_FD_SLOTS;i++) {
+                const struct elf_file *f=&forked->linux_files[i];
+                if (!f->open||f->descriptor_flags||!forked->elf_space->epoll[i]) continue;
+                task->elf_space->epoll[i]=true;
+                memcpy(task->elf_space->watches[i],forked->elf_space->watches[i],
+                       sizeof(task->elf_space->watches[i]));
+            }
+        }
+        uint64_t *stack=(uint64_t *)(void *)(space->stack+ELF_STACK_BYTES-24576);
+        uint64_t base=task->base+space->size-24576;
+        memcpy((uint8_t *)stack+4096,exec_strings,exec_size);
+        unsigned n=0;
+        stack[n++]=exec_count;
+        for(unsigned i=0;i<exec_count;i++) stack[n++]=base+4096+exec_offsets[i];
+        stack[n++]=0;
+        for (unsigned i=0;i<exec_env_count;i++) stack[n++]=base+4096+exec_env_offsets[i];
+        stack[n++]=0;
+        unsigned uid=security_authorized()?0:1000;
+        const uint64_t aux[]={3,task->elf_phdr,4,task->elf_phsize,5,task->elf_phnum,6,4096,
+            7,task->elf_interp_base,9,task->elf_entry,11,uid,12,uid,13,uid,14,uid,23,0,
+            25,base+4000,31,base+4096,0,0};
+        memcpy(stack+n,aux,sizeof(aux));
+        security_nonce((uint8_t *)stack+4000);
+        slot->stack=task->cpu.r[SP]=base;
+        print("ELF renderer launched\n");
+    } else parent->elf_map_limit=previous_limit;
+    extra_arena=saved_extra; extra_capacity=saved_capacity;
+    arena=saved_arena; arena_size=saved_size; arena_capacity=saved_max;
+    return ok;
+}
+static void renderer_step(struct render_slot *slot) {
+    struct vm *task=&slot->task;
+    struct elf_address_space *space=task->elf_space;
+    renderer_yield=false;
+    uint8_t *saved=arena;
+    size_t size=arena_size,capacity=arena_capacity;
+    arena=space->storage;
+    arena_size=arena_capacity=space->size;
+    bool ok=interpret_loop(task,slot->stack);
+    arena=saved; arena_size=size; arena_capacity=capacity;
+    if (renderer_yield) return;
+    print("ELF child ");number(task->pid);print(" free KiB ");number((task->elf_map_limit-task->elf_map_next)>>10);print("\n");
+    print("ELF renderer ended at ");print_guest_address(task->instruction_start);
+    const uint8_t *op=read_memory(task,task->instruction_start,8);
+    if (!ok&&op) {print(" BYTES_LE ");print_guest_address(disk_le64(op));}
+    print(" status ");number(task->cpu.exit_code);print("\n");
+    for(unsigned i=0;i<ELF_FD_SLOTS;i++) drop_file(&task->linux_files[i]);
+    slot->status=ok?(task->cpu.exit_code&255u)<<8:4;
+    slot->active=false;
+}
+
+static int elf_fork(struct vm *parent,uint64_t flags,uint64_t child_tid_address,uint64_t child_stack) {
+    static struct vm child;
+    static struct elf_address_space child_space;
+    if (parent->elf_child_process) return -11;
+    unsigned index=0;
+    while (index<RENDER_SLOTS&&render_slots[index].pid) ++index;
+    if (index==RENDER_SLOTS) return -11;
+    struct render_slot *slot=&render_slots[index];
+    const uint64_t set_tid=UINT64_C(0x1000000),clear_tid=UINT64_C(0x200000);
+    if ((flags&~(set_tid|clear_tid))!=17) return -38;
+    if (parent->elf_map_next<parent->base||parent->elf_map_limit<parent->elf_map_next) return -12;
+    size_t used=(size_t)(parent->elf_map_next-parent->base);
+    size_t room=(size_t)(parent->elf_map_limit-parent->elf_map_next);
+    size_t private_bytes=ELF_STACK_BYTES;
+    struct elf_address_space *space=parent->elf_space;
+    for (unsigned i=0;i<space->backing_count;++i) {
+        const struct elf_backing *span=&space->backing[i];
+        if (!span->shared) private_bytes+=(size_t)(span->end-span->start);
+    }
+    if (!range(used,private_bytes,room)) return -12;
+    if ((flags&set_tid)&&!memory(parent,child_tid_address,4)) return -14;
+    child=*parent;
+    child_space=*space;
+    child.elf_space=&child_space;
+    /* fork copies the calling thread only. Never schedule a parent worker in the child. */
+    memset(child_space.threads,0,sizeof(child_space.threads));
+    child.linux_thread_count=child.linux_current_thread=0;
+    child.elf_child_process=true;
+    child.pid=2+index;
+    child.cpu.tid=child.pid;
+    child.cpu.r[AX]=0;
+    if (child_stack) child.cpu.r[SP]=child_stack;
+    child.linux_clear_tid=(flags&clear_tid)?child_tid_address:0;
+    child_space.storage=space->storage+used;
+    size_t capacity=room-private_bytes;
+    child.elf_map_limit=child.base+capacity;
+    child_space.stack=child_space.storage+capacity;
+    memcpy(child_space.storage,space->storage,used);
+    memcpy(child_space.stack,space->stack,ELF_STACK_BYTES);
+    uint8_t *private_storage=child_space.stack+ELF_STACK_BYTES;
+    for (unsigned i=0;i<child_space.backing_count;++i) {
+        struct elf_backing *span=&child_space.backing[i];
+        if (span->shared) continue;
+        size_t size=(size_t)(span->end-span->start);
+        memcpy(private_storage,span->bytes,size);
+        span->bytes=private_storage;
+        private_storage+=size;
+    }
+    if (flags&set_tid) {
+        uint8_t *target=memory(&child,child_tid_address,4);
+        if (!target) return -14;
+        put_u32(target,child.cpu.tid);
+    }
+    for (unsigned i=0;i<ELF_FD_SLOTS;++i)
+        if (child.linux_files[i].open&&child.linux_files[i].socket)
+            ++elf_sockets[child.linux_files[i].socket-1].references;
+    for (unsigned i=0;i<ELF_FD_SLOTS;++i)
+        if (child.linux_files[i].open&&child.linux_files[i].temporary)
+            ++elf_tmp_files[child.linux_files[i].temp_slot-1].refs;
+    exec_pending=false;
+    bool exited=interpret_loop(&child,child.cpu.r[SP]);
+    slot->active=exec_pending&&launch_renderer(parent,&child,slot);
+    for (unsigned i=0;i<ELF_FD_SLOTS;++i)
+        if (child.linux_files[i].open&&child.linux_files[i].temporary)
+            elf_tmp_release(child.linux_files[i].temp_slot);
+    for (unsigned i=0;i<ELF_FD_SLOTS;++i)
+        if (child.linux_files[i].open&&child.linux_files[i].socket)
+            elf_socket_close(child.linux_files[i].socket);
+    slot->pid=child.pid;
+    slot->status=exited?(child.cpu.exit_code&255u)<<8:4;
+    if (!exited) {
+        print("ELF child stopped at "); print_guest_address(child.instruction_start);
+        print(" bp="); print_guest_address(child.cpu.r[BP]);
+        print(" sp="); print_guest_address(child.cpu.r[SP]);
+        print(" fs="); print_guest_address(child.linux_fs_base);
+        if (child.linux_fs_base<=UINT64_MAX-0x28) {
+            const uint8_t *guard=read_memory(&child,child.linux_fs_base+0x28,8);
+            if (guard) { print(" canary="); print_guest_address(read_pointer(guard,8)); }
+        }
+        if (child.cpu.r[BP]>=0x28) {
+            const uint8_t *saved=read_memory(&child,child.cpu.r[BP]-0x28,8);
+            if (saved) { print(" saved="); print_guest_address(read_pointer(saved,8)); }
+        }
+        print("\n");
+    }
+    return (int)child.pid;
+}
+static int64_t elf_disk_error(enum guest_disk_result result) {
+    switch (result) {
+        case GUEST_DISK_OK: return 0;
+        case GUEST_DISK_UNAVAILABLE: return -30;
+        case GUEST_DISK_BAD_PATH: return -22;
+        case GUEST_DISK_MISSING_PARENT:
+        case GUEST_DISK_MISSING: return -2;
+        case GUEST_DISK_EXISTS: return -17;
+        case GUEST_DISK_IO: return -5;
+        case GUEST_DISK_DENIED: return -13;
+        case GUEST_DISK_NOT_DIRECTORY: return -20;
+        default: return -5;
+    }
+}
+static int64_t elf_mkdir_path(const char *path) {
+    if (!path||!*path) return -14;
+    if (*path!='/') return -2;
+    if (path[1]==0) return 0; /* Chrome probes its temporary directory root with mkdir. */
+    if (path[1]=='t'&&path[2]=='m'&&path[3]=='p'&&path[4]==0) {
+        enum guest_disk_result temp=disk_system_mkdir(path);
+        return temp==GUEST_DISK_OK||temp==GUEST_DISK_EXISTS?0:elf_disk_error(temp);
+    }
+    if (!memcmp(path,"/tmp/",5)) {
+        enum guest_disk_result temp=disk_system_mkdir("/tmp");
+        if (temp!=GUEST_DISK_OK&&temp!=GUEST_DISK_EXISTS) return elf_disk_error(temp);
+    }
+    enum guest_disk_result result=disk_system_mkdir(path);
+    if (result==GUEST_DISK_EXISTS&&!memcmp(path,"/tmp/",5)) return 0;
+    return elf_disk_error(result);
+}
+static bool elf_resolve_at_path(const struct vm *vm,uint64_t dirfd,const char *path,char out[GUEST_PATH_MAX]) {
+    if (!path) return false;
+    const char *base="/";
+    if (*path&&*path!='/') {
+        if ((int64_t)dirfd!=-100) {
+            if (dirfd<3||dirfd>=ELF_FD_LIMIT||!vm->linux_files[dirfd-3].open||
+                !vm->linux_files[dirfd-3].node.directory||!vm->linux_files[dirfd-3].path[0]) return false;
+            base=vm->linux_files[dirfd-3].path;
+        }
+    }
+    size_t used=strlen(base);
+    if (!used||used>=GUEST_PATH_MAX) return false;
+    memcpy(out,base,used);
+    while (*path=='/') ++path;
+    while (*path) {
+        const char *end=path;
+        while (*end&&*end!='/') ++end;
+        size_t length=(size_t)(end-path);
+        if (length==1&&path[0]=='.') {
+            /* Ignore current-directory components. */
+        } else if (length==2&&path[0]=='.'&&path[1]=='.') {
+            while (used>1&&out[used-1]!='/') --used;
+            if (used>1) --used;
+        } else if (length) {
+            if (used>1) {
+                if (used+1>=GUEST_PATH_MAX) return false;
+                out[used++]='/';
+            }
+            if (length>=GUEST_PATH_MAX-used) return false;
+            memcpy(out+used,path,length);
+            used+=length;
+        }
+        path=end;
+        while (*path=='/') ++path;
+    }
+    out[used]=0;
+    return true;
+}
+
+static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
+    uint64_t *r=vm->cpu.r;
+    unsigned word=vm->long_mode?8:4;
+    for (uint64_t fuel=0;vm->elf_dynamic||fuel<UINT64_C(10000000);++fuel) {
+        if (vm->windows&&!vm->parked&&fuel&&!(fuel&1048575)&&guest_cancel_requested()&&
+            !console_interrupt(vm)) return true;
+        if (vm->elf_dynamic&&fuel&&!(fuel&65535)) {
+            if (vm->linux_thread_count>1) (void)elf_thread_schedule(vm);
+            if (vm->elf_child_process&&vm->pid>=2&&vm->pid<2+RENDER_SLOTS&&vm==&render_slots[vm->pid-2].task) { renderer_yield=true; return true; }
+            if (!vm->elf_child_process)
+                for (unsigned k=0;k<RENDER_SLOTS;k++)
+                    if (render_slots[k].active) renderer_step(&render_slots[k]);
+            if (!(fuel&1048575)&&guest_cancel_requested()) {
+                print("Guest interrupted\n");
+                vm->process_exit=true;
+                return true;
+            }
+        }
         uint32_t op,arg;
+        vm->instruction_start=vm->cpu.ip;
+        if (vm->windows&&vm->wait_count&&!(vm->cpu.retired&1023)&&dispatch_wait(vm)) {
+            if (vm->process_exit) return true;
+            vm->instruction_start=vm->cpu.ip;
+        }
+#ifdef ORUX_TRACE_PE_IMPORTS
+        if (vm->windows) {
+            unsigned slot=pe_step++%256;
+            pe_trace[slot][0]=vm->cpu.ip-vm->base;
+            pe_trace[slot][1]=r[AX];
+            pe_trace[slot][2]=r[CX];
+        }
+#endif
+        ++vm->cpu.retired;
+        ++vm->process_retired;
+        if (win_gate(vm,vm->cpu.ip)) {
+            unsigned api=(vm->cpu.ip-WIN_GATE)/16;
+            const uint8_t *ret=read_memory(vm,r[SP],8);
+            if (!ret||!executable_address(vm,disk_le64(ret))) break;
+            bool known=false;
+            for (unsigned i=0;i<vm->gate_count;i++) if (vm->gates[i]==api) known=true;
+            for (unsigned i=0;!known&&i<vm->import_count;++i)
+                if (!vm->imports[i].target&&vm->imports[i].api==api) known=true;
+            if (!known) break;
+            vm->cpu.ip=disk_le64(ret);
+            r[SP]+=8;
+            struct import_slot gate={.api=api};
+            enum call_result result=windows_call(vm,&gate);
+            if (result==CALL_EXIT) return true;
+            if (result==CALL_FAIL) break;
+            continue;
+        }
+        bool fs_override=false;
+        vm->address_size_32=false;
         if (!fetch(vm,1,&op)) break;
+        /* DS/NOTRACK has no effect in long mode with guest CET disabled. */
+        if (vm->long_mode&&op==0x3e&&!fetch(vm,1,&op)) break;
+        if ((!vm->windows&&op==0x64)||(vm->windows&&vm->long_mode&&op==0x65)) {
+            if (vm->windows) vm->linux_fs_base=vm->cpu.teb;
+            fs_override=true;
+            if (!fetch(vm,1,&op)) break;
+        }
+        if (vm->long_mode&&op==0x67) {
+            vm->address_size_32=true;
+            if (!fetch(vm,1,&op)) break;
+        }
+        if (vm->long_mode&&op==0x66) {
+            uint64_t after_first=vm->cpu.ip;
+            uint32_t prefix=0;
+            unsigned count=1;
+            do {
+                if (!fetch(vm,1,&prefix)) break;
+                ++count;
+            } while (prefix==0x66&&count<13);
+            if (prefix==0x64&&fetch(vm,1,&prefix)&&prefix>=0x48&&prefix<=0x4f) {
+                /* REX.W overrides operand-size prefixes in the TLS MOV sequence. */
+                fs_override=true;
+                op=prefix;
+            } else vm->cpu.ip=after_first;
+        }
+#ifdef __x86_64__
+        if (vm->long_mode&&op==0xf2) {
+            uint32_t prefix,opcode,modrm;
+            if (!fetch(vm,1,&prefix)) break;
+            unsigned rex=0;
+            if (prefix>=0x40&&prefix<=0x4f) {
+                rex=prefix&15;
+                if (!fetch(vm,1,&prefix)) break;
+            }
+            if (prefix!=0x0f||!fetch(vm,1,&opcode)||!fetch(vm,1,&modrm)) break;
+            unsigned dest=((modrm>>3)&7)+((rex&4)?8:0), src=(modrm&7)+((rex&1)?8:0);
+            bool indirect=(modrm>>6)!=3;
+            if (opcode==0xf0) { /* LDDQU */
+                uint64_t address;
+                if (!indirect||!operand_address(vm,modrm,rex,&address)) break;
+                if (fs_override) address+=vm->linux_fs_base;
+                const uint8_t *p=read_memory(vm,address,16);
+                if (!p) break;
+                memcpy(vm->cpu.xmm[dest],p,16);
+                continue;
+            }
+            size_t width=opcode==0x2a&&!(rex&8)?4:8;
+            uint64_t value;
+            if (opcode==0x11) {
+                unsigned reg=((modrm>>3)&7)+((rex&4)?8:0);
+                unsigned rm=(modrm&7)+((rex&1)?8:0);
+                uint64_t value=vm->cpu.xmm[reg][0];
+                if ((modrm>>6)==3) {
+                    vm->cpu.xmm[rm][0]=value;
+                } else {
+                    uint64_t address;
+                    if (!operand_address(vm,modrm,rex,&address)) break;
+                    if (fs_override) address+=vm->linux_fs_base;
+                    uint8_t *target=memory(vm,address,8);
+                    if (!target) break;
+                    put_pointer(target,value,8);
+                }
+                continue;
+            }
+            if (opcode==0xd0||opcode==0x7c||opcode==0x7d) { /* HADDPS/HSUBPS using SSE2 */
+                uint64_t pair[2];
+                if (indirect) {
+                    uint64_t address;
+                    if (!operand_address(vm,modrm,rex,&address)) break;
+                    if (fs_override) address+=vm->linux_fs_base;
+                    const uint8_t *source=read_memory(vm,address,16);
+                    if (!source) break;
+                    memcpy(pair,source,16);
+                } else memcpy(pair,vm->cpu.xmm[src],16);
+                if (opcode==0xd0) { /* ADDSUBPS */
+                    const uint64_t signs[2]={0x80000000,0x80000000};
+                    __asm__("movups %1, %%xmm0; movups %2, %%xmm1; xorps %%xmm1, %%xmm0;"
+                            "movups %0, %%xmm1; addps %%xmm0, %%xmm1; movups %%xmm1, %0"
+                            : "+m"(vm->cpu.xmm[dest]) : "m"(pair),"m"(signs));
+                    continue;
+                }
+#define HORIZONTAL_PS(ins) __asm__("movups %0, %%xmm0; movups %1, %%xmm1; movaps %%xmm0, %%xmm2;" \
+                        "shufps $0x88, %%xmm1, %%xmm0; shufps $0xdd, %%xmm1, %%xmm2;" \
+                        ins " %%xmm2, %%xmm0; movups %%xmm0, %0" \
+                        : "+m"(vm->cpu.xmm[dest]) : "m"(pair))
+                if (opcode==0x7c) HORIZONTAL_PS("addps");
+                else HORIZONTAL_PS("subps");
+#undef HORIZONTAL_PS
+                continue;
+            }
+            if (opcode==0x70) {
+                if (!shuffle_words(vm,modrm,rex,fs_override,0)) break;
+                continue;
+            }
+            if (indirect) {
+                uint64_t address;
+                if (!operand_address(vm,modrm,rex,&address)) break;
+                if (opcode==0xc2&&(modrm&0xc7)==5) ++address;
+                if (fs_override) address+=vm->linux_fs_base;
+                const uint8_t *source=read_memory(vm,address,width);
+                if (!source) break;
+                value=read_pointer(source,width);
+            } else value=opcode==0x2a?r[src]:vm->cpu.xmm[src][0];
+            if (opcode==0x12) { /* MOVDDUP */
+                vm->cpu.xmm[dest][0]=vm->cpu.xmm[dest][1]=value;
+                continue;
+            }
+            if (opcode==0x5a) {
+                uint32_t result;
+                __asm__("cvtsd2ss %1, %%xmm0; movd %%xmm0, %0" : "=r"(result) : "m"(value));
+                vm->cpu.xmm[dest][0]=(vm->cpu.xmm[dest][0]&~(uint64_t)UINT32_MAX)|result;
+                continue;
+            }
+            if (opcode==0xc2) {
+                if (!elf_scalar_compare(vm,&vm->cpu.xmm[dest][0],value,true)) break;
+                continue;
+            }
+            if (opcode==0x2a) vm->cpu.xmm[dest][0]=elf_double_from_int(value,(rex&8)!=0);
+            else if (opcode==0x2c) {
+                uint64_t result;
+                if (rex&8)
+                    __asm__("movq %1, %%xmm0; cvttsd2siq %%xmm0, %0" : "=r"(result) : "r"(value));
+                else {
+                    uint32_t narrowed;
+                    __asm__("movq %1, %%xmm0; cvttsd2sil %%xmm0, %0" : "=r"(narrowed) : "r"(value));
+                    result=narrowed;
+                }
+                r[dest]=result;
+            }
+            else if (opcode==0x10) {
+                vm->cpu.xmm[dest][0]=value;
+                if (indirect) vm->cpu.xmm[dest][1]=0;
+            } else if (opcode==0x51||opcode==0x58||opcode==0x59||(opcode>=0x5c&&opcode<=0x5f)) {
+                const uint64_t source[2]={value,0};
+                elf_double_math(vm->cpu.xmm[dest],source,opcode,false);
+            } else break;
+            continue;
+        }
+#endif
+        bool rep_word=false;
+        if (vm->long_mode&&op==0x66) {
+            const uint8_t *next=read_memory(vm,vm->cpu.ip,2);
+            if (next&&next[0]==0xf3&&(next[1]==0xab||next[1]==0xa5)) {
+                rep_word=true;
+                if (!fetch(vm,1,&op)) break;
+            }
+        }
+        if (vm->long_mode&&op==0xf3) {
+            uint32_t prefix;
+            if (!fetch(vm,1,&prefix)) break;
+            if (prefix==0x90) {
+                if (vm->linux_thread_count>1) (void)elf_thread_schedule(vm);
+                continue;
+            }
+            if (prefix==0x66) {
+                rep_word=true;
+                if (!fetch(vm,1,&prefix)) break;
+            }
+            unsigned rep_rex=0;
+            if (prefix>=0x40&&prefix<=0x4f) {
+                rep_rex=prefix&15;
+                if (!fetch(vm,1,&prefix)) break;
+            }
+            if (prefix==0x0f) {
+                uint32_t opcode,modrm;
+                if (!fetch(vm,1,&opcode)) break;
+                if (opcode==0x70) {
+                    if (!fetch(vm,1,&modrm)||!shuffle_words(vm,modrm,rep_rex,fs_override,4)) break;
+                    continue;
+                }
+                if (opcode==0x1e&&!rep_rex) {
+                    if (!fetch(vm,1,&modrm)||modrm!=0xfa) break;
+                    continue; /* ENDBR64 when the guest does not enable CET. */
+                }
+#ifdef __x86_64__
+                if (opcode==0x12||opcode==0x16||opcode==0x5b) {
+                    if (!fetch(vm,1,&modrm)) break;
+                    unsigned dest=((modrm>>3)&7)+((rep_rex&4)?8:0);
+                    unsigned rm=(modrm&7)+((rep_rex&1)?8:0);
+                    uint32_t input[4];
+                    if ((modrm>>6)==3) memcpy(input,vm->cpu.xmm[rm],16);
+                    else {
+                        uint64_t address;
+                        if (!operand_address(vm,modrm,rep_rex,&address)) break;
+                        const void *source=read_memory(vm,address+(fs_override?vm->linux_fs_base:0),16);
+                        if (!source) break;
+                        memcpy(input,source,16);
+                    }
+                    if (opcode==0x5b)
+                        __asm__("movups %1, %%xmm0; cvttps2dq %%xmm0, %%xmm0; movups %%xmm0, %0"
+                                : "=m"(vm->cpu.xmm[dest]) : "m"(input));
+                    else for (unsigned lane=0;lane<2;lane++)
+                        vm->cpu.xmm[dest][lane]=input[2*lane+(opcode==0x16)]*0x100000001ULL;
+                    continue;
+                }
+                if (opcode==0xe6) { /* CVTDQ2PD: two packed signed integers to doubles. */
+                    if (!fetch(vm,1,&modrm)) break;
+                    unsigned dest=((modrm>>3)&7)+((rep_rex&4)?8:0);
+                    unsigned rm=(modrm&7)+((rep_rex&1)?8:0);
+                    uint64_t packed;
+                    if ((modrm>>6)==3) packed=vm->cpu.xmm[rm][0];
+                    else {
+                        uint64_t address;
+                        if (!operand_address(vm,modrm,rep_rex,&address)) break;
+                        if (fs_override) address+=vm->linux_fs_base;
+                        const uint8_t *source=read_memory(vm,address,8);
+                        if (!source) break;
+                        packed=read_pointer(source,8);
+                    }
+                    vm->cpu.xmm[dest][0]=elf_double_from_int((uint32_t)packed,false);
+                    vm->cpu.xmm[dest][1]=elf_double_from_int((uint32_t)(packed>>32),false);
+                    continue;
+                }
+                if (opcode==0x11) {
+                    if (!fetch(vm,1,&modrm)) break;
+                    unsigned reg=((modrm>>3)&7)+((rep_rex&4)?8:0);
+                    unsigned rm=(modrm&7)+((rep_rex&1)?8:0);
+                    uint64_t value=vm->cpu.xmm[reg][0];
+                    if ((modrm>>6)==3) {
+                        vm->cpu.xmm[rm][0]=(vm->cpu.xmm[rm][0]&~(uint64_t)UINT32_MAX)|(uint32_t)value;
+                    } else {
+                        uint64_t address;
+                        if (!operand_address(vm,modrm,rep_rex,&address)) break;
+                        if (fs_override) address+=vm->linux_fs_base;
+                        uint8_t *target=memory(vm,address,4);
+                        if (!target) break;
+                        put_pointer(target,value,4);
+                    }
+                    continue;
+                }
+                if (opcode==0x5a||opcode==0xc2||opcode==0x10||opcode==0x2a||opcode==0x2c||opcode==0x51||opcode==0x5d||opcode==0x5f||opcode==0x58||opcode==0x59||opcode==0x5c||opcode==0x5e) {
+                    if (!fetch(vm,1,&modrm)) break;
+                    unsigned reg=((modrm>>3)&7)+((rep_rex&4)?8:0);
+                    unsigned rm=(modrm&7)+((rep_rex&1)?8:0);
+                    bool indirect=(modrm>>6)!=3, wide=(rep_rex&8)!=0;
+                    uint64_t value;
+                    if (indirect) {
+                        uint64_t address;
+                        if (!operand_address(vm,modrm,rep_rex,&address)) break;
+                        if (opcode==0xc2&&(modrm&0xc7)==5) ++address;
+                        if (fs_override) address+=vm->linux_fs_base;
+                        unsigned width=opcode==0x2a&&wide?8:4;
+                        const uint8_t *source=read_memory(vm,address,width);
+                        if (!source) break;
+                        value=read_pointer(source,width);
+                    } else value=opcode==0x2a?r[rm]:vm->cpu.xmm[rm][0];
+                    if (opcode==0xc2) {
+                        if (!elf_scalar_compare(vm,&vm->cpu.xmm[reg][0],value,false)) break;
+                        continue;
+                    }
+                    if (opcode==0x5a) {
+                        __asm__("cvtss2sd %1, %%xmm0; movq %%xmm0, %0"
+                                : "=r"(vm->cpu.xmm[reg][0]) : "m"(value));
+                        continue;
+                    }
+                    uint32_t result=(uint32_t)value;
+                    uint32_t previous=(uint32_t)vm->cpu.xmm[reg][0];
+                    if (opcode==0x2a) {
+                        if (wide) __asm__("cvtsi2ssq %1, %%xmm0; movd %%xmm0, %0" : "=r"(result) : "r"(value));
+                        else __asm__("cvtsi2ssl %k1, %%xmm0; movd %%xmm0, %0" : "=r"(result) : "r"(value));
+                    } else if (opcode==0x2c) {
+                        if (wide) {
+                            uint64_t converted;
+                            __asm__("movd %1, %%xmm0; cvttss2siq %%xmm0, %0"
+                                    : "=r"(converted) : "r"(result));
+                            r[reg]=converted;
+                        } else {
+                            uint32_t converted;
+                            __asm__("movd %1, %%xmm0; cvttss2sil %%xmm0, %0"
+                                    : "=r"(converted) : "r"(result));
+                            r[reg]=converted;
+                        }
+                        continue;
+                    } else if (opcode!=0x10) {
+#define ELF_SCALAR_FLOAT(instruction) \
+    __asm__("movd %1, %%xmm0; " instruction " %2, %%xmm0; movd %%xmm0, %0" \
+            : "=r"(result) : "r"(previous),"m"(result))
+                        if (opcode==0x58) ELF_SCALAR_FLOAT("addss");
+                        else if (opcode==0x59) ELF_SCALAR_FLOAT("mulss");
+                        else if (opcode==0x5c) ELF_SCALAR_FLOAT("subss");
+                        else if (opcode==0x51) ELF_SCALAR_FLOAT("sqrtss");
+                        else if (opcode==0x5d) ELF_SCALAR_FLOAT("minss");
+                        else if (opcode==0x5f) ELF_SCALAR_FLOAT("maxss");
+                        else ELF_SCALAR_FLOAT("divss");
+#undef ELF_SCALAR_FLOAT
+                    }
+                    if (opcode==0x10&&indirect) {
+                        vm->cpu.xmm[reg][0]=result;
+                        vm->cpu.xmm[reg][1]=0;
+                    } else vm->cpu.xmm[reg][0]=(vm->cpu.xmm[reg][0]&~(uint64_t)UINT32_MAX)|result;
+                    continue;
+                }
+#endif
+                if (opcode==0xbc) {
+                    /* CPUID masks BMI1, so the F3 encoding executes as BSF. */
+                    if (!fetch(vm,1,&modrm)) break;
+                    unsigned dst=((modrm>>3)&7)+((rep_rex&4)?8:0);
+                    uint64_t value=r[(modrm&7)+((rep_rex&1)?8:0)];
+                    if (modrm<192) {
+                        uint64_t address;
+                        if (!operand_address(vm,modrm,rep_rex,&address)) break;
+                        if (fs_override) address+=vm->linux_fs_base;
+                        unsigned width=(rep_rex&8)?8:4;
+                        const uint8_t *source=read_memory(vm,address,width);
+                        if (!source) break;
+                        value=read_pointer(source,width);
+                    }
+                    if (!(rep_rex&8)) value=(uint32_t)value;
+                    vm->cpu.zero=value==0;
+                    if (value) {
+                        uint32_t low=(uint32_t)value;
+                        r[dst]=low?__builtin_ctz(low):32+__builtin_ctz((uint32_t)(value>>32));
+                    }
+                    continue;
+                }
+                if ((opcode!=0x7e&&opcode!=0x6f&&opcode!=0x7f)||!fetch(vm,1,&modrm)) break;
+                if (opcode==0x6f||opcode==0x7f) {
+                    unsigned reg=((modrm>>3)&7)+((rep_rex&4)?8:0);
+                    unsigned rm=(modrm&7)+((rep_rex&1)?8:0);
+                    bool store=opcode==0x7f;
+                    if ((modrm>>6)==3) {
+                        if (reg!=rm) {
+                            if (store) memcpy(vm->cpu.xmm[rm],vm->cpu.xmm[reg],16);
+                            else memcpy(vm->cpu.xmm[reg],vm->cpu.xmm[rm],16);
+                        }
+                    } else {
+                        uint64_t address;
+                        if (!operand_address(vm,modrm,rep_rex,&address)) break;
+                        if (fs_override) address+=vm->linux_fs_base;
+                        uint8_t *operand=memory_access(vm,address,16,store,NULL);
+                        if (!operand) break;
+                        if (store) memcpy(operand,vm->cpu.xmm[reg],16);
+                        else memcpy(vm->cpu.xmm[reg],operand,16);
+                    }
+                    continue;
+                }
+                unsigned dest=((modrm>>3)&7)+((rep_rex&4)?8:0);
+                uint64_t value;
+                if ((modrm>>6)==3) value=vm->cpu.xmm[(modrm&7)+((rep_rex&1)?8:0)][0];
+                else {
+                    uint64_t address;
+                    if (!operand_address(vm,modrm,rep_rex,&address)) break;
+                    if (fs_override) address+=vm->linux_fs_base;
+                    const uint8_t *source=read_memory(vm,address,8);
+                    if (!source) break;
+                    value=read_pointer(source,8);
+                }
+                vm->cpu.xmm[dest][0]=value;
+                vm->cpu.xmm[dest][1]=0;
+                continue;
+            }
+            bool copy=prefix==0xa4||prefix==0xa5;
+            if (!copy&&prefix!=0xaa&&prefix!=0xab) break;
+            unsigned width=(prefix&1)?((rep_rex&8)?8:rep_word?2:4):1;
+            if (r[CX]>SIZE_MAX/width) break;
+            size_t bytes=(size_t)r[CX]*width;
+            if (!bytes) continue;
+            uint8_t *destination=memory(vm,r[DI],bytes);
+            if (!destination) break;
+            if (copy) {
+                if (fs_override&&r[SI]>UINT64_MAX-vm->linux_fs_base) break;
+                uint64_t source_address=r[SI]+(fs_override?vm->linux_fs_base:0);
+                const uint8_t *source=read_memory(vm,source_address,bytes);
+                if (!source) break;
+                /* Copy one element at a time to preserve forward overlap semantics. */
+                for (size_t i=0;i<bytes;i+=width)
+                    put_pointer(destination+i,read_pointer(source+i,width),width);
+                r[SI]+=bytes;
+            } else {
+                for (size_t i=0;i<bytes;i+=width) put_pointer(destination+i,r[AX],width);
+            }
+            r[DI]+=bytes;
+            r[CX]=0;
+            continue;
+        }
+        if (vm->long_mode&&op==0x66) {
+            uint32_t next,modrm;
+            if (!fetch(vm,1,&next)) break;
+            bool word_locked=next==0xf0;
+            if (word_locked&&!fetch(vm,1,&next)) break;
+            unsigned integer_rex=0;
+            uint32_t integer_opcode=next;
+            if (next>=0x40&&next<=0x4f) {
+                integer_rex=next&15;
+                if (!fetch(vm,1,&integer_opcode)) break;
+            }
+            if (integer_opcode==0x0f&&!(integer_rex&8)) {
+                uint32_t ext;
+                if (!fetch(vm,1,&ext)) break;
+                if (ext==0xb1||ext==0xc1) { /* CMPXCHG / XADD r/m16, r16 */
+                    if (!fetch(vm,1,&modrm)||(word_locked&&modrm>=192)) break;
+                    unsigned dst=(modrm&7)+((integer_rex&1)?8:0);
+                    unsigned src=((modrm>>3)&7)+((integer_rex&4)?8:0);
+                    uint8_t *ptr=NULL;
+                    if (modrm<192) {
+                        uint64_t addr;
+                        if (!operand_address(vm,modrm,integer_rex,&addr)) break;
+                        if (fs_override) addr+=vm->linux_fs_base;
+                        ptr=memory(vm,addr,2);
+                        if (!ptr) break;
+                    }
+                    bool cmp=ext==0xb1;
+                    uint16_t old=ptr?le16(ptr):r[dst];
+                    uint16_t a=cmp?r[AX]:r[src],result=cmp?a-old:a+old;
+                    vm->cpu.carry=cmp?a<old:result<a;
+                    vm->cpu.overflow=((cmp?(a^old):~(a^old))&(a^result)&0x8000)!=0;
+                    vm->cpu.zero=!result;
+                    vm->cpu.sign=result>>15;
+                    vm->cpu.parity=!__builtin_parity((uint8_t)result);
+                    if (cmp&&result) r[AX]=(r[AX]&~UINT64_C(65535))|old;
+                    else {
+                        uint16_t out=cmp?r[src]:result;
+                        if (!cmp) r[src]=(r[src]&~UINT64_C(65535))|old;
+                        if (ptr) put_pointer(ptr,out,2);
+                        else r[dst]=(r[dst]&~UINT64_C(65535))|out;
+                    }
+                    continue;
+                }
+                --vm->cpu.ip;
+            }
+            if (word_locked) {
+                /* The scheduler runs only at instruction boundaries. */
+                uint32_t m;
+                if ((integer_rex&8)||!fetch(vm,1,&m)||m>=192) break;
+                --vm->cpu.ip;
+                if (integer_opcode==0x81||integer_opcode==0x83) {
+                    if ((m&0x38)==0x38) break;
+                } else if (integer_opcode!=0x87&&
+                           ((integer_opcode&7)!=1||integer_opcode>0x31)) break;
+            }
+            if (integer_opcode==0x87&&!(integer_rex&8)) {
+                if (!fetch(vm,1,&modrm)) break;
+                unsigned reg=((modrm>>3)&7)+((integer_rex&4)?8:0);
+                unsigned rm=(modrm&7)+((integer_rex&1)?8:0);
+                uint16_t old=r[rm];
+                if (modrm<192) {
+                    uint64_t address;
+                    if (!operand_address(vm,modrm,integer_rex,&address)) break;
+                    uint8_t *p=memory(vm,address+(fs_override?vm->linux_fs_base:0),2);
+                    if (!p) break;
+                    old=le16(p);
+                    put_pointer(p,r[reg],2);
+                } else r[rm]=(r[rm]&~UINT64_C(65535))|(uint16_t)r[reg];
+                r[reg]=(r[reg]&~UINT64_C(65535))|old;
+                continue;
+            }
+            if (integer_opcode==0x85&&!(integer_rex&8)) {
+                if (!fetch(vm,1,&modrm)) break;
+                unsigned reg=((modrm>>3)&7)+((integer_rex&4)?8:0);
+                uint16_t value=r[(modrm&7)+((integer_rex&1)?8:0)];
+                if (modrm<192) {
+                    uint64_t address;
+                    if (!operand_address(vm,modrm,integer_rex,&address)) break;
+                    if (fs_override) address+=vm->linux_fs_base;
+                    const uint8_t *p=read_memory(vm,address,2);
+                    if (!p) break;
+                    value=le16(p);
+                }
+                value&=r[reg];
+                vm->cpu.zero=!value;
+                vm->cpu.sign=value>>15;
+                vm->cpu.parity=!__builtin_parity((uint8_t)value);
+                vm->cpu.carry=vm->cpu.overflow=false;
+                continue;
+            }
+            if (integer_opcode==0x8b&&!(integer_rex&8)) {
+                if (!fetch(vm,1,&modrm)) break;
+                unsigned dest=((modrm>>3)&7)+((integer_rex&4)?8:0);
+                uint16_t value=r[(modrm&7)+((integer_rex&1)?8:0)];
+                if (modrm<192) {
+                    uint64_t address;
+                    if (!operand_address(vm,modrm,integer_rex,&address)) break;
+                    if (fs_override) address+=vm->linux_fs_base;
+                    const uint8_t *source=read_memory(vm,address,2);
+                    if (!source) break;
+                    value=le16(source);
+                }
+                r[dest]=(r[dest]&~UINT64_C(65535))|value;
+                continue;
+            }
+            if ((integer_opcode==0xc1||integer_opcode==0xd1||integer_opcode==0xd3)&&!(integer_rex&8)) {
+                uint32_t modrm,count=1;
+                if (!fetch(vm,1,&modrm)) break;
+                unsigned action=(modrm>>3)&7;
+                if (action==2||action==3) break;
+                unsigned reg=(modrm&7)+((integer_rex&1)?8:0);
+                uint8_t *ptr=NULL;
+                if (modrm<192) {
+                    uint64_t address;
+                    if (!operand_address(vm,modrm,integer_rex,&address)) break;
+                    if (integer_opcode==0xc1&&(modrm&0xc7)==5) ++address;
+                    if (fs_override) address+=vm->linux_fs_base;
+                    ptr=memory(vm,address,2);
+                    if (!ptr) break;
+                }
+                if (integer_opcode==0xc1&&!fetch(vm,1,&count)) break;
+                if (integer_opcode==0xd3) count=r[CX];
+                count&=31;
+                if (!count) continue;
+                uint32_t v=ptr?le16(ptr):(uint16_t)r[reg];
+                bool right=action&1;
+                uint16_t result;
+                if (action<2) {
+                    unsigned n=count&15;
+                    result=right?(v>>n)|(v<<(16-n)):(v<<n)|(v>>(16-n));
+                    vm->cpu.carry=right?result>>15:result&1;
+                } else {
+                    result=action==7?(uint16_t)((int16_t)v>>count):right?v>>count:v<<count;
+                    vm->cpu.carry=count<=16&&((v>>(right?count-1:16-count))&1);
+                    vm->cpu.zero=!result;
+                    vm->cpu.sign=result>>15;
+                    vm->cpu.parity=!__builtin_parity((uint8_t)result);
+                }
+                if (count==1) vm->cpu.overflow=(v^result)>>15;
+                if (ptr) put_pointer(ptr,result,2);
+                else r[reg]=(r[reg]&~UINT64_C(65535))|result;
+                continue;
+            }
+            if (integer_opcode>=0xb8&&integer_opcode<=0xbf&&!(integer_rex&8)) {
+                uint32_t low,high;
+                if (!fetch(vm,1,&low)||!fetch(vm,1,&high)) break;
+                unsigned reg=integer_opcode-0xb8+((integer_rex&1)?8:0);
+                r[reg]=(r[reg]&~UINT64_C(65535))|low|((uint64_t)high<<8);
+                continue;
+            }
+            if ((integer_opcode==0xc7||integer_opcode==0xff)&&!(integer_rex&8)) {
+                if (!fetch(vm,1,&modrm)) break;
+                bool move=integer_opcode==0xc7;
+                unsigned group=(modrm>>3)&7;
+                if (group>(move?0u:1u)) break;
+                bool indirect=(modrm>>6)!=3;
+                unsigned reg=(modrm&7)+((integer_rex&1)?8:0);
+                uint8_t *target=NULL;
+                if (indirect) {
+                    uint64_t address;
+                    if (!operand_address(vm,modrm,integer_rex,&address)) break;
+                    if (move&&(modrm>>6)==0&&(modrm&7)==5) address+=2;
+                    if (fs_override) address+=vm->linux_fs_base;
+                    target=memory(vm,address,2);
+                    if (!target) break;
+                }
+                uint16_t value;
+                if (move) {
+                    uint32_t low,high;
+                    if (!fetch(vm,1,&low)||!fetch(vm,1,&high)) break;
+                    value=(uint16_t)(low|(high<<8));
+                } else {
+                    uint16_t previous=target?le16(target):(uint16_t)r[reg];
+                    value=group?previous-1:previous+1;
+                    vm->cpu.zero=value==0;
+                    vm->cpu.sign=(value&0x8000)!=0;
+                    vm->cpu.overflow=previous==(group?0x8000:0x7fff);
+                }
+                if (target) put_pointer(target,value,2);
+                else r[reg]=(r[reg]&~UINT64_C(65535))|value;
+                continue;
+            }
+            if (integer_opcode<0x40&&(integer_opcode&5)==1&&!(integer_rex&8)) {
+                uint32_t operand;
+                if (!fetch(vm,1,&operand)) break;
+                unsigned rm=((operand&7)+((integer_rex&1)?8:0));
+                unsigned reg=((operand>>3)&7)+((integer_rex&4)?8:0);
+                unsigned operation=integer_opcode&0xfd;
+                unsigned carry=(operation==0x11||operation==0x19)&&vm->cpu.carry;
+                bool add=operation==1||operation==0x11;
+                bool sub=operation==0x29||operation==0x19;
+                bool logical=!sub&&!add&&(integer_opcode&0xfd)!=0x39;
+                bool dest_reg=(integer_opcode&2)!=0;
+                uint8_t *memory_operand=NULL;
+                uint16_t rm_value=(uint16_t)r[rm],reg_value=(uint16_t)r[reg];
+                if ((operand>>6)!=3) {
+                    uint64_t address;
+                    if (!operand_address(vm,operand,integer_rex,&address)) break;
+                    if (fs_override) address+=vm->linux_fs_base;
+                    memory_operand=memory_access(vm,address,2,(add||sub||logical)&&!dest_reg,NULL);
+                    if (!memory_operand) break;
+                    rm_value=le16(memory_operand);
+                }
+                uint16_t left=dest_reg?reg_value:rm_value,right=dest_reg?rm_value:reg_value;
+                uint16_t value=add?left+right+carry:left-right-carry;
+                if (logical) {
+                    unsigned op16=integer_opcode&0xfd;
+                    value=op16==0x09?left|right:op16==0x21?left&right:left^right;
+                }
+                if (add||sub||logical) {
+                    if (memory_operand&&!dest_reg) put_pointer(memory_operand,value,2);
+                    else {
+                        unsigned dest=dest_reg?reg:rm;
+                        r[dest]=(r[dest]&~UINT64_C(65535))|value;
+                    }
+                }
+                vm->cpu.zero=value==0;
+                vm->cpu.carry=!logical&&(add?left+right+carry>65535:left<right+carry);
+                vm->cpu.sign=(value&0x8000)!=0;
+                vm->cpu.overflow=!logical&&(((left^right)^(add?0x8000:0))&(left^value)&0x8000)!=0;
+                vm->cpu.parity=!__builtin_parity((uint8_t)value);
+                continue;
+            }
+            bool accumulator=integer_opcode<=0x3d&&(integer_opcode&7)==5;
+            if ((accumulator||integer_opcode==0x83||integer_opcode==0x81)&&!(integer_rex&8)) {
+                unsigned width=integer_opcode==0x83?1:2;
+                uint32_t word_modrm,immediate;
+                if (accumulator) word_modrm=0xc0|(integer_opcode&0x38);
+                else if (!fetch(vm,1,&word_modrm)) break;
+                unsigned reg=(word_modrm&7)+((integer_rex&1)?8:0);
+                unsigned action=(word_modrm>>3)&7;
+                uint8_t *target=NULL;
+                uint16_t value=r[reg];
+                if (word_modrm<192) {
+                    uint64_t address;
+                    if (!operand_address(vm,word_modrm,integer_rex,&address)) break;
+                    if ((word_modrm&0xc7)==5) address+=width;
+                    if (fs_override) address+=vm->linux_fs_base;
+                    target=memory_access(vm,address,2,action!=7,NULL);
+                    if (!target) break;
+                    value=le16(target);
+                }
+                if (!fetch(vm,width,&immediate)) break;
+                uint16_t other=width==1?(uint16_t)(int8_t)immediate:(uint16_t)immediate;
+                bool logical=action==1||action==4||action==6;
+                bool add=action==0||action==2;
+                unsigned operand=other+((action==2||action==3)&&vm->cpu.carry);
+                uint16_t result=action==1?(value|other):action==4?(value&other):action==6?(value^other):
+                    add?value+operand:value-operand;
+                if (action!=7) {
+                    if (target) put_pointer(target,result,2);
+                    else r[reg]=(r[reg]&~UINT64_C(65535))|result;
+                }
+                vm->cpu.sign=result>>15;
+                vm->cpu.overflow=!logical&&(((value^other)^(add?0x8000:0))&(value^result)&0x8000)!=0;
+                vm->cpu.parity=!__builtin_parity((uint8_t)result);
+                vm->cpu.zero=!result;
+                vm->cpu.carry=!logical&&(add?value+operand>65535:value<operand);
+                continue;
+            }
+            if (integer_opcode==0xf7&&!(integer_rex&8)) {
+                uint32_t operand,immediate;
+                if (!fetch(vm,1,&operand)) break;
+                unsigned group=(operand>>3)&7;
+                if (group==1) break;
+                unsigned dst=(operand&7)+((integer_rex&1)?8:0);
+                uint64_t address=0;
+                uint16_t value=r[dst];
+                if (operand<192) {
+                    if (!operand_address(vm,operand,integer_rex,&address)) break;
+                    if (!group&&(operand&0xc7)==5) address+=2;
+                    if (fs_override) address+=vm->linux_fs_base;
+                    const uint8_t *source=read_memory(vm,address,2);
+                    if (!source) break;
+                    value=le16(source);
+                }
+                if (group==2||group==3) {
+                    uint16_t result=group==2?~value:-value;
+                    if (operand<192) {
+                        uint8_t *target=memory(vm,address,2);
+                        if (!target) break;
+                        put_pointer(target,result,2);
+                    } else r[dst]=(r[dst]&~UINT64_C(65535))|result;
+                    if (group==3) {
+                        vm->cpu.zero=!result;
+                        vm->cpu.sign=result>>15;
+                        vm->cpu.parity=!__builtin_parity((uint8_t)result);
+                        vm->cpu.carry=value!=0;
+                        vm->cpu.overflow=value==0x8000;
+                    }
+                    continue;
+                }
+                if (group>=4) {
+                    uint32_t lo=(uint16_t)r[AX],hi=(uint16_t)r[DX];
+                    if (group<6) {
+                        uint32_t product=group==4?lo*value:(uint32_t)((int16_t)lo*(int16_t)value);
+                        lo=(uint16_t)product;
+                        hi=product>>16;
+                        vm->cpu.carry=vm->cpu.overflow=group==4?hi!=0:(int32_t)product!=(int16_t)lo;
+                    } else {
+                        uint32_t dividend=(hi<<16)|lo;
+                        if (!value) break;
+                        if (group==6) {
+                            lo=dividend/value;
+                            if (lo>65535) break;
+                            hi=dividend%value;
+                        } else {
+                            if (dividend==0x80000000u&&value==65535) break;
+                            int32_t quotient=(int32_t)dividend/(int16_t)value;
+                            if (quotient< -32768||quotient>32767) break;
+                            lo=(uint16_t)quotient;
+                            hi=(uint16_t)((int32_t)dividend%(int16_t)value);
+                        }
+                    }
+                    r[AX]=(r[AX]&~UINT64_C(65535))|lo;
+                    r[DX]=(r[DX]&~UINT64_C(65535))|hi;
+                    continue;
+                }
+                if (!fetch(vm,2,&immediate)) break;
+                value&=immediate;
+                vm->cpu.zero=!value;
+                vm->cpu.sign=value>>15;
+                vm->cpu.parity=!__builtin_parity((uint8_t)value);
+                vm->cpu.carry=vm->cpu.overflow=false;
+                continue;
+            }
+            /* Only the remaining decoders need to read the opcode after REX again. */
+            if (next>=0x40&&next<=0x4f) --vm->cpu.ip;
+            if (next==0xc7) {
+                uint32_t operand,low,high;
+                if (!fetch(vm,1,&operand)||((operand>>3)&7)!=0) break;
+                bool indirect=operand<0xc0;
+                uint64_t address=0;
+                if (indirect&&!operand_address(vm,operand,0,&address)) break;
+                if (indirect&&(operand>>6)==0&&(operand&7)==5) address+=2;
+                if (!fetch(vm,1,&low)||!fetch(vm,1,&high)) break;
+                if (indirect) {
+                    uint8_t *target=memory(vm,address,2);
+                    if (!target) break;
+                    target[0]=(uint8_t)low;
+                    target[1]=(uint8_t)high;
+                } else {
+                    unsigned reg=operand&7;
+                    r[reg]=(r[reg]&~UINT64_C(65535))|low|(high<<8);
+                }
+                continue;
+            }
+            if (next==0x90) continue;
+            if (next==0x89) {
+                uint32_t word_modrm;
+                uint64_t address;
+                if (!fetch(vm,1,&word_modrm)||(word_modrm>>6)==3||
+                    !operand_address(vm,word_modrm,0,&address)) break;
+                uint8_t *destination=memory(vm,address,2);
+                if (!destination) break;
+                uint16_t value=(uint16_t)r[(word_modrm>>3)&7];
+                destination[0]=(uint8_t)value; destination[1]=(uint8_t)(value>>8);
+                continue;
+            }
+            if (next==0x0f) {
+                uint32_t opcode;
+                if (!fetch(vm,1,&opcode)) break;
+                if (opcode==0x1f) {
+                    uint32_t nop_modrm;
+                    uint64_t ignored;
+                    if (!fetch(vm,1,&nop_modrm)||(nop_modrm>>6)==3||
+                        !operand_address(vm,nop_modrm,0,&ignored)) break;
+                    continue;
+                }
+                vm->cpu.ip-=2;
+                if (!fetch(vm,1,&next)) break;
+            }
+            if (next==0x66||next==0x2e) {
+                uint32_t prefix=next,opcode,nop_modrm;
+                uint64_t ignored;
+                while ((prefix==0x66||prefix==0x2e)&&vm->cpu.ip-vm->instruction_start<15) {
+                    if (!fetch(vm,1,&prefix)) break;
+                }
+                if (prefix==0x90) continue;
+                if (prefix!=0x0f||
+                    !fetch(vm,1,&opcode)||opcode!=0x1f||!fetch(vm,1,&nop_modrm)||
+                    (nop_modrm&0x38)||((nop_modrm>>6)!=3&&!operand_address(vm,nop_modrm,0,&ignored))||
+                    vm->cpu.ip-vm->instruction_start>15) break;
+                continue;
+            }
+            if (next>=0x40&&next<=0x4f) {
+                unsigned word_rex=next&15;
+                if (!fetch(vm,1,&next)) break;
+                if (next==0x89) {
+                    uint32_t word_modrm;
+                    uint64_t address;
+                    if (!fetch(vm,1,&word_modrm)||(word_modrm>>6)==3||
+                        !operand_address(vm,word_modrm,word_rex,&address)) break;
+                    uint8_t *destination=memory(vm,address,2);
+                    if (!destination) break;
+                    uint16_t value=(uint16_t)r[((word_modrm>>3)&7)+((word_rex&4)?8:0)];
+                    destination[0]=(uint8_t)value;
+                    destination[1]=(uint8_t)(value>>8);
+                    continue;
+                }
+                vm->cpu.ip-=2;
+                if (!fetch(vm,1,&next)) break;
+            }
+            unsigned prefix=0;
+            if (next>=0x40&&next<=0x4f) {
+                prefix=next&15;
+                if (!fetch(vm,1,&next)) break;
+            }
+            if (next!=0x0f||!fetch(vm,1,&next)||!fetch(vm,1,&modrm)) break;
+            unsigned dest=((modrm>>3)&7)+((prefix&4)?8:0),src=(modrm&7)+((prefix&1)?8:0);
+            bool indirect=(modrm>>6)!=3;
+            uint8_t *operand=NULL;
+            if (indirect) {
+                uint64_t address;
+                if (!operand_address(vm,modrm,prefix,&address)) break;
+                if ((next==0x70||next==0xc6||next==0xc4||next==0xc2)&&(modrm&0xc7)==5) ++address;
+                if ((next==0x7f||next==0x28||next==0x29)&&(address&15)) break;
+                bool store=next==0x13||next==0x17||next==0x7e||next==0x7f||next==0x29||next==0x11||next==0xd6;
+                unsigned width=(next==0xc4||next==0xbc||next==0xbd)?2:(next==0x7e||next==0x6e)?((prefix&8)?8:4):
+                    (next==0x2e||next==0x2f||next==0x12||next==0x13||next==0x16||next==0x17||next==0xd6)?8:16;
+                if (fs_override) address+=vm->linux_fs_base;
+                operand=memory_access(vm,address,width,store,NULL);
+                if (!operand) break;
+            }
+            if (next==0xbc||next==0xbd) {
+                uint16_t bits=operand?le16(operand):(uint16_t)r[src];
+                vm->cpu.zero=!bits;
+                if (bits) {
+                    unsigned index=next==0xbc?__builtin_ctz(bits):31-__builtin_clz(bits);
+                    r[dest]=(r[dest]&~UINT64_C(65535))|index;
+                }
+                continue;
+            }
+            if (next==0x50&&!indirect) {
+                r[dest]=(vm->cpu.xmm[src][0]>>63)|((vm->cpu.xmm[src][1]>>63)<<1);
+            } else if (next==0xc4||next==0xc5) {
+                uint32_t index;
+                if ((next==0xc5&&indirect)||!fetch(vm,1,&index)) break;
+                unsigned offset=(index&7)*2;
+                if (next==0xc4)
+                    put_pointer((uint8_t *)vm->cpu.xmm[dest]+offset,operand?le16(operand):r[src],2);
+                else r[dest]=le16((const uint8_t *)vm->cpu.xmm[src]+offset);
+            } else if (next==0x6e) {
+                vm->cpu.xmm[dest][0]=operand?read_pointer(operand,(prefix&8)?8:4):
+                    (prefix&8)?r[src]:(uint32_t)r[src];
+                vm->cpu.xmm[dest][1]=0;
+            } else if (next==0x7e) {
+                uint64_t value=vm->cpu.xmm[dest][0];
+                if (operand) put_pointer(operand,value,(prefix&8)?8:4);
+                else r[src]=(prefix&8)?value:(uint32_t)value;
+            } else if ((next==0x13||next==0x17)&&indirect) {
+                memcpy(operand,&vm->cpu.xmm[dest][next==0x17],8);
+            } else if (next==0x12&&indirect) {
+                memcpy(vm->cpu.xmm[dest],operand,8);
+            } else if (next==0x16&&indirect) {
+                memcpy(&vm->cpu.xmm[dest][1],operand,8);
+            } else if (next==0x6f||next==0x10) {
+                if (operand) memcpy(vm->cpu.xmm[dest],operand,16);
+                else memcpy(vm->cpu.xmm[dest],vm->cpu.xmm[src],16);
+#ifdef __x86_64__
+            } else if (next==0xc2) {
+                uint32_t predicate;
+                if (!fetch(vm,1,&predicate)) break;
+                uint64_t input[2];
+                memcpy(input,operand?(const void *)operand:vm->cpu.xmm[src],16);
+#define CMP_PD(ins) __asm__("movups %0, %%xmm0; movups %1, %%xmm1; " ins " %%xmm1, %%xmm0; movups %%xmm0, %0" : "+m"(vm->cpu.xmm[dest]) : "m"(input))
+                switch (predicate&7) {
+                    case 0: CMP_PD("cmpeqpd"); break;
+                    case 1: CMP_PD("cmpltpd"); break;
+                    case 2: CMP_PD("cmplepd"); break;
+                    case 3: CMP_PD("cmpunordpd"); break;
+                    case 4: CMP_PD("cmpneqpd"); break;
+                    case 5: CMP_PD("cmpnltpd"); break;
+                    case 6: CMP_PD("cmpnlepd"); break;
+                    case 7: CMP_PD("cmpordpd"); break;
+                }
+#undef CMP_PD
+            } else if ((next>=0xd1&&next<=0xd3)||next==0xd5||next==0xd8||next==0xd9||
+                       (next>=0xdc&&next<=0xde)||(next>=0xe0&&next<=0xe6)||
+                       (next>=0xe8&&next<=0xea)||(next>=0xec&&next<=0xee)||
+                       (next>=0xf1&&next<=0xf6)||next==0x6b||next==0x76||next==0x5a||next==0x5b) {
+                uint64_t input[2];
+                memcpy(input,operand?(const void *)operand:vm->cpu.xmm[src],16);
+#define PACKED_INT(ins) __asm__("movups %0, %%xmm0; movups %1, %%xmm1; " ins " %%xmm1, %%xmm0; movups %%xmm0, %0" : "+m"(vm->cpu.xmm[dest]) : "m"(input))
+                switch (next) {
+                    case 0xd1: PACKED_INT("psrlw"); break;
+                    case 0xd2: PACKED_INT("psrld"); break;
+                    case 0xd3: PACKED_INT("psrlq"); break;
+                    case 0xd5: PACKED_INT("pmullw"); break;
+                    case 0xd8: PACKED_INT("psubusb"); break;
+                    case 0xd9: PACKED_INT("psubusw"); break;
+                    case 0xdc: PACKED_INT("paddusb"); break;
+                    case 0xdd: PACKED_INT("paddusw"); break;
+                    case 0xde: PACKED_INT("pmaxub"); break;
+                    case 0xe0: PACKED_INT("pavgb"); break;
+                    case 0xe1: PACKED_INT("psraw"); break;
+                    case 0xe2: PACKED_INT("psrad"); break;
+                    case 0xe3: PACKED_INT("pavgw"); break;
+                    case 0xe4: PACKED_INT("pmulhuw"); break;
+                    case 0xe5: PACKED_INT("pmulhw"); break;
+                    case 0xe8: PACKED_INT("psubsb"); break;
+                    case 0xe9: PACKED_INT("psubsw"); break;
+                    case 0xea: PACKED_INT("pminsw"); break;
+                    case 0xec: PACKED_INT("paddsb"); break;
+                    case 0xed: PACKED_INT("paddsw"); break;
+                    case 0xee: PACKED_INT("pmaxsw"); break;
+                    case 0xf1: PACKED_INT("psllw"); break;
+                    case 0xf2: PACKED_INT("pslld"); break;
+                    case 0xf3: PACKED_INT("psllq"); break;
+                    case 0xf4: PACKED_INT("pmuludq"); break;
+                    case 0xf5: PACKED_INT("pmaddwd"); break;
+                    case 0xf6: PACKED_INT("psadbw"); break;
+                    case 0x6b: PACKED_INT("packssdw"); break;
+                    case 0x76: PACKED_INT("pcmpeqd"); break;
+                    case 0x5a: PACKED_INT("cvtpd2ps"); break;
+                    case 0x5b: PACKED_INT("cvtps2dq"); break;
+                    case 0xe6: PACKED_INT("cvttpd2dq"); break;
+                }
+#undef PACKED_INT
+            } else if (next==0xd0) { /* ADDSUBPD */
+                uint64_t pair[2];
+                memcpy(pair,operand?(const void *)operand:vm->cpu.xmm[src],16);
+                pair[0]^=UINT64_C(1)<<63;
+                elf_double_math(vm->cpu.xmm[dest],pair,0x58,true);
+            } else if (next==0x51||next==0x58||next==0x59||(next>=0x5c&&next<=0x5f)||next==0x7c||next==0x7d) {
+                uint64_t source[2];
+                memcpy(source,operand?(const void *)operand:vm->cpu.xmm[src],16);
+                if (next==0x7c||next==0x7d) {
+                    uint64_t right[2]={vm->cpu.xmm[dest][1],source[1]};
+                    vm->cpu.xmm[dest][1]=source[0];
+                    elf_double_math(vm->cpu.xmm[dest],right,next==0x7d?0x5c:0x58,true);
+                } else elf_double_math(vm->cpu.xmm[dest],source,next,true);
+            } else if (next==0x28) {
+                memcpy(vm->cpu.xmm[dest],operand?(const void *)operand:vm->cpu.xmm[src],16);
+            } else if (next==0x14||next==0x15||next==0x6c||next==0x6d) {
+                unsigned lane=next&1;
+                uint64_t left=vm->cpu.xmm[dest][lane];
+                uint64_t right=operand?read_pointer(operand+lane*8,8):vm->cpu.xmm[src][lane];
+                vm->cpu.xmm[dest][0]=left;
+                vm->cpu.xmm[dest][1]=right;
+            } else if (next==0x2e||next==0x2f) {
+                uint64_t left=vm->cpu.xmm[dest][0], right=operand?read_pointer(operand,8):vm->cpu.xmm[src][0];
+                uint8_t below,equal;
+                __asm__ volatile("movq %2, %%xmm0; ucomisd %3, %%xmm0; setb %0; sete %1"
+                    : "=qm"(below), "=qm"(equal) : "r"(left), "m"(right) : "cc");
+                vm->cpu.parity=below&&equal;
+                vm->cpu.carry=below;
+                vm->cpu.zero=equal;
+                vm->cpu.sign=vm->cpu.overflow=false;
+#endif
+            } else if (next==0x7f||next==0x29||next==0x11) {
+                if (operand) memcpy(operand,vm->cpu.xmm[dest],16);
+                else if (src!=dest) memcpy(vm->cpu.xmm[src],vm->cpu.xmm[dest],16);
+            } else if ((next>=0x54&&next<=0x57)||next==0xdf||next==0xeb) {
+                for (unsigned i=0;i<2;i++) {
+                    uint64_t left=vm->cpu.xmm[dest][i];
+                    uint64_t right=operand?read_pointer(operand+8*i,8):vm->cpu.xmm[src][i];
+                    vm->cpu.xmm[dest][i]=next==0x54?(left&right):(next==0x55||next==0xdf)?(~left&right):
+                                         (next==0x56||next==0xeb)?(left|right):(left^right);
+                }
+            } else if ((next>=0x60&&next<=0x62)||(next>=0x68&&next<=0x6a)) {
+                /* Interleave low or high halves, including aliased registers. */
+                unsigned width=1u<<(next&3),base=(next&8)?8:0;
+                uint8_t result[16];
+                uint8_t *left=(uint8_t *)vm->cpu.xmm[dest];
+                const uint8_t *right=operand?operand:(const uint8_t *)vm->cpu.xmm[src];
+                for (unsigned i=0;i<8;i+=width) {
+                    memcpy(result+2*i,left+base+i,width);
+                    memcpy(result+2*i+width,right+base+i,width);
+                }
+                memcpy(left,result,16);
+            } else if ((next>=0x64&&next<=0x66)||next==0x75) {
+                /* PCMPGTB/W/D and PCMPEQW produce one mask per lane. */
+                unsigned width=1u<<((next&15)-4);
+                uint8_t *left=(uint8_t *)vm->cpu.xmm[dest];
+                const uint8_t *right=operand?operand:(const uint8_t *)vm->cpu.xmm[src];
+                for (unsigned i=0;i<16;i+=width) {
+                    int32_t a=width==1?(int8_t)left[i]:width==2?(int16_t)le16(left+i):(int32_t)le32(left+i);
+                    int32_t b=width==1?(int8_t)right[i]:width==2?(int16_t)le16(right+i):(int32_t)le32(right+i);
+                    memset(left+i,(next==0x75?a==b:a>b)?255:0,width);
+                }
+            } else if (next==0x67||next==0x63) {
+                int16_t words[16];
+                uint8_t result[16];
+                memcpy(words,vm->cpu.xmm[dest],16);
+                memcpy(words+8,operand?(const void *)operand:vm->cpu.xmm[src],16);
+                int low=next==0x67?0:-128,high=low+255;
+                for (unsigned i=0;i<16;i++)
+                    result[i]=words[i]<low?low:words[i]>high?high:words[i];
+                memcpy(vm->cpu.xmm[dest],result,16);
+            } else if (next==0x74||next==0xdb) {
+                uint8_t *left=(uint8_t *)vm->cpu.xmm[dest];
+                const uint8_t *right=operand?operand:(const uint8_t *)vm->cpu.xmm[src];
+                for (unsigned i=0;i<16;++i)
+                    left[i]=next==0x74?(left[i]==right[i]?255:0):(left[i]&right[i]);
+            } else if (next==0xd7&&!indirect) {
+                const uint8_t *bytes=(const uint8_t *)vm->cpu.xmm[src];
+                uint32_t mask=0;
+                for (unsigned i=0;i<16;++i) mask|=(uint32_t)(bytes[i]>>7)<<i;
+                r[dest]=mask;
+            } else if (next==0xc6) {
+                uint32_t control;
+                if (!fetch(vm,1,&control)) break;
+                unsigned lane=(control>>1)&1;
+                uint64_t low=vm->cpu.xmm[dest][control&1];
+                uint64_t high=operand?read_pointer(operand+lane*8,8):vm->cpu.xmm[src][lane];
+                vm->cpu.xmm[dest][0]=low;
+                vm->cpu.xmm[dest][1]=high;
+            } else if (next==0x76||next==0x6b) {
+                const uint8_t *source=operand?operand:(const uint8_t *)vm->cpu.xmm[src];
+                uint8_t *target=(uint8_t *)vm->cpu.xmm[dest];
+                uint8_t result[16];
+                if (next==0x76) {
+                    for (unsigned i=0;i<16;i+=4)
+                        put_u32(result+i,le32(target+i)==le32(source+i)?UINT32_MAX:0);
+                } else {
+                    for (unsigned i=0;i<8;++i) {
+                        const uint8_t *lane=i<4?target+4*i:source+4*(i-4);
+                        int32_t value=(int32_t)le32(lane);
+                        value=value<INT16_MIN?INT16_MIN:value>INT16_MAX?INT16_MAX:value;
+                        put_pointer(result+2*i,(uint16_t)value,2);
+                    }
+                }
+                memcpy(target,result,16);
+            } else if ((next>=0xf8&&next<=0xfe)||next==0xd4) {
+                /* Packed integer addition and subtraction wrap within each lane. */
+                const uint8_t *source=operand?operand:(const uint8_t *)vm->cpu.xmm[src];
+                uint8_t *target=(uint8_t *)vm->cpu.xmm[dest];
+                unsigned width=next==0xd4?8:1u<<(next&3);
+                bool subtract=next>=0xf8&&next<=0xfb;
+                for (unsigned i=0;i<16;i+=width) {
+                    uint64_t a=read_pointer(target+i,width),b=read_pointer(source+i,width);
+                    put_pointer(target+i,subtract?a-b:a+b,width);
+                }
+            } else if ((next==0x71||next==0x72)&&!indirect) {
+                unsigned operation=(modrm>>3)&7;
+                uint32_t count;
+                if ((operation!=2&&operation!=4&&operation!=6)||!fetch(vm,1,&count)) break;
+                uint8_t *target=(uint8_t *)vm->cpu.xmm[src];
+                unsigned width=next==0x71?2:4,bits=8*width;
+                for (unsigned i=0;i<16;i+=width) {
+                    uint32_t value=width==2?le16(target+i):le32(target+i),result;
+                    if (operation==4) {
+                        int32_t signed_value=width==2?(int16_t)value:(int32_t)value;
+                        result=signed_value>>(count<bits?count:bits-1);
+                    } else if (count>=bits) result=0;
+                    else result=operation==2?value>>count:value<<count;
+                    put_pointer(target+i,result,width);
+                }
+            } else if (next==0xef||next==0x57) {
+                uint64_t low=operand?read_pointer(operand,8):vm->cpu.xmm[src][0];
+                uint64_t high=operand?read_pointer(operand+8,8):vm->cpu.xmm[src][1];
+                vm->cpu.xmm[dest][0]^=low;
+                vm->cpu.xmm[dest][1]^=high;
+            } else if (next>=0x60&&next<=0x62) {
+                uint8_t result[16],left[16],right[16];
+                memcpy(left,vm->cpu.xmm[dest],16);
+                memcpy(right,operand?(const void *)operand:vm->cpu.xmm[src],16);
+                unsigned unit=1u<<(next-0x60);
+                for (unsigned i=0;i<8/unit;++i) {
+                    memcpy(result+2*i*unit,left+i*unit,unit);
+                    memcpy(result+(2*i+1)*unit,right+i*unit,unit);
+                }
+                memcpy(vm->cpu.xmm[dest],result,16);
+            } else if (next==0x70) {
+                uint32_t control,source[4],result[4];
+                if (!fetch(vm,1,&control)) break;
+                memcpy(source,operand?(const void *)operand:vm->cpu.xmm[src],16);
+                for (unsigned i=0;i<4;++i) result[i]=source[(control>>(2*i))&3];
+                memcpy(vm->cpu.xmm[dest],result,16);
+            } else if (next==0x76) {
+                uint8_t *left=(uint8_t *)vm->cpu.xmm[dest];
+                const uint8_t *right=operand?operand:(const uint8_t *)vm->cpu.xmm[src];
+                for (unsigned i=0;i<16;i+=4)
+                    put_u32(left+i,le32(left+i)==le32(right+i)?UINT32_MAX:0);
+            } else if (next==0xda) {
+                uint8_t *left=(uint8_t *)vm->cpu.xmm[dest];
+                const uint8_t *right=operand?operand:(const uint8_t *)vm->cpu.xmm[src];
+                for (unsigned i=0;i<16;++i)
+                    if (right[i]<left[i]) left[i]=right[i];
+            } else if (next==0xd7&&!indirect) {
+                uint8_t *bytes=(uint8_t *)vm->cpu.xmm[src];
+                unsigned mask=0;
+                for (unsigned i=0;i<16;++i) mask|=(unsigned)(bytes[i]>>7)<<i;
+                r[dest]=mask;
+            } else if (next==0xd6&&indirect) {
+                memcpy(operand,vm->cpu.xmm[dest],8);
+            } else if (next==0x73&&!indirect&&((dest&7)==2||(dest&7)==6)) {
+                uint32_t count;
+                if (!fetch(vm,1,&count)) break;
+                for (unsigned i=0;i<2;i++) {
+                    uint64_t value=vm->cpu.xmm[src][i];
+                    vm->cpu.xmm[src][i]=count>=64?0:(dest&4)?value<<count:value>>count;
+                }
+            } else if (next==0x73&&!indirect&&(((modrm>>3)&7)==3||((modrm>>3)&7)==7)) {
+                uint32_t count;
+                if (!fetch(vm,1,&count)) break;
+                uint8_t *bytes=(uint8_t *)vm->cpu.xmm[src];
+                if (count>=16) memset(bytes,0,16);
+                else if (((modrm>>3)&7)==3) { memmove(bytes,bytes+count,16-count); memset(bytes+16-count,0,count); }
+                else { memmove(bytes+count,bytes,16-count); memset(bytes,0,count); }
+            } else break;
+            continue;
+        }
+        bool locked=op==0xf0;
+        if (locked) {
+            if (!fetch(vm,1,&op)) break;
+            bool arithmetic=op<=0x31&&(op&7)==1;
+            if (!arithmetic&&op!=0xff&&op!=0x80&&op!=0x81&&op!=0x83&&op!=0x0f&&(op<0x40||op>0x4f)) break;
+        }
+        if (!vm->long_mode&&op>=0x40&&op<=0x4f) {
+            unsigned reg=op&7;
+            uint32_t old=r[reg],value=op<0x48?old+1:old-1;
+            r[reg]=value;
+            vm->cpu.zero=!value;
+            vm->cpu.sign=value>>31;
+            vm->cpu.parity=!__builtin_parity((uint8_t)value);
+            vm->cpu.overflow=old==(op<0x48?0x7fffffffu:0x80000000u);
+            continue;
+        }
+        if (vm->windows&&!vm->long_mode&&op==0x66) {
+            uint32_t sub,operand,imm;
+            uint64_t address;
+            if (!fetch(vm,1,&sub)||sub!=0xc7||!fetch(vm,1,&operand)||(operand&56)||operand>=192||
+                !operand_address(vm,operand,0,&address)||!fetch(vm,2,&imm)) break;
+            uint8_t *ptr=memory(vm,address,2);
+            if (!ptr) break;
+            put_pointer(ptr,imm,2);
+            continue;
+        }
         unsigned rex=0;
-        if (vm->long_mode&&op>=0x40&&op<=0x4f) {
+        bool rex_present=vm->long_mode&&op>=0x40&&op<=0x4f;
+        if (rex_present) {
             rex=op&15;
             if (!fetch(vm,1,&op)) break;
+        }
+        if ((op==0xd0||op==0xd2||op==0xc0)) {
+            uint32_t modrm,count=1;
+            if (!fetch(vm,1,&modrm)) break;
+            unsigned action=(modrm>>3)&7;
+            if (action>1&&action!=4&&action!=5&&action!=7) break;
+            uint8_t *ptr=NULL;
+            if (modrm<192) {
+                uint64_t address;
+                if (!operand_address(vm,modrm,rex,&address)) break;
+                if (op==0xc0&&vm->long_mode&&(modrm&0xc7)==5) ++address;
+                if (fs_override) address+=vm->linux_fs_base;
+                ptr=memory(vm,address,1);
+                if (!ptr) break;
+            }
+            if (op==0xc0&&!fetch(vm,1,&count)) break;
+            if (op==0xd2) count=(uint8_t)r[CX];
+            count&=31;
+            if (!count) continue;
+            unsigned reg=(modrm&7)+((rex&1)?8:0), offset=0;
+            if (!rex_present&&reg>=4) { reg-=4; offset=8; }
+            uint8_t original=ptr?*ptr:(uint8_t)(r[reg]>>offset);
+            if (action<=1) {
+                unsigned shift=count&7;
+                uint8_t rotated=action?(original>>shift)|(original<<(8-shift)):
+                    (original<<shift)|(original>>(8-shift));
+                if (ptr) *ptr=rotated;
+                else r[reg]=(r[reg]&~(UINT64_C(255)<<offset))|((uint64_t)rotated<<offset);
+                vm->cpu.carry=action?rotated>>7:rotated&1;
+                if (count==1) vm->cpu.overflow=action?((rotated>>7)^((rotated>>6)&1)):
+                    (rotated>>7)^vm->cpu.carry;
+                continue;
+            }
+            uint8_t value=action==4?(uint8_t)((uint32_t)original<<count):
+                action==5?(uint8_t)(original>>count):(uint8_t)((int32_t)(int8_t)original>>count);
+            if (ptr) *ptr=value;
+            else r[reg]=(r[reg]&~(UINT64_C(255)<<offset))|((uint64_t)value<<offset);
+            vm->cpu.zero=value==0;
+            vm->cpu.parity=!__builtin_parity(value);
+            vm->cpu.sign=(value&128)!=0;
+            if (count<=8) vm->cpu.carry=((original>>(action==4?8-count:count-1))&1)!=0;
+            if (count==1) vm->cpu.overflow=action==4?(vm->cpu.sign!=vm->cpu.carry):
+                action==5&&(original&128)!=0;
+            continue;
+        }
+        if ((op==0xc1||op==0xd1||op==0xd3)) {
+            uint32_t modrm,count=1;
+            if (!fetch(vm,1,&modrm)) break;
+            unsigned action=(modrm>>3)&7;
+            if (action==2||action==3) break;
+            unsigned bits=(rex&8)?64:32;
+            unsigned target=(modrm&7)+((rex&1)?8:0);
+            uint8_t *ptr=NULL;
+            if (modrm<192) {
+                uint64_t address;
+                if (!operand_address(vm,modrm,rex,&address)) break;
+                if (op==0xc1&&(modrm&0xc7)==5) ++address;
+                if (fs_override) address+=vm->linux_fs_base;
+                ptr=memory(vm,address,bits/8);
+                if (!ptr) break;
+            }
+            if (op==0xc1&&!fetch(vm,1,&count)) break;
+            if (op==0xd3) count=(uint8_t)r[CX];
+            unsigned shift=count&(bits-1);
+            if (!shift) continue;
+            uint64_t mask=bits==64?UINT64_MAX:UINT32_MAX;
+            uint64_t value=(ptr?read_pointer(ptr,bits/8):r[target])&mask;
+            bool right=action&1;
+            uint64_t result=right?value>>shift:value<<shift;
+            if (action<2) result|=right?value<<(bits-shift):value>>(bits-shift);
+            else if (action==7&&(value>>(bits-1))) result|=mask<<(bits-shift);
+            result&=mask;
+            vm->cpu.carry=(value>>(right?shift-1:bits-shift))&1;
+            if (shift==1) vm->cpu.overflow=(value^result)>>(bits-1);
+            if (action>=4) {
+                vm->cpu.zero=result==0;
+                vm->cpu.sign=result>>(bits-1);
+                vm->cpu.parity=!__builtin_parity((uint8_t)result);
+            }
+            if (ptr) put_pointer(ptr,result,bits/8);
+            else r[target]=result;
+            continue;
+        }
+        if (op==0xd9||op==0xdb||op==0xdd||op==0xdf) {
+            uint32_t modrm;
+            uint64_t address;
+            if (!fetch(vm,1,&modrm)) break;
+            unsigned group=(modrm>>3)&7;
+            uint8_t *fx=vm->cpu.fx_legacy,*st=fx+32;
+            unsigned top=(fx[3]>>3)&7;
+            bool load=op==0xd9&&(modrm==0xe8||modrm==0xee||(modrm&0xf8)==0xc0);
+            bool pop=op==0xdd&&(modrm&0xf8)==0xd8;
+            uint8_t *ext=NULL;
+            if (op==0xdb&&modrm<192&&(group==5||group==7)) {
+                if (!operand_address(vm,modrm,rex,&address)) break;
+                if (fs_override) address+=vm->linux_fs_base;
+                ext=memory_access(vm,address,10,group==7,NULL);
+                if (!ext) break;
+                load=group==5;
+                pop=group==7;
+            }
+            uint8_t converted[10]={0};
+            if (op==0xd9&&modrm<192&&!group) {
+                if (!operand_address(vm,modrm,rex,&address)) break;
+                const uint8_t *p=read_memory(vm,address+(fs_override?vm->linux_fs_base:0),4);
+                if (!p) break;
+                uint32_t bits=le32(p),e=(bits>>23)&255,m=bits&0x7fffff;
+                int exp=0;
+                if (e) { exp=e==255?32767:(int)e+16383-127; m|=1u<<23; }
+                else if (m) {
+                    exp=16383-126;
+                    while (!(m&(1u<<23))) { m<<=1; --exp; }
+                }
+                put_pointer(converted,(uint64_t)m<<40,8);
+                put_pointer(converted+8,exp|((bits>>16)&32768),2);
+                ext=converted;
+                load=true;
+            }
+            if ((op==0xdb||op==0xdf)&&modrm>=0xe8&&modrm<=0xf7) {
+                const uint8_t *b=st+16*(modrm&7);
+                uint64_t ma=disk_le64(st),mb=disk_le64(b);
+                unsigned ea=le16(st+8)&32767,eb=le16(b+8)&32767;
+                bool sa=st[9]>>7,sb=b[9]>>7;
+                bool unordered=(ea==32767&&(ma<<1))||(eb==32767&&(mb<<1));
+                bool equal=(!ma&&!mb)||(sa==sb&&ea==eb&&ma==mb);
+                bool less=sa!=sb?sa:sa?(ea>eb||(ea==eb&&ma>mb)):(ea<eb||(ea==eb&&ma<mb));
+                vm->cpu.parity=unordered;
+                vm->cpu.zero=unordered||equal;
+                vm->cpu.carry=unordered||(!equal&&less);
+                vm->cpu.sign=vm->cpu.overflow=false;
+                if (op==0xdb) continue;
+                pop=true;
+            }
+            if (op==0xdf&&modrm<192&&group==7) {
+                if (!operand_address(vm,modrm,rex,&address)) break;
+                uint8_t *out=memory(vm,address+(fs_override?vm->linux_fs_base:0),8);
+                if (!out||!(fx[4]&(1u<<top))) break;
+                int exp=(le16(st+8)&32767)-16383;
+                uint64_t m=disk_le64(st),value=0;
+                bool negative=st[9]>>7;
+                if (exp>=63) value=UINT64_C(1)<<63;
+                else {
+                    if (exp>=0) value=m>>(63-exp);
+                    uint64_t fraction=exp<0?m:m<<(exp+1);
+                    unsigned round=(le16(fx)>>10)&3;
+                    if (round==0&&exp>=-1&&((fraction>>63)&&((fraction<<1)||(value&1)))) ++value;
+                    if (fraction&&((round==1&&negative)||(round==2&&!negative))) ++value;
+                    if (negative) value=0-value;
+                }
+                put_pointer(out,value,8);
+                pop=true;
+            }
+            if (load) {
+                uint8_t value[16]={0};
+                if (ext) memcpy(value,ext,10);
+                else if (modrm==0xe8) { value[7]=128; value[8]=255; value[9]=63; }
+                else if (modrm!=0xee) memcpy(value,st+16*(modrm&7),10);
+                top=(top+7)&7;
+                if (fx[4]&(1u<<top)) break;
+                memmove(st+16,st,112);
+                memcpy(st,value,16);
+                fx[4]|=1u<<top;
+            } else if (pop) {
+                if (!(fx[4]&(1u<<top))) break;
+                if (ext) memcpy(ext,st,10);
+                else if (op==0xdd&&(modrm&7)) memcpy(st+16*(modrm&7),st,10);
+                memmove(st,st+16,112);
+                fx[4]&=~(1u<<top);
+                top=(top+1)&7;
+            }
+            if (load||pop) { fx[3]=(fx[3]&~0x38)|(top<<3); continue; }
+            if (op!=0xd9||modrm>=192) break;
+            if ((group!=5&&group!=7)||!operand_address(vm,modrm,rex,&address)) break;
+            if (fs_override) address+=vm->linux_fs_base;
+            uint8_t *ptr=memory_access(vm,address,2,group==7,NULL);
+            if (!ptr) break;
+            if (group==7) memcpy(ptr,vm->cpu.fx_legacy,2);
+            else memcpy(vm->cpu.fx_legacy,ptr,2);
+            continue;
+        }
+        if ((op==0xf7||op==0xf6)) {
+            uint32_t modrm,immediate;
+            if (!fetch(vm,1,&modrm)) break;
+            unsigned action=(modrm>>3)&7;
+            if (op==0xf6&&action>=4) {
+                unsigned reg=(modrm&7)+((rex&1)?8:0);
+                uint8_t operand;
+                if (modrm<192) {
+                    uint64_t address;
+                    if (!operand_address(vm,modrm,rex,&address)) break;
+                    const uint8_t *source=read_memory(vm,address+(fs_override?vm->linux_fs_base:0),1);
+                    if (!source) break;
+                    operand=*source;
+                } else operand=!rex_present&&reg>=4?r[reg-4]>>8:r[reg];
+                uint16_t result;
+                if (action<6) {
+                    int product=action==4?(uint8_t)r[AX]*operand:(int8_t)r[AX]*(int8_t)operand;
+                    vm->cpu.carry=vm->cpu.overflow=action==4?product>255:product!=(int8_t)product;
+                    result=product;
+                } else {
+                    if (!operand) break;
+                    int dividend=action==6?(uint16_t)r[AX]:(int16_t)r[AX];
+                    int divisor=action==6?operand:(int8_t)operand;
+                    int quotient=dividend/divisor;
+                    if (action==6?quotient>255:quotient!=(int8_t)quotient) break;
+                    result=(uint8_t)quotient|((uint8_t)(dividend%divisor)<<8);
+                }
+                r[AX]=(r[AX]&~UINT64_C(65535))|result;
+                continue;
+            }
+            if (op==0xf6&&(action==2||action==3)) {
+                unsigned reg=(modrm&7)+((rex&1)?8:0),offset=0;
+                uint8_t *ptr=NULL;
+                if (modrm<192) {
+                    uint64_t address;
+                    if (!operand_address(vm,modrm,rex,&address)) break;
+                    if (fs_override) address+=vm->linux_fs_base;
+                    ptr=memory(vm,address,1);
+                    if (!ptr) break;
+                } else if (!rex_present&&reg>=4) { reg-=4; offset=8; }
+                uint8_t original=ptr?*ptr:r[reg]>>offset;
+                uint8_t value=action==2?~original:-original;
+                if (ptr) *ptr=value;
+                else r[reg]=(r[reg]&~(UINT64_C(255)<<offset))|((uint64_t)value<<offset);
+                if (action==3) {
+                    vm->cpu.zero=!value;
+                    vm->cpu.carry=original!=0;
+                    vm->cpu.sign=value>>7;
+                    vm->cpu.overflow=original==128;
+                    vm->cpu.parity=!__builtin_parity(value);
+                }
+                continue;
+            }
+            if (op==0xf7&&(action==2||action==3)) {
+                unsigned reg=(modrm&7)+((rex&1)?8:0),width=(rex&8)?8:4;
+                uint8_t *target=NULL;
+                if (modrm<192) {
+                    uint64_t address;
+                    if (!operand_address(vm,modrm,rex,&address)) break;
+                    if (fs_override) address+=vm->linux_fs_base;
+                    target=memory(vm,address,width);
+                    if (!target) break;
+                }
+                uint64_t original=target?read_pointer(target,width):width==8?r[reg]:(uint32_t)r[reg];
+                uint64_t value=action==2?~original:-original;
+                if (width==4) value=(uint32_t)value;
+                if (target) put_pointer(target,value,width);
+                else r[reg]=value;
+                if (action==3) {
+                    uint64_t signbit=UINT64_C(1)<<(width*8-1);
+                    vm->cpu.zero=value==0; vm->cpu.carry=original!=0;
+                    vm->cpu.sign=(value&signbit)!=0; vm->cpu.overflow=original==signbit;
+                    vm->cpu.parity=!__builtin_parity((uint8_t)value);
+                }
+                continue;
+            }
+            if (op==0xf7&&(action==4||action==5)) {
+                unsigned width=(rex&8)?8:4;
+                uint64_t left=r[AX], right;
+                if ((modrm>>6)==3) right=r[(modrm&7)+((rex&1)?8:0)];
+                else {
+                    uint64_t address;
+                    if (!operand_address(vm,modrm,rex,&address)) break;
+                    if (fs_override) address+=vm->linux_fs_base;
+                    const uint8_t *source=read_memory(vm,address,width);
+                    if (!source) break;
+                    right=read_pointer(source,width);
+                }
+                if (rex&8) {
+#ifdef __x86_64__
+                    uint64_t low,high;
+                    __asm__ volatile("mulq %3" : "=a"(low),"=d"(high) : "a"(left),"r"(right) : "cc");
+                    r[AX]=low; r[DX]=high;
+#else
+                    uint64_t a=(uint32_t)left,b=left>>32,c=(uint32_t)right,d=right>>32;
+                    uint64_t first=a*c,second=a*d,third=b*c;
+                    uint64_t middle=(first>>32)+(uint32_t)second+(uint32_t)third;
+                    r[AX]=(first&UINT32_MAX)|(middle<<32);
+                    r[DX]=b*d+(second>>32)+(third>>32)+(middle>>32);
+#endif
+                } else {
+                    uint64_t value=(uint64_t)(uint32_t)left*(uint32_t)right;
+                    r[AX]=(uint32_t)value; r[DX]=(uint32_t)(value>>32);
+                }
+                uint64_t sign=UINT64_C(1)<<(width*8-1), mask=width==8?UINT64_MAX:UINT32_MAX;
+                uint64_t expected_high=0;
+                if (action==5) {
+                    if (left&sign) r[DX]-=right;
+                    if (right&sign) r[DX]-=left;
+                    r[DX]&=mask;
+                    if (r[AX]&sign) expected_high=mask;
+                }
+                vm->cpu.carry=vm->cpu.overflow=r[DX]!=expected_high;
+                continue;
+            }
+            if (op==0xf7&&action==6) {
+                uint64_t source;
+                if ((modrm>>6)==3) source=r[(modrm&7)+((rex&1)?8:0)];
+                else {
+                    uint64_t address;
+                    if (!operand_address(vm,modrm,rex,&address)) break;
+                    unsigned width=(rex&8)?8:4;
+                    const uint8_t *data=read_memory(vm,address,width);
+                    if (!data) break;
+                    source=read_pointer(data,width);
+                }
+                if (rex&8) {
+                    uint64_t divisor=source,low,high;
+                    if (!divisor||r[DX]>=divisor) break;
+#ifdef __x86_64__
+                    __asm__ volatile("divq %4" : "=a"(low),"=d"(high) : "a"(r[AX]),"d"(r[DX]),"r"(divisor) : "cc");
+#else
+                    low=r[AX]; high=r[DX];
+                    for (unsigned bit=0;bit<64;++bit) {
+                        bool overflow=(high>>63)!=0;
+                        high=(high<<1)|(low>>63);
+                        low<<=1;
+                        if (overflow||high>=divisor) { high-=divisor; low|=1; }
+                    }
+#endif
+                    r[AX]=low; r[DX]=high;
+                } else {
+                    uint64_t dividend=((uint64_t)(uint32_t)r[DX]<<32)|(uint32_t)r[AX];
+                    uint32_t divisor=(uint32_t)source;
+                    if (!divisor||(dividend>>32)>=divisor) break;
+                    uint32_t low=(uint32_t)dividend,high=(uint32_t)(dividend>>32);
+                    __asm__ volatile("divl %4" : "=a"(low),"=d"(high) : "a"(low),"d"(high),"rm"(divisor) : "cc");
+                    r[AX]=low; r[DX]=high;
+                }
+                continue;
+            }
+            if (op==0xf7&&action==7) {
+                unsigned reg=(modrm&7)+((rex&1)?8:0);
+                uint64_t input=r[reg];
+                if (modrm<192) {
+                    uint64_t address;
+                    if (!operand_address(vm,modrm,rex,&address)) break;
+                    if (fs_override) address+=vm->linux_fs_base;
+                    unsigned width=(rex&8)?8:4;
+                    const uint8_t *p=read_memory(vm,address,width);
+                    if (!p) break;
+                    input=read_pointer(p,width);
+                }
+                if (rex&8) {
+                    int64_t dividend=(int64_t)r[AX], divisor=(int64_t)input;
+                    if (!divisor||r[DX]!=(uint64_t)(dividend>>63)||
+                        (dividend==INT64_MIN&&divisor==-1)) break;
+#ifdef __x86_64__
+                    r[AX]=(uint64_t)(dividend/divisor);
+                    r[DX]=(uint64_t)(dividend%divisor);
+#else
+                    uint64_t a=dividend<0?-(uint64_t)dividend:(uint64_t)dividend;
+                    uint64_t b=divisor<0?-(uint64_t)divisor:(uint64_t)divisor;
+                    uint64_t quotient=0,remainder=0;
+                    for (unsigned bit=0;bit<64;++bit) {
+                        bool overflow=(remainder>>63)!=0;
+                        remainder=(remainder<<1)|(a>>63); a<<=1; quotient<<=1;
+                        if (overflow||remainder>=b) { remainder-=b; quotient|=1; }
+                    }
+                    r[AX]=(dividend<0)!=(divisor<0)?-quotient:quotient;
+                    r[DX]=dividend<0?-remainder:remainder;
+#endif
+                } else {
+                    int64_t dividend=(int64_t)(((uint64_t)(uint32_t)r[DX]<<32)|(uint32_t)r[AX]);
+                    int32_t divisor=(int32_t)input;
+                    if (!divisor||(dividend==INT64_MIN&&divisor==-1)) break;
+                    if ((int32_t)r[DX]!=((int32_t)r[AX]>>31)) break;
+                    int32_t low=(int32_t)r[AX],high=(int32_t)r[DX];
+                    if (low==INT32_MIN&&divisor==-1) break;
+                    __asm__ volatile("idivl %4" : "=a"(low),"=d"(high) : "a"(low),"d"(high),"rm"(divisor) : "cc");
+                    r[AX]=(uint32_t)low; r[DX]=(uint32_t)high;
+                }
+                continue;
+            }
+            if (action!=0) break;
+            unsigned width=op==0xf6?1:(rex&8)?8:4;
+            uint64_t value;
+            if ((modrm>>6)==3) {
+                unsigned reg=(modrm&7)+((rex&1)?8:0);
+                value=op==0xf6&&!rex_present&&reg>=4?(r[reg-4]>>8)&255:r[reg];
+            } else {
+                uint64_t address;
+                if (!operand_address(vm,modrm,rex,&address)) break;
+                if (vm->long_mode&&(modrm>>6)==0&&(modrm&7)==5) address+=op==0xf6?1:4;
+                const uint8_t *source=read_memory(vm,address,width);
+                if (!source) break;
+                value=width==1?*source:read_pointer(source,width);
+            }
+            if (!fetch(vm,op==0xf6?1:4,&immediate)) break;
+            uint64_t mask=width==8?(uint64_t)(int64_t)(int32_t)immediate:immediate;
+            vm->cpu.zero=(value&mask)==0;
+            vm->cpu.carry=false;
+            continue;
+        }
+        if (op==0x84) {
+            uint32_t modrm;
+            if (!fetch(vm,1,&modrm)) break;
+            unsigned left=(modrm&7)+((rex&1)?8:0),right=((modrm>>3)&7)+((rex&4)?8:0);
+            unsigned left_shift=0,right_shift=0;
+            uint8_t operand;
+            if ((modrm>>6)==3) {
+                if (!rex_present&&left>=4) { left-=4; left_shift=8; }
+                operand=(uint8_t)(r[left]>>left_shift);
+            } else {
+                uint64_t address;
+                if (!operand_address(vm,modrm,rex,&address)) break;
+                if (fs_override) address+=vm->linux_fs_base;
+                const uint8_t *source=read_memory(vm,address,1);
+                if (!source) break;
+                operand=*source;
+            }
+            if (!rex_present&&right>=4) { right-=4; right_shift=8; }
+            uint8_t result=operand&(uint8_t)(r[right]>>right_shift);
+            vm->cpu.zero=result==0;
+            vm->cpu.sign=(result&128)!=0;
+            vm->cpu.carry=vm->cpu.overflow=false;
+            continue;
+        }
+        if (op>=0x91&&op<=0x97) {
+            unsigned reg=(op-0x90)+((rex&1)?8:0);
+            uint64_t other=r[reg],accumulator=r[AX];
+            r[AX]=(rex&8)?other:(uint32_t)other;
+            r[reg]=(rex&8)?accumulator:(uint32_t)accumulator;
+            continue;
+        }
+        if ((op==0x86||op==0x87)) {
+            uint32_t modrm;
+            if (!fetch(vm,1,&modrm)) break;
+            unsigned left=(modrm&7)+((rex&1)?8:0),right=((modrm>>3)&7)+((rex&4)?8:0);
+            unsigned width=op==0x86?1:(rex&8)?8:4;
+            unsigned left_shift=0,right_shift=0;
+            if (width==1&&!rex_present&&right>=4) { right-=4; right_shift=8; }
+            uint64_t mask=width==8?UINT64_MAX:width==4?UINT32_MAX:UINT8_MAX;
+            uint64_t value=(r[right]>>right_shift)&mask,previous;
+            if (modrm>=0xc0) {
+                if (width==1&&!rex_present&&left>=4) { left-=4; left_shift=8; }
+                previous=(r[left]>>left_shift)&mask;
+                if (width==1) r[left]=(r[left]&~(mask<<left_shift))|(value<<left_shift);
+                else r[left]=value;
+            } else {
+                uint64_t address;
+                if (!operand_address(vm,modrm,rex,&address)) break;
+                if (fs_override) address+=vm->linux_fs_base;
+                uint8_t *target=memory(vm,address,width);
+                if (!target) break;
+                /* Guest instructions run serially, so the exchange is indivisible. */
+                previous=read_pointer(target,width);
+                put_pointer(target,value,width);
+            }
+            if (width==1) r[right]=(r[right]&~(mask<<right_shift))|(previous<<right_shift);
+            else r[right]=previous;
+            continue;
+        }
+        if (op==0x63&&(rex&8)) {
+            uint32_t modrm;
+            if (!fetch(vm,1,&modrm)) break;
+            unsigned dest=((modrm>>3)&7)+((rex&4)?8:0);
+            uint32_t value;
+            if ((modrm>>6)==3) value=(uint32_t)r[(modrm&7)+((rex&1)?8:0)];
+            else {
+                uint64_t address;
+                if (!operand_address(vm,modrm,rex,&address)) break;
+                const uint8_t *source=read_memory(vm,address,4);
+                if (!source) break;
+                value=le32(source);
+            }
+            r[dest]=(uint64_t)(int64_t)(int32_t)value;
+            continue;
+        }
+        if ((op==0x69||op==0x6b)) {
+            uint32_t operand,imm;
+            if (!fetch(vm,1,&operand)) break;
+            unsigned dest=((operand>>3)&7)+((rex&4)?8:0);
+            unsigned width=(rex&8)?8:4, immediate_size=op==0x69?4:1;
+            uint64_t source;
+            if (operand>=0xc0) source=r[(operand&7)+((rex&1)?8:0)];
+            else {
+                uint64_t address;
+                if (!operand_address(vm,operand,rex,&address)) break;
+                if ((operand>>6)==0&&(operand&7)==5&&vm->long_mode) address+=immediate_size;
+                if (fs_override) address+=vm->linux_fs_base;
+                const uint8_t *data=read_memory(vm,address,width);
+                if (!data) break;
+                source=read_pointer(data,width);
+            }
+            if (!fetch(vm,immediate_size,&imm)) break;
+            int32_t factor=op==0x69?(int32_t)imm:(int8_t)imm;
+            bool overflow;
+            if (width==4) {
+                int32_t product;
+                overflow=__builtin_mul_overflow((int32_t)source,factor,&product);
+                r[dest]=(uint32_t)product;
+            } else {
+#ifdef __x86_64__
+                int64_t product;
+                overflow=__builtin_mul_overflow((int64_t)source,(int64_t)factor,&product);
+                r[dest]=(uint64_t)product;
+#else
+                break;
+#endif
+            }
+            vm->cpu.carry=vm->cpu.overflow=overflow;
+            continue;
+        }
+        if (op==0xc6) {
+            uint32_t modrm,immediate;
+            if (!fetch(vm,1,&modrm)||((modrm>>3)&7)!=0) break;
+            bool indirect=(modrm>>6)!=3;
+            uint64_t address=0;
+            if (indirect&&!operand_address(vm,modrm,rex,&address)) break;
+            if (indirect&&vm->long_mode&&(modrm>>6)==0&&(modrm&7)==5) ++address;
+            if (indirect&&fs_override) address+=vm->linux_fs_base;
+            uint8_t *destination=indirect?memory(vm,address,1):NULL;
+            if ((indirect&&!destination)||!fetch(vm,1,&immediate)) break;
+            if (destination) *destination=(uint8_t)immediate;
+            else {
+                unsigned reg=(modrm&7)+((rex&1)?8:0);
+                r[reg]=(r[reg]&~UINT64_C(255))|(uint8_t)immediate;
+            }
+            continue;
+        }
+        if (op==0xc7) {
+            uint32_t modrm,immediate;
+            if (!fetch(vm,1,&modrm)||((modrm>>3)&7)!=0) break;
+            unsigned width=(rex&8)?8:4;
+            bool indirect=(modrm>>6)!=3;
+            uint64_t address=0;
+            if (indirect&&!operand_address(vm,modrm,rex,&address)) break;
+            if (indirect&&vm->long_mode&&(modrm>>6)==0&&(modrm&7)==5) address+=4;
+            if (indirect&&fs_override) address+=vm->linux_fs_base;
+            uint8_t *destination=indirect?memory(vm,address,width):NULL;
+            if ((indirect&&!destination)||!fetch(vm,4,&immediate)) break;
+            uint64_t value=width==8?(uint64_t)(int64_t)(int32_t)immediate:immediate;
+            if (destination) put_pointer(destination,value,width);
+            else r[(modrm&7)+((rex&1)?8:0)]=value;
+            continue;
+        }
+        if (op==0x99) {
+            r[DX]=(rex&8)?(uint64_t)((int64_t)r[AX]>>63):(uint32_t)((int32_t)r[AX]>>31);
+            continue;
+        }
+        if (op==0x98) {
+            if (rex&8) r[AX]=(uint64_t)(int64_t)(int32_t)r[AX];
+            else r[AX]=(uint32_t)(int32_t)(int16_t)r[AX];
+            continue;
+        }
+        if (op==0x8a) {
+            uint32_t modrm;
+            if (!fetch(vm,1,&modrm)) break;
+            unsigned dest=((modrm>>3)&7)+((rex&4)?8:0);
+            unsigned shift=0;
+            if (!rex_present&&dest>=4) { dest-=4; shift=8; }
+            uint8_t value;
+            if ((modrm>>6)==3) {
+                unsigned src=(modrm&7)+((rex&1)?8:0), src_shift=0;
+                if (!rex_present&&src>=4) { src-=4; src_shift=8; }
+                value=(uint8_t)(r[src]>>src_shift);
+            }
+            else {
+                uint64_t address;
+                if (!operand_address(vm,modrm,rex,&address)) break;
+                if (fs_override) address+=vm->linux_fs_base;
+                const uint8_t *source=read_memory(vm,address,1);
+                if (!source) break;
+                value=*source;
+            }
+            r[dest]=(r[dest]&~(UINT64_C(255)<<shift))|((uint64_t)value<<shift);
+            continue;
+        }
+        if ((op==0x38||op==0x3a)) {
+            uint32_t modrm;
+            if (!fetch(vm,1,&modrm)) break;
+            unsigned reg=((modrm>>3)&7)+((rex&4)?8:0), shift=0;
+            if (!rex_present&&reg>=4) { reg-=4; shift=8; }
+            uint8_t register_byte=(uint8_t)(r[reg]>>shift), operand;
+            if ((modrm>>6)==3) {
+                unsigned rm=(modrm&7)+((rex&1)?8:0);
+                shift=0;
+                if (!rex_present&&rm>=4) { rm-=4; shift=8; }
+                operand=(uint8_t)(r[rm]>>shift);
+            } else {
+                uint64_t address;
+                if (!operand_address(vm,modrm,rex,&address)) break;
+                if (fs_override) address+=vm->linux_fs_base;
+                const uint8_t *source=read_memory(vm,address,1);
+                if (!source) break;
+                operand=*source;
+            }
+            uint8_t left=op==0x38?operand:register_byte;
+            uint8_t right=op==0x38?register_byte:operand;
+            uint8_t result=left-right;
+            vm->cpu.zero=result==0;
+            vm->cpu.carry=left<right;
+            vm->cpu.sign=(result&128)!=0;
+            vm->cpu.overflow=((left^right)&(left^result)&128)!=0;
+            continue;
+        }
+        if (op>=0xb0&&op<=0xb7) {
+            uint32_t immediate;
+            if (!fetch(vm,1,&immediate)) break;
+            unsigned reg=op-0xb0+((rex&1)?8:0);
+            unsigned shift=!rex_present&&reg>=4?8:0;
+            if (shift) reg-=4;
+            r[reg]=(r[reg]&~(UINT64_C(255)<<shift))|((uint64_t)immediate<<shift);
+            continue;
+        }
+        if ((op<=0x32&&(op&5)==0)||op==0x88||op==0xfe) {
+            uint32_t modrm;
+            if (!fetch(vm,1,&modrm)) break;
+            unsigned src=((modrm>>3)&7)+((rex&4)?8:0),reg=(modrm&7)+((rex&1)?8:0);
+            unsigned group=(modrm>>3)&7;
+            if (op==0xfe&&group>1) break;
+            unsigned source_shift=!rex_present&&src>=4?8:0, dest_shift=0;
+            if (source_shift) src-=4;
+            bool reverse=op!=0xfe&&(op&2)!=0;
+            uint8_t *target=NULL;
+            if ((modrm>>6)!=3) {
+                uint64_t address;
+                if (!operand_address(vm,modrm,rex,&address)) break;
+                if (fs_override) address+=vm->linux_fs_base;
+                target=memory_access(vm,address,1,!reverse,NULL);
+                if (!target) break;
+            } else if (!rex_present&&reg>=4) { reg-=4; dest_shift=8; }
+            uint8_t before=target?*target:(uint8_t)(r[reg]>>dest_shift);
+            uint8_t right=(uint8_t)(r[src]>>source_shift),value;
+            if (reverse) {
+                uint8_t saved=before;
+                before=right;
+                right=saved;
+            }
+            unsigned operation=reverse?op-2:op;
+            switch (operation) {
+            case 0x00: value=before+right; break;
+            case 0x08: value=before|right; break;
+            case 0x10: value=before+right+vm->cpu.carry; break;
+            case 0x18: value=before-right-vm->cpu.carry; break;
+            case 0x28: value=before-right; break;
+            case 0x20: value=before&right; break;
+            case 0x30: value=before^right; break;
+            case 0xfe: value=group?before-1:before+1; break;
+            default: value=right; break;
+            }
+            if (reverse) r[src]=(r[src]&~(UINT64_C(255)<<source_shift))|((uint64_t)value<<source_shift);
+            else if (target) *target=value;
+            else r[reg]=(r[reg]&~(UINT64_C(255)<<dest_shift))|((uint64_t)value<<dest_shift);
+            if (op!=0x88) {
+                vm->cpu.zero=value==0;
+                vm->cpu.sign=(value&128)!=0;
+                vm->cpu.parity=!__builtin_parity(value);
+                bool sub=operation==0x18||operation==0x28;
+                bool add=operation==0x00||operation==0x10;
+                unsigned rhs=right+((operation==0x10||operation==0x18)&&vm->cpu.carry);
+                if (op!=0xfe) vm->cpu.carry=sub?before<rhs:add&&before+rhs>255;
+                vm->cpu.overflow=op==0xfe?before==(group?128:127):
+                    (sub||add)&&(((before^right)^(add?128:0))&(before^value)&128)!=0;
+            }
+            continue;
+        }
+        if (op==0x3d) {
+            uint32_t immediate;
+            if (!fetch(vm,4,&immediate)) break;
+            uint64_t left=(rex&8)?r[AX]:(uint32_t)r[AX];
+            uint64_t right=(rex&8)?(uint64_t)(int64_t)(int32_t)immediate:immediate;
+            uint64_t result=left-right,signbit=(rex&8)?UINT64_C(1)<<63:UINT64_C(1)<<31;
+            vm->cpu.zero=left==right; vm->cpu.carry=left<right;
+            vm->cpu.sign=(result&signbit)!=0; vm->cpu.overflow=((left^right)&(left^result)&signbit)!=0;
+            continue;
+        }
+        if (op==0xa9) {
+            uint32_t immediate;
+            if (!fetch(vm,4,&immediate)) break;
+            uint64_t mask=(rex&8)?(uint64_t)(int64_t)(int32_t)immediate:immediate;
+            vm->cpu.zero=(r[AX]&mask)==0;
+            vm->cpu.carry=false;
+            continue;
+        }
+        if (op==0xa8) {
+            uint32_t immediate;
+            if (!fetch(vm,1,&immediate)) break;
+            vm->cpu.zero=((uint8_t)r[AX]&(uint8_t)immediate)==0;
+            vm->cpu.carry=false;
+            continue;
+        }
+        if ((op==0x80||(op<=0x3c&&(op&7)==4))) {
+            uint32_t modrm=0xc0|(op&0x38),immediate;
+            if (op==0x80&&!fetch(vm,1,&modrm)) break;
+            unsigned action=(modrm>>3)&7;
+            bool indirect=(modrm>>6)!=3;
+            uint64_t address=0;
+            if (indirect&&!operand_address(vm,modrm,rex,&address)) break;
+            if (indirect&&vm->long_mode&&(modrm>>6)==0&&(modrm&7)==5) ++address;
+            if (indirect&&fs_override) address+=vm->linux_fs_base;
+            uint8_t *destination=indirect?memory_access(vm,address,1,action!=7,NULL):NULL;
+            if (indirect&&!destination) break;
+            unsigned reg=(modrm&7)+((rex&1)?8:0), shift=0;
+            if (!rex_present&&!indirect&&reg>=4) { reg-=4; shift=8; }
+            uint8_t original=destination?*destination:(uint8_t)(r[reg]>>shift);
+            if (!fetch(vm,1,&immediate)) break;
+            uint8_t rhs=(uint8_t)immediate, value;
+            bool incoming=vm->cpu.carry;
+            vm->cpu.carry=false;
+            vm->cpu.overflow=false;
+            switch (action) {
+            case 0:
+            case 2: {
+                unsigned sum=original+rhs+(action==2&&incoming);
+                value=(uint8_t)sum;
+                vm->cpu.carry=sum>UINT8_MAX;
+                vm->cpu.overflow=((original^value)&(rhs^value)&128)!=0;
+                break;
+            }
+            case 1: value=original|rhs; break;
+            case 4: value=original&rhs; break;
+            case 6: value=original^rhs; break;
+            default: {
+                unsigned subtrahend=rhs+(action==3&&incoming);
+                value=(uint8_t)(original-subtrahend);
+                vm->cpu.carry=original<subtrahend;
+                vm->cpu.overflow=((original^rhs)&(original^value)&128)!=0;
+                break;
+            }
+            }
+            if (action!=7) {
+                if (destination) *destination=value;
+                else r[reg]=(r[reg]&~(UINT64_C(255)<<shift))|((uint64_t)value<<shift);
+            }
+            vm->cpu.zero=value==0;
+            vm->cpu.sign=(value&128)!=0;
+            continue;
+        }
+        if ((vm->windows||vm->long_mode)&&op==0x0f) {
+            uint32_t next,modrm;
+            if (!fetch(vm,1,&next)) break;
+            if (vm->windows&&next==0x05) break; /* Linux syscall ABI is ELF-only. */
+            if (vm->windows&&!vm->long_mode&&!(next>=0x80&&next<=0x9f)&&next!=0xa3&&next!=0xbe&&
+                next!=0xbf&&next!=0xb6&&next!=0xb7) break;
+            if (next==0x05) {
+                uint64_t fd_trace_nr=r[AX],fd_trace_a0=r[DI],fd_trace_a1=r[SI];
+#ifdef ORUX_TRACE_ELF
+                if (vm->elf_dynamic&&elf_trace_count<20000) {
+                    print("ELF syscall "); number((uint32_t)r[AX]);
+                    if (r[AX]==56) { print(" flags "); number((uint32_t)r[DI]); }
+                    else if (r[AX]==202) { print(" futex "); number((uint32_t)r[SI]); }
+                    else if (r[AX]==257) {
+                        const char *path=win_string(vm,r[SI],2048);
+                        print(" open "); if (path) print(path);
+                    }
+                    print(" thread "); number(vm->linux_current_thread); print("\n");
+                    ++elf_trace_count;
+                }
+#endif
+                if (vm->elf_path&&eq(vm->elf_path,"/opt/google/chrome/chrome")&&
+                    (fd_trace_nr==7||fd_trace_nr==56||fd_trace_nr==57||fd_trace_nr==202||
+                     fd_trace_nr==232||fd_trace_nr==271||fd_trace_nr==281||fd_trace_nr==435||
+                     fd_trace_nr==441)&&chrome_syscall_trace<96) {
+                    print("Chrome syscall nr="); number((uint32_t)fd_trace_nr);
+                    print(" a0="); print_guest_address(fd_trace_a0);
+                    print(" a1="); print_guest_address(fd_trace_a1);
+                    print(" a2="); print_guest_address(r[DX]);
+                    print(" tid="); number(vm->cpu.tid); print("\n");
+                    ++chrome_syscall_trace;
+                }
+                if (r[AX]==60||r[AX]==231) {
+                    if (r[AX]==60&&vm->linux_thread_count>1&&vm->linux_current_thread!=0) {
+                        elf_thread_exit(vm);
+                        if (!elf_thread_schedule(vm)) {
+                            print("ELF: no runnable thread after exit\n");
+                            return false;
+                        }
+                        continue;
+                    } else {
+                        if (vm->elf_child_process) vm->cpu.exit_code=(uint32_t)r[DI];
+                        else status(vm,(uint32_t)r[DI]);
+                        return true;
+                    }
+                }
+                /* Chrome uses pkey_mprotect with protection key zero. */
+                if (r[AX]==330) r[AX]=10;
+                unsigned sid=r[DI]>=3&&r[DI]<ELF_FD_LIMIT&&vm->linux_files[r[DI]-3].open?
+                    vm->linux_files[r[DI]-3].socket:0;
+                if (sid&&elf_sockets[sid-1].netlink&&(r[AX]==42||r[AX]==44||r[AX]==45||
+                    r[AX]==46||r[AX]==47||r[AX]==48||r[AX]==49||r[AX]==51||r[AX]==52||
+                    r[AX]==54||r[AX]==55)) {
+                    r[AX]=(uint64_t)(int64_t)elf_netlink_call(vm,&elf_sockets[sid-1],r);
+                } else if (sid&&elf_sockets[sid-1].network&&(r[AX]==19||r[AX]==20)) {
+                    r[AX]=(uint64_t)(int64_t)inet_vector(vm,&elf_sockets[sid-1].endpoint,r);
+                } else if (sid&&elf_sockets[sid-1].network&&(r[AX]==299||r[AX]==307)) {
+                    r[AX]=(uint64_t)(int64_t)inet_mmsg_call(vm,&elf_sockets[sid-1].endpoint,r,r[AX]==307);
+                } else if (sid&&elf_sockets[sid-1].network&&(r[AX]<=1||r[AX]==42||
+                    (r[AX]>=44&&r[AX]<=47)||r[AX]==51||r[AX]==52||r[AX]==54||r[AX]==55)) {
+                    r[AX]=(int64_t)inet_call(vm,&elf_sockets[sid-1].endpoint,r);
+                } else if ((r[AX]>=253&&r[AX]<=255)||r[AX]==294) {
+                    r[AX]=(uint64_t)(int64_t)elf_inotify(vm,r);
+                } else if (r[AX]==46||r[AX]==47) {
+                    r[AX]=(int64_t)elf_message(vm,r[DI],r[SI],r[DX],r[AX]==46);
+                } else if (r[AX]==41||r[AX]==42||r[AX]==43||(r[AX]>=49&&r[AX]<=52)||r[AX]==288) {
+                    r[AX]=(uint64_t)(int64_t)elf_unix_socket(vm,r);
+                } else if (r[AX]==290&&vm->elf_dynamic) {
+                    unsigned fd=0,id=0;
+                    while (fd<ELF_FD_SLOTS&&vm->linux_files[fd].open) ++fd;
+                    while (id<ELF_FD_SLOTS&&elf_sockets[id].references) ++id;
+                    if (r[SI]&~UINT64_C(0x80801)) r[AX]=(uint64_t)(int64_t)-22;
+                    else if (fd==ELF_FD_SLOTS||id==ELF_FD_SLOTS) r[AX]=(uint64_t)(int64_t)-24;
+                    else {
+                        memset(&vm->linux_files[fd],0,sizeof(vm->linux_files[fd]));
+                        vm->linux_files[fd].open=true;
+                        vm->linux_files[fd].socket=id+1;
+                        vm->linux_files[fd].descriptor_flags=(r[SI]&0x80000)!=0;
+                        elf_sockets[id]=(struct elf_socket){.references=1,.event=true,
+                            .semaphore=r[SI]&1,.counter=(uint32_t)r[DI],.flags=2|(r[SI]&0x800)};
+                        r[AX]=fd+3;
+                    }
+                } else if (r[AX]==53&&vm->elf_dynamic) {
+                    uint64_t type=r[SI]&~UINT64_C(0x80800);
+                    uint8_t *out=memory(vm,r[10],8);
+                    if (r[DI]!=1) r[AX]=(uint64_t)(int64_t)-97;
+                    else if (type!=1&&type!=5) r[AX]=(uint64_t)(int64_t)-94;
+                    else if (r[DX]) r[AX]=(uint64_t)(int64_t)-93;
+                    else if (!out) r[AX]=(uint64_t)(int64_t)-14;
+                    else {
+                        unsigned fds[2],ids[2],fd_count=0,id_count=0;
+                        for (unsigned i=0;i<ELF_FD_SLOTS&&(fd_count<2||id_count<2);++i) {
+                            if (fd_count<2&&!vm->linux_files[i].open) fds[fd_count++]=i;
+                            if (id_count<2&&!elf_sockets[i].references) ids[id_count++]=i;
+                        }
+                        if (fd_count<2||id_count<2) r[AX]=(uint64_t)(int64_t)-24;
+                        else {
+                            for (unsigned i=0;i<2;++i) {
+                                unsigned fd=fds[i],id=ids[i];
+                                memset(&vm->linux_files[fd],0,sizeof(vm->linux_files[fd]));
+                                vm->linux_files[fd].open=true;
+                                vm->linux_files[fd].descriptor_flags=(r[SI]&0x80000)!=0;
+                                vm->linux_files[fd].socket=id+1;
+                                elf_sockets[id]=(struct elf_socket){
+                                    .flags=2|(r[SI]&0x800),.references=1,
+                                    .packet=type==5,.peer=ids[1-i]+1
+                                };
+                                put_u32(out+4*i,fd+3);
+                            }
+                            r[AX]=0;
+                        }
+                    }
+                } else if ((r[AX]==56||r[AX]==57)&&vm->elf_space) {
+                    if (r[AX]==56&&r[SI]&&(r[DI]&UINT64_C(0x10000)))
+                        r[AX]=elf_clone_thread(vm,r[DI],r[SI],r[DX],r[10],r[8]);
+                    else if (r[AX]==56&&r[SI]) r[AX]=(uint64_t)(int64_t)-38;
+                    else {
+                        uint64_t flags=r[AX]==57?17:r[DI];
+                        r[AX]=(uint64_t)(int64_t)elf_fork(vm,flags,r[10],0);
+                    }
+                } else if (r[AX]==61&&vm->elf_space) {
+                    int64_t pid=(int64_t)r[DI];
+                    uint8_t *result=r[SI]?memory(vm,r[SI],4):NULL;
+                    if (r[DX]&~UINT64_C(1)||r[10]) r[AX]=(uint64_t)(int64_t)-38;
+                    else {
+                        struct render_slot *found=NULL;
+                        for (unsigned k=0;!vm->elf_child_process&&k<RENDER_SLOTS;k++) {
+                            struct render_slot *slot=&render_slots[k];
+                            if (slot->pid&&(pid==-1||pid==slot->pid)) {
+                                found=slot;
+                                if (!slot->active) break;
+                            }
+                        }
+                        if (!found) r[AX]=(uint64_t)(int64_t)-10;
+                        else if (found->active) {
+                            if (r[DX]&1) r[AX]=0;
+                            else vm->cpu.ip-=2;
+                        } else if (r[SI]&&!result) r[AX]=(uint64_t)(int64_t)-14;
+                        else {
+                            if (result) put_u32(result,found->status);
+                            r[AX]=found->pid;
+                            found->pid=0;
+                        }
+                    }
+                } else if ((r[AX]==33||r[AX]==292)&&r[SI]<3&&elf_stdio(vm,r[DI])==4) {
+                    if (r[AX]==292&&(r[DI]==r[SI]||(r[DX]&~UINT64_C(0x80000)))) r[AX]=(int64_t)-22;
+                    else {
+                        vm->null_stdio|=1u<<r[SI];
+                        vm->elf_closed_stdio&=~(1u<<r[SI]);
+                        r[AX]=r[SI];
+                    }
+                } else if (r[AX]==33||r[AX]==292) {
+                    uint64_t from=r[DI],to=r[SI];
+                    if (r[AX]==292&&(from==to||(r[DX]&~UINT64_C(0x80000)))) r[AX]=(int64_t)-22;
+                    else if (to>=ELF_FD_LIMIT||from>=ELF_FD_LIMIT||
+                             (from<3?!elf_stdio(vm,from):!vm->linux_files[from-3].open)) r[AX]=(int64_t)-9;
+                    else if (from==to) r[AX]=to;
+                    else if (to<3) r[AX]=(int64_t)-95;
+                    else {
+                        struct elf_file copy=from<3?(struct elf_file){.open=true,.stdio=elf_stdio(vm,from)}:vm->linux_files[from-3];
+                        struct elf_file *dest=&vm->linux_files[to-3];
+                        bool source_epoll=from>=3&&vm->elf_space&&vm->elf_space->epoll[from-3];
+                        if (copy.socket) ++elf_sockets[copy.socket-1].references;
+                        if (copy.temporary) ++elf_tmp_files[copy.temp_slot-1].refs;
+                        if (dest->open&&dest->socket) elf_socket_close(dest->socket);
+                        if (dest->open&&dest->temporary) elf_tmp_release(dest->temp_slot);
+                        copy.descriptor_flags=r[AX]==292&&r[DX]!=0;
+                        *dest=copy;
+                        if (vm->elf_space) {
+                            vm->elf_space->epoll[to-3]=source_epoll;
+                            if (source_epoll) memcpy(vm->elf_space->watches[to-3],
+                                vm->elf_space->watches[from-3],sizeof(vm->elf_space->watches[to-3]));
+                            else memset(vm->elf_space->watches[to-3],0,
+                                        sizeof(vm->elf_space->watches[to-3]));
+                        }
+                        r[AX]=to;
+                    }
+                } else if (r[AX]==32) {
+                    r[AX]=(uint64_t)(int64_t)elf_dup(vm,r[DI],0,false);
+                } else if (r[AX]==48) {
+                    uint64_t fd=r[DI];
+                    if (r[SI]>2) r[AX]=(uint64_t)(int64_t)-22;
+                    else if (fd<3||fd>=ELF_FD_LIMIT||!vm->linux_files[fd-3].open||!vm->linux_files[fd-3].socket)
+                        r[AX]=(uint64_t)(int64_t)-88;
+                    else r[AX]=0;
+                } else if (r[AX]==73) { /* flock */
+                    uint64_t fd=r[DI],operation=r[SI];
+                    if (fd<3||fd>=ELF_FD_LIMIT||!vm->linux_files[fd-3].open) r[AX]=(uint64_t)(int64_t)-9;
+                    else if (operation&~UINT64_C(15)) r[AX]=(uint64_t)(int64_t)-22;
+                    else r[AX]=0; /* The guest runs one Chrome instance in this image. */
+                } else if (r[AX]==54||r[AX]==55) {
+                    uint64_t fd=r[DI];
+                    unsigned id=fd>=3&&fd<ELF_FD_LIMIT&&vm->linux_files[fd-3].open?vm->linux_files[fd-3].socket:0;
+                    if (!id) r[AX]=(uint64_t)(int64_t)-88;
+                    else if (r[SI]!=1||r[DX]!=16) r[AX]=(uint64_t)(int64_t)-92;
+                    else if (r[AX]==54) {
+                        const uint8_t *value=read_memory(vm,r[10],4);
+                        if (r[8]<4) r[AX]=(uint64_t)(int64_t)-22;
+                        else if (!value) r[AX]=(uint64_t)(int64_t)-14;
+                        else {
+                            elf_sockets[id-1].pass_credentials=le32(value)!=0;
+                            r[AX]=0;
+                        }
+                    } else {
+                        uint8_t *length=memory(vm,r[8],4);
+                        if (!length) r[AX]=(uint64_t)(int64_t)-14;
+                        else {
+                            unsigned size=le32(length);
+                            if (size>4) size=4;
+                            uint8_t *value=size?memory(vm,r[10],size):NULL;
+                            if (size&&!value) r[AX]=(uint64_t)(int64_t)-14;
+                            else {
+                                uint8_t enabled[4]={elf_sockets[id-1].pass_credentials,0,0,0};
+                                if (size) memcpy(value,enabled,size);
+                                put_u32(length,size);
+                                r[AX]=0;
+                            }
+                        }
+                    }
+                } else if (r[AX]==74||r[AX]==75) {
+                    uint64_t fd=r[DI];
+                    if (fd<3||fd>=ELF_FD_LIMIT||!vm->linux_files[fd-3].open) r[AX]=(uint64_t)(int64_t)-9;
+                    else if (vm->linux_files[fd-3].socket) r[AX]=(uint64_t)(int64_t)-22;
+                    else r[AX]=0; /* tmpfs writes are synchronous in memory */
+                } else if ((r[AX]==44||r[AX]==45)&&(r[DI]<3||r[DI]>=ELF_FD_LIMIT||
+                           !vm->linux_files[r[DI]-3].open||!vm->linux_files[r[DI]-3].socket)) {
+                    r[AX]=(int64_t)-88;
+                } else if (r[AX]==1||r[AX]==18||(r[AX]==44&&!r[8])) {
+                    bool positioned=r[AX]==18;
+                    const uint8_t *bytes=read_memory(vm,r[SI],r[DX]);
+                    uint64_t fd=r[DI];
+                    if (elf_stdio(vm,fd)==4) r[AX]=fd>=3&&!(vm->linux_files[fd-3].open_flags&3)?(uint64_t)-9:r[DX];
+                    else if (positioned&&(fd<3||fd>=ELF_FD_LIMIT||!vm->linux_files[fd-3].open||
+                                     !vm->linux_files[fd-3].temporary)) r[AX]=(uint64_t)(int64_t)-9;
+                    else if (positioned&&(int64_t)r[10]<0) r[AX]=(uint64_t)(int64_t)-22;
+                    else if (fd>=3&&fd<ELF_FD_LIMIT&&vm->linux_files[fd-3].open&&vm->linux_files[fd-3].socket) {
+                        struct elf_socket *socket=&elf_sockets[vm->linux_files[fd-3].socket-1];
+                        if (socket->event) {
+                            uint64_t value=bytes&&r[DX]>=8?read_pointer(bytes,8):0;
+                            if (r[DX]<8||value==UINT64_MAX) r[AX]=(uint64_t)(int64_t)-22;
+                            else if (!bytes) r[AX]=(uint64_t)(int64_t)-14;
+                            else if (value>=UINT64_MAX-socket->counter) r[AX]=(uint64_t)(int64_t)-11;
+                            else { socket->counter+=value; r[AX]=8; }
+                        } else if (!r[DX]) r[AX]=0;
+                        else if (!bytes) r[AX]=(uint64_t)(int64_t)-14;
+                        else if (!socket->peer) r[AX]=(uint64_t)(int64_t)-32;
+                        else {
+                            struct elf_socket *peer=&elf_sockets[socket->peer-1];
+                            size_t room=sizeof(peer->data)-peer->length;
+                            if (peer->packet&&r[DX]>sizeof(peer->data)-4) r[AX]=(uint64_t)(int64_t)-90;
+                            else if (!room||(peer->packet&&room<r[DX]+4)) r[AX]=(uint64_t)(int64_t)-11;
+                            else {
+                                size_t count=r[DX]<room?(size_t)r[DX]:room;
+                                if (peer->packet) {
+                                    put_u32(peer->data+peer->length,(uint32_t)count);
+                                    peer->length+=4;
+                                }
+                                memcpy(peer->data+peer->length,bytes,count);
+                                peer->length+=(unsigned)count;
+                                r[AX]=count;
+                            }
+                        }
+                    } else if (fd>=3&&fd<ELF_FD_LIMIT&&vm->linux_files[fd-3].open&&vm->linux_files[fd-3].temporary) {
+                        if (vm->linux_files[fd-3].readonly) r[AX]=(uint64_t)(int64_t)-9;
+                        else if (!bytes&&r[DX]) r[AX]=(uint64_t)(int64_t)-14;
+                        else {
+                            struct elf_tmp_file *tmp=&elf_tmp_files[vm->linux_files[fd-3].temp_slot-1];
+                            uint64_t start=positioned?r[10]:vm->linux_files[fd-3].offset;
+                            if (vm->linux_files[fd-3].open_flags&0x400u) start=tmp->length;
+                            if (!r[DX]) { r[AX]=0; continue; }
+                            uint64_t end=start+r[DX];
+                            if (end<r[DX]||!elf_tmp_reserve(vm,tmp,end,false)) r[AX]=(uint64_t)(int64_t)-28;
+                            else {
+                                if (start>tmp->length) memset(tmp->data+tmp->length,0,start-tmp->length);
+                                memmove(tmp->data+start,bytes,(size_t)r[DX]);
+                                if (!positioned) vm->linux_files[fd-3].offset=end;
+                                if (tmp->length<end) tmp->length=(size_t)end;
+                                elf_notify(tmp->path,2);
+                                vm->linux_files[fd-3].node.length=tmp->length;
+                                r[AX]=r[DX];
+                            }
+                        }
+                    } else if (elf_stdio(vm,fd)<2) r[AX]=(uint64_t)(int64_t)-9;
+                    else if (!bytes&&r[DX]) r[AX]=(uint64_t)(int64_t)-14;
+                    else {
+                        if (r[DX]) printn(bytes,r[DX]);
+                        r[AX]=r[DX];
+                    }
+                } else if (r[AX]==83||r[AX]==258) {
+                    bool at=r[AX]==258;
+                    const char *path=win_string(vm,r[at?SI:DI],GUEST_PATH_MAX);
+                    char absolute[GUEST_PATH_MAX];
+                    int64_t result;
+                    if (!path) result=-14;
+                    else if (!elf_resolve_at_path(vm,at?r[DI]:UINT64_MAX-99,path,absolute)) result=-2;
+                    else result=elf_mkdir_path(absolute);
+                    if (!result) {
+                        struct exfat_node dir;
+                        if (disk_system_stat(absolute,&dir)&&dir.directory) {
+                            for (unsigned i=0;i<ELF_TMP_FILES;i++) {
+                                if (elf_dir_modes[i].cluster&&elf_dir_modes[i].cluster!=dir.cluster) continue;
+                                elf_dir_modes[i].cluster=dir.cluster;
+                                elf_dir_modes[i].mode=r[at?DX:SI]&0755;
+                                break;
+                            }
+                        }
+                    }
+                    r[AX]=(uint64_t)result;
+                } else if (r[AX]==8) {
+                    uint64_t fd=r[DI];
+                    if (fd<3||fd>=ELF_FD_LIMIT||!vm->linux_files[fd-3].open) r[AX]=(uint64_t)(int64_t)-9;
+                    else if (vm->linux_files[fd-3].socket) r[AX]=(uint64_t)(int64_t)-29;
+                    else {
+                        uint64_t length=vm->linux_files[fd-3].proc_memory?vm->elf_map_limit:
+                            vm->linux_files[fd-3].temporary?
+                            elf_tmp_files[vm->linux_files[fd-3].temp_slot-1].length:
+                            vm->linux_files[fd-3].node.length;
+                        uint64_t base=r[DX]==0?0:r[DX]==1?vm->linux_files[fd-3].offset:
+                            r[DX]==2?length:UINT64_MAX;
+                        int64_t delta=(int64_t)r[SI];
+                        if (base==UINT64_MAX) r[AX]=(uint64_t)(int64_t)-22;
+                        else if (delta<0&&(uint64_t)(-(delta+1))+1>base) r[AX]=(uint64_t)(int64_t)-22;
+                        else if (delta>0&&base>INT64_MAX-(uint64_t)delta) r[AX]=(uint64_t)(int64_t)-22;
+                        else {
+                            uint64_t offset=delta<0?base-((uint64_t)(-(delta+1))+1):base+(uint64_t)delta;
+                            vm->linux_files[fd-3].offset=offset;
+                            r[AX]=offset;
+                        }
+                    }
+                } else if (r[AX]==2||r[AX]==85||r[AX]==257) {
+                    bool relative=r[AX]==257;
+                    const char *path=win_string(vm,r[relative?SI:DI],4096);
+                    char resolved[GUEST_PATH_MAX];
+                    if (relative&&path&&*path&&*path!='/') {
+                        if (!elf_resolve_at_path(vm,r[DI],path,resolved)) {
+                            print("Chrome openat relative fail fd "); number((uint32_t)r[DI]);
+                            print(" path "); print(path); print("\n");
+                            path=NULL;
+                        } else path=resolved;
+                    }
+                    uint32_t flags=r[AX]==85?0x241u:(uint32_t)r[relative?DX:SI];
+                    struct exfat_node node;
+                    const char proc_fd[]="/proc/self/fd/";
+                    if (path&&eq(path,"/proc/self/maps")) {
+                        int temp=(flags&3)?0:elf_proc_maps(vm);
+                        unsigned slot=0;
+                        while (slot<ELF_FD_SLOTS&&vm->linux_files[slot].open) ++slot;
+                        if ((flags&3)||!temp) r[AX]=(uint64_t)(int64_t)-13;
+                        else if (slot==ELF_FD_SLOTS) r[AX]=(uint64_t)(int64_t)-24;
+                        else {
+                            struct elf_tmp_file *file=&elf_tmp_files[temp-1];
+                            ++file->refs;
+                            vm->linux_files[slot]=(struct elf_file){.open=true,.readonly=true,
+                                .temporary=true,.temp_slot=(unsigned)temp,.open_flags=flags,
+                                .descriptor_flags=(flags&0x80000u)!=0};
+                            vm->linux_files[slot].node.length=file->length;
+                            r[AX]=slot+3;
+                        }
+                    } else if (path&&eq(path,"/proc/self/mem")) {
+                        unsigned slot=0;
+                        while (slot<ELF_FD_SLOTS&&vm->linux_files[slot].open) ++slot;
+                        if ((flags&3)||!vm->elf_space) r[AX]=(uint64_t)(int64_t)-13;
+                        else if (slot==ELF_FD_SLOTS) r[AX]=(uint64_t)(int64_t)-24;
+                        else {
+                            vm->linux_files[slot]=(struct elf_file){.open=true,.readonly=true,
+                                .proc_memory=true,.open_flags=flags,
+                                .descriptor_flags=(flags&0x80000u)!=0};
+                            vm->linux_files[slot].node.length=vm->elf_map_limit;
+                            r[AX]=slot+3;
+                        }
+                    } else if (path&&eq(path,"/dev/null")) {
+                        unsigned slot=0;
+                        while (slot<ELF_FD_SLOTS&&vm->linux_files[slot].open) ++slot;
+                        if ((flags&0x10000u)) r[AX]=(int64_t)-20;
+                        else if ((flags&0xc0u)==0xc0u) r[AX]=(int64_t)-17;
+                        else if (slot==ELF_FD_SLOTS) r[AX]=(int64_t)-24;
+                        else {
+                            vm->linux_files[slot]=(struct elf_file){.open=true,.stdio=4,
+                                .open_flags=flags,.descriptor_flags=(flags&0x80000)!=0};
+                            r[AX]=slot+3;
+                        }
+                    } else if (path&&strlen(path)>=sizeof(proc_fd)&&!memcmp(path,proc_fd,sizeof(proc_fd)-1)) {
+                        unsigned fd=0;
+                        const char *digit=path+sizeof(proc_fd)-1;
+                        while (*digit>='0'&&*digit<='9'&&fd<ELF_FD_LIMIT)
+                            fd=fd*10+(unsigned)(*digit++-'0');
+                        if (*digit||fd<3||fd>=ELF_FD_LIMIT||!vm->linux_files[fd-3].open||
+                            !vm->linux_files[fd-3].memfd) r[AX]=(uint64_t)(int64_t)-2;
+                        else if (flags&~0x80000u) r[AX]=(uint64_t)(int64_t)-13;
+                        else if ((vm->linux_files[fd-3].seals&7)!=7) r[AX]=(uint64_t)(int64_t)-95;
+                        else {
+                            unsigned slot=0;
+                            while (slot<ELF_FD_SLOTS&&vm->linux_files[slot].open) ++slot;
+                            if (slot==ELF_FD_SLOTS) r[AX]=(uint64_t)(int64_t)-24;
+                            else {
+                                vm->linux_files[slot]=vm->linux_files[fd-3];
+                                vm->linux_files[slot].offset=0;
+                                vm->linux_files[slot].descriptor_flags=(flags&0x80000)!=0;
+                                vm->linux_files[slot].readonly=true;
+                                vm->linux_files[slot].open_flags=0;
+                                r[AX]=slot+3;
+                            }
+                        }
+                    } else if (path&&strlen(path)>=5&&!memcmp(path,"/tmp/",5)&&
+                               ((flags&0x10000u)||(disk_system_stat(path,&node)&&node.directory))) {
+                        if (!disk_system_stat(path,&node)) r[AX]=(uint64_t)(int64_t)-2;
+                        else if (!node.directory) r[AX]=(uint64_t)(int64_t)-20;
+                        else {
+                            unsigned fd=0;
+                            while (fd<ELF_FD_SLOTS&&vm->linux_files[fd].open) ++fd;
+                            if (fd==ELF_FD_SLOTS) r[AX]=(uint64_t)(int64_t)-24;
+                            else {
+                                vm->linux_files[fd]=(struct elf_file){.node=node,.open=true,.readonly=true,
+                                    .open_flags=flags,.descriptor_flags=(flags&0x80000)!=0};
+                                strcopy(vm->linux_files[fd].path,path,sizeof(vm->linux_files[fd].path));
+                                r[AX]=fd+3;
+                            }
+                        }
+                    } else if (path&&(!(flags&0x10000u)||elf_tmp_find(path,false))&&((strlen(path)>=5&&!memcmp(path,"/tmp/",5))||
+                               eq(path,"/etc/passwd")||eq(path,"/etc/group")||
+                               (strlen(path)==sizeof(watch_limit_path)-1&&!memcmp(path,watch_limit_path,sizeof(watch_limit_path))))) {
+                        int temp=elf_tmp_find(path,false);
+                        bool existed=temp!=0;
+                        if (path[1]!='t'&&(flags&0x243u)) r[AX]=(uint64_t)(int64_t)-30;
+                        else if (flags&0x10000u) r[AX]=(uint64_t)(int64_t)-20;
+                        else if (existed&&(flags&0xc0u)==0xc0u) r[AX]=(uint64_t)(int64_t)-17;
+                        else if (temp&&elf_tmp_files[temp-1].symlink) r[AX]=(uint64_t)(int64_t)-40;
+                        else if (!existed&&!(flags&0x40u)) r[AX]=(uint64_t)(int64_t)-2;
+                        else if (!temp&&!(temp=elf_tmp_find(path,true))) r[AX]=(uint64_t)(int64_t)(strlen(path)>=ELF_TMP_PATH?-36:-24);
+                        else {
+                            unsigned fd=0;
+                            while (fd<ELF_FD_SLOTS&&vm->linux_files[fd].open) ++fd;
+                            if (fd==ELF_FD_SLOTS) r[AX]=(uint64_t)(int64_t)-24;
+                            else {
+                                struct elf_tmp_file *tmp=&elf_tmp_files[temp-1];
+                                ++tmp->refs;
+                                if ((flags&0x200u)&&(flags&3)) tmp->length=0;
+                                if (!existed) elf_notify(path,0x100);
+                                memset(&vm->linux_files[fd],0,sizeof(vm->linux_files[fd]));
+                                vm->linux_files[fd].open=true;
+                                vm->linux_files[fd].temporary=true;
+                                vm->linux_files[fd].temp_slot=(unsigned)temp;
+                                vm->linux_files[fd].node.length=tmp->length;
+                                vm->linux_files[fd].offset=(flags&0x400u)?tmp->length:0;
+                                vm->linux_files[fd].readonly=(flags&3)==0;
+                                vm->linux_files[fd].open_flags=flags;
+                                vm->linux_files[fd].descriptor_flags=(flags&0x80000)!=0;
+                                r[AX]=fd+3;
+                            }
+                        }
+                    } else if (!path||*path!='/') r[AX]=(uint64_t)(int64_t)-2;
+                    else if ((flags&3)!=0) r[AX]=(uint64_t)(int64_t)-13;
+                    else if (!disk_system_stat(path,&node)) r[AX]=(uint64_t)(int64_t)-2;
+                    else if ((flags&0x10000u)&&!node.directory) r[AX]=(uint64_t)(int64_t)-20;
+                    else {
+                        unsigned fd=0;
+                        while (fd<ELF_FD_SLOTS&&vm->linux_files[fd].open) ++fd;
+                        if (fd==ELF_FD_SLOTS) r[AX]=(uint64_t)(int64_t)-24;
+                        else {
+                            memset(&vm->linux_files[fd],0,sizeof(vm->linux_files[fd]));
+                            vm->linux_files[fd].node=node;
+                            vm->linux_files[fd].open_flags=flags;
+                            vm->linux_files[fd].readonly=true;
+                            vm->linux_files[fd].offset=0;
+                            vm->linux_files[fd].open=true;
+                            vm->linux_files[fd].memfd=false;
+                            vm->linux_files[fd].socket=0;
+                            vm->linux_files[fd].stdio=0;
+                            vm->linux_files[fd].descriptor_flags=(flags&0x80000)!=0;
+                            if (node.directory) strcopy(vm->linux_files[fd].path,path,sizeof(vm->linux_files[fd].path));
+                            r[AX]=fd+3;
+                        }
+                    }
+                } else if (r[AX]==217) {
+                    uint64_t fd=r[DI];
+                    if (fd<3||fd>=ELF_FD_LIMIT||!vm->linux_files[fd-3].open) r[AX]=(uint64_t)(int64_t)-9;
+                    else if (!vm->linux_files[fd-3].node.directory) r[AX]=(uint64_t)(int64_t)-20;
+                    else {
+                        uint64_t *offset=&vm->linux_files[fd-3].offset;
+                        uint64_t used=0;
+                        for (;;) {
+                            struct exfat_node child;
+                            char name[64];
+                            uint64_t cursor=*offset;
+                            if (!exfat_entry(&vm->linux_files[fd-3].node,&cursor,&child,name)) break;
+                            size_t len=strlen(name)+1,record=(19+len+7)&~7u;
+                            if (record>r[DX]-used) {
+                                if (!used) used=(uint64_t)(int64_t)-22;
+                                break;
+                            }
+                            uint8_t *out=memory(vm,r[SI]+used,record);
+                            if (!out) {
+                                if (!used) used=(uint64_t)(int64_t)-14;
+                                break;
+                            }
+                            memset(out,0,record);
+                            put_pointer(out,child.cluster?child.cluster:cursor,8);
+                            put_pointer(out+8,cursor,8);
+                            put_pointer(out+16,record,2);
+                            out[18]=child.directory?4:8;
+                            memcpy(out+19,name,len);
+                            *offset=cursor;
+                            used+=record;
+                        }
+                        r[AX]=used;
+                    }
+                } else if (r[AX]==3) {
+                    uint64_t fd=r[DI];
+                    if (fd<3&&elf_stdio(vm,fd)) {
+                        vm->null_stdio&=~(1u<<fd);
+                        vm->elf_closed_stdio|=1u<<fd;
+                        r[AX]=0;
+                    } else if (fd<3||fd>=ELF_FD_LIMIT||!vm->linux_files[fd-3].open) {
+                        /* Match Linux close(2): invalid descriptors return EBADF.
+                           Reporting success here trips Chromium's descriptor
+                           ownership checks in forked renderer processes. */
+                        r[AX]=(uint64_t)(int64_t)-9;
+                    }
+                    else {
+                        if (vm->linux_files[fd-3].socket) elf_socket_close(vm->linux_files[fd-3].socket);
+                        if (vm->linux_files[fd-3].temporary) {
+                            unsigned slot=vm->linux_files[fd-3].temp_slot;
+                            struct elf_tmp_file *tmp=&elf_tmp_files[slot-1];
+                            if (!vm->linux_files[fd-3].readonly&&elf_ozone_frame(vm,tmp))
+                                print("Ozone frame ready\n");
+                            elf_tmp_release(slot);
+                        }
+                        vm->linux_files[fd-3].open=false;
+                        if (vm->elf_space) {
+                            vm->elf_space->epoll[fd-3]=false;
+                            for (unsigned i=0;i<ELF_FD_SLOTS;i++) vm->elf_space->watches[i][fd].active=false;
+                        }
+                        r[AX]=0;
+                    }
+                } else if (r[AX]==0||r[AX]==17||(r[AX]==45&&!r[8]&&!(r[10]&2))) {
+                    uint64_t fd=r[DI],requested=r[DX],offset=r[AX]==17?r[10]:0;
+                    unsigned stream=elf_stdio(vm,fd);
+                    if (stream==4) r[AX]=fd>=3&&(vm->linux_files[fd-3].open_flags&3)==1?(int64_t)-9:0;
+                    else if (stream) r[AX]=stream!=1?(uint64_t)(int64_t)-9:
+                        r[AX]==17?(uint64_t)(int64_t)-29:0;
+                    else if (fd<3||fd>=ELF_FD_LIMIT||!vm->linux_files[fd-3].open) r[AX]=(uint64_t)(int64_t)-9;
+                    else if (vm->linux_files[fd-3].socket) {
+                        struct elf_socket *socket=&elf_sockets[vm->linux_files[fd-3].socket-1];
+                        if (r[AX]==17) r[AX]=(uint64_t)(int64_t)-29;
+                        else if (!(socket->flags&0x800)&&vm->linux_thread_count>1&&
+                                 ((socket->event&&requested>=8&&!socket->counter)||
+                                  (!socket->event&&requested&&!socket->length&&(socket->peer||socket->notify)))) {
+                            /* Retry the read after other guest threads can run. */
+                            vm->cpu.ip=vm->instruction_start;
+                        }
+                        else if (socket->event) {
+                            uint8_t *out=memory(vm,r[SI],8);
+                            if (requested<8) r[AX]=(uint64_t)(int64_t)-22;
+                            else if (!socket->counter) r[AX]=(uint64_t)(int64_t)-11;
+                            else if (!out) r[AX]=(uint64_t)(int64_t)-14;
+                            else {
+                                uint64_t value=socket->semaphore?1:socket->counter;
+                                put_pointer(out,value,8);
+                                socket->counter-=value;
+                                r[AX]=8;
+                            }
+                        } else if (!requested) r[AX]=0;
+                        else if (!socket->length) r[AX]=(socket->peer||socket->notify)?(uint64_t)(int64_t)-11:0;
+                        else if (socket->notify&&requested<16+le32(socket->data+12)) r[AX]=(uint64_t)(int64_t)-22;
+                        else {
+                            unsigned header=socket->packet?4:0;
+                            unsigned pending=header?le32(socket->data):socket->length;
+                            unsigned count=requested<pending?(unsigned)requested:pending;
+                            if (socket->notify) {
+                                unsigned complete=0;
+                                while (complete+16<=count) {
+                                    unsigned size=16+le32(socket->data+complete+12);
+                                    if (size>count-complete) break;
+                                    complete+=size;
+                                }
+                                count=complete;
+                            }
+                            uint8_t *out=memory(vm,r[SI],count);
+                            if (!out) r[AX]=(uint64_t)(int64_t)-14;
+                            else {
+                                memcpy(out,socket->data+header,count);
+                                unsigned consumed=header?header+pending:count;
+                                socket->length-=consumed;
+                                memmove(socket->data,socket->data+consumed,socket->length);
+                                r[AX]=count;
+                            }
+                        }
+                    } else if (vm->linux_files[fd-3].proc_memory) {
+                        if (r[AX]==0) offset=vm->linux_files[fd-3].offset;
+                        uint64_t count=requested;
+                        uint8_t *out=count?memory(vm,r[SI],(size_t)count):NULL;
+                        const uint8_t *source=count?read_memory(vm,offset,(size_t)count):NULL;
+                        if (!count) r[AX]=0;
+                        else if (!out) r[AX]=(uint64_t)(int64_t)-14;
+                        else if (!source) r[AX]=(uint64_t)(int64_t)-5;
+                        else {
+                            memmove(out,source,(size_t)count);
+                            if (r[AX]==0) vm->linux_files[fd-3].offset=offset+count;
+                            r[AX]=count;
+                        }
+                    } else if (vm->linux_files[fd-3].temporary) {
+                        struct elf_tmp_file *tmp=&elf_tmp_files[vm->linux_files[fd-3].temp_slot-1];
+                        uint64_t available=offset<tmp->length?tmp->length-offset:0;
+                        uint64_t count=requested<available?requested:available;
+                        uint8_t *out=count?memory(vm,r[SI],(size_t)count):NULL;
+                        if (count&&!out) r[AX]=(uint64_t)(int64_t)-14;
+                        else {
+                            if (count) memcpy(out,tmp->data+(size_t)offset,(size_t)count);
+                            if (r[AX]==0) vm->linux_files[fd-3].offset=offset+count;
+                            r[AX]=count;
+                        }
+                    }
+                    else {
+                        struct exfat_node *node=&vm->linux_files[fd-3].node;
+                        if (r[AX]==0) offset=vm->linux_files[fd-3].offset;
+                        uint64_t left=offset<node->length?node->length-offset:0;
+                        if (requested>left) requested=left;
+                        uint8_t *out=requested?memory(vm,r[SI],requested):NULL;
+                        if (!requested) r[AX]=0;
+                        else if (!out||(!vm->linux_files[fd-3].memfd&&!exfat_read(node,offset,out,requested))) {
+                            print(out?"ELF disk read failed ":"ELF read invalid destination ");
+                            print_guest_address(r[SI]); print(" ");
+                            print_guest_address(requested); print(" ");
+                            number(node->cluster); print("\n");
+                            r[AX]=(uint64_t)(int64_t)(out?-5:-14);
+                        }
+                        else {
+                            if (vm->linux_files[fd-3].memfd)
+                                memmove(out,vm->linux_files[fd-3].mem_data+(size_t)offset,(size_t)requested);
+                            if (r[AX]==0) vm->linux_files[fd-3].offset=offset+requested;
+                            r[AX]=requested;
+                        }
+                    }
+                } else if (r[AX]==4||r[AX]==5||r[AX]==6||r[AX]==262) {
+                    bool at=r[AX]==262, path_based=r[AX]!=5;
+                    bool symlink=false;
+                    struct exfat_node temporary;
+                    const struct exfat_node *node=NULL;
+                    uint64_t output_address=r[at?DX:SI];
+                    if (path_based) {
+                        const char *path=win_string(vm,r[at?SI:DI],4096);
+                        char absolute[GUEST_PATH_MAX];
+                        if (path&&*path&&!elf_resolve_at_path(vm,at?r[DI]:UINT64_MAX-99,path,absolute)) path=NULL;
+                        else if (path&&*path) path=absolute;
+                        int slot=elf_tmp_find(path,false);
+                        if (slot&&elf_tmp_files[slot-1].symlink) {
+                            symlink=r[AX]==6||(at&&(r[10]&0x100));
+                            if (!symlink) path=(const char *)elf_tmp_files[slot-1].data;
+                        }
+                        if (path&&*path=='/'&&(elf_tmp_stat(path,&temporary)||disk_system_stat(path,&temporary))) node=&temporary;
+                        else if (at&&path&&!*path&&(r[10]&0x1000)&&r[DI]>=3&&r[DI]<ELF_FD_LIMIT&&vm->linux_files[r[DI]-3].open)
+                            node=&vm->linux_files[r[DI]-3].node;
+                    } else if (r[DI]>=3&&r[DI]<ELF_FD_LIMIT&&vm->linux_files[r[DI]-3].open)
+                        node=&vm->linux_files[r[DI]-3].node;
+                    uint8_t *out=memory(vm,output_address,144);
+                    if (!node) r[AX]=(uint64_t)(int64_t)(path_based?-2:-9);
+                    else if (!out) r[AX]=(uint64_t)(int64_t)-14;
+                    else {
+                        memset(out,0,144);
+                        put_pointer(out,1,8);
+                        put_pointer(out+8,node->cluster,8);
+                        put_pointer(out+16,1,8);
+                        put_u32(out+24,symlink?0120777:node->directory?
+                                (0040000|elf_dir_mode(node->cluster)):0100644);
+                        put_u32(out+28,security_authorized()?0:1000);
+                        put_u32(out+32,security_authorized()?0:1000);
+                        put_pointer(out+48,node->length,8);
+                        put_pointer(out+56,4096,8);
+                        put_pointer(out+64,(node->length>>9)+((node->length&511)!=0),8);
+                        r[AX]=0;
+                    }
+                } else if (r[AX]==82||r[AX]==87||r[AX]==263) {
+                    bool at=r[AX]==263;
+                    const char *path=win_string(vm,at?r[SI]:r[DI],4096);
+                    const char *dest=r[AX]==82?win_string(vm,r[SI],4096):NULL;
+                    if (r[AX]==82&&!dest) r[AX]=(uint64_t)(int64_t)-14;
+                    else if (at&&r[DX]) r[AX]=(uint64_t)(int64_t)-22;
+                    else r[AX]=(uint64_t)(int64_t)elf_tmp_move(path,dest);
+                } else if ((r[AX]==137||r[AX]==138)&&vm->elf_dynamic) {
+                    struct exfat_node node;
+                    bool temporary=false,found=false;
+                    uint8_t *out=memory(vm,r[SI],120);
+                    if (!out) r[AX]=(uint64_t)(int64_t)-14;
+                    else if (r[AX]==137) {
+                        const char *path=win_string(vm,r[DI],4096);
+                        if (!path) r[AX]=(uint64_t)(int64_t)-14;
+                        else {
+                            temporary=starts(path,"/tmp/")||eq(path,"/tmp");
+                            found=elf_tmp_stat(path,&node)||disk_system_stat(path,&node);
+                            if (!found) r[AX]=(uint64_t)(int64_t)-2;
+                        }
+                    } else if (r[DI]>=3&&r[DI]<ELF_FD_LIMIT&&vm->linux_files[r[DI]-3].open) {
+                        struct elf_file *file=&vm->linux_files[r[DI]-3];
+                        node=file->node;
+                        temporary=file->temporary||eq(file->path,"/tmp")||starts(file->path,"/tmp/");
+                        found=true;
+                    } else r[AX]=(uint64_t)(int64_t)-9;
+                    if (found) {
+                        memset(out,0,120);
+                        put_pointer(out,temporary?UINT64_C(0x01021994):UINT64_C(0x2011bab0),8);
+                        put_pointer(out+8,4096,8);
+                        put_pointer(out+16,UINT64_C(1)<<20,8);
+                        put_pointer(out+24,UINT64_C(1)<<19,8);
+                        put_pointer(out+32,UINT64_C(1)<<19,8);
+                        put_pointer(out+40,UINT64_C(1)<<20,8);
+                        put_pointer(out+48,UINT64_C(1)<<19,8);
+                        put_pointer(out+64,255,8);
+                        put_pointer(out+72,4096,8);
+                        r[AX]=0;
+                    }
+                } else if (r[AX]==332&&vm->elf_dynamic) {
+                    const char *path=win_string(vm,r[SI],4096);
+                    char absolute[GUEST_PATH_MAX];
+                    struct exfat_node node;
+                    bool found=false;
+                    uint64_t flags=r[DX];
+                    if (flags&~UINT64_C(0x7f00)) r[AX]=(uint64_t)(int64_t)-22;
+                    else if (!path) r[AX]=(uint64_t)(int64_t)-14;
+                    else if (!*path&&(flags&0x1000u)&&r[DI]>=3&&r[DI]<ELF_FD_LIMIT&&vm->linux_files[r[DI]-3].open) {
+                        node=vm->linux_files[r[DI]-3].node;
+                        found=true;
+                    } else if (!*path||!elf_resolve_at_path(vm,r[DI],path,absolute))
+                        r[AX]=(uint64_t)(int64_t)-2;
+                    else if (eq(absolute,"/proc/self/exe")) found=disk_system_stat(vm->elf_path,&node);
+                    else found=elf_tmp_stat(absolute,&node)||disk_system_stat(absolute,&node);
+                    if (found) {
+                        uint8_t *out=memory(vm,r[8],256);
+                        if (!out) r[AX]=(uint64_t)(int64_t)-14;
+                        else {
+                            memset(out,0,256);
+                            put_u32(out,0x7ff);
+                            put_u32(out+4,4096);
+                            put_u32(out+16,1);
+                            put_u32(out+20,security_authorized()?0:1000);
+                            put_u32(out+24,security_authorized()?0:1000);
+                            put_pointer(out+28,node.directory?(0040000|elf_dir_mode(node.cluster)):0100644,2);
+                            put_pointer(out+32,node.cluster?node.cluster:1,8);
+                            put_pointer(out+40,node.length,8);
+                            put_pointer(out+48,(node.length+511)/512,8);
+                            put_pointer(out+144,1,8);
+                            r[AX]=0;
+                        }
+                    } else if ((int64_t)r[AX]>=0) r[AX]=(uint64_t)(int64_t)-2;
+                } else if (r[AX]==21||r[AX]==269||r[AX]==439) {
+                    bool at=r[AX]!=21,at2=r[AX]==439;
+                    uint64_t dirfd=at?r[DI]:UINT64_MAX-99;
+                    uint64_t flags=at2?r[10]:0;
+                    const char *path=win_string(vm,at?r[SI]:r[DI],4096);
+                    char absolute[GUEST_PATH_MAX];
+                    struct exfat_node node;
+                    bool found=false;
+                    if (at2&&(flags&~UINT64_C(0x1300))) r[AX]=(uint64_t)(int64_t)-22;
+                    else if (!path) r[AX]=(uint64_t)(int64_t)-14;
+                    else if (!*path&&(flags&0x1000u)&&dirfd>=3&&dirfd<ELF_FD_LIMIT&&
+                             vm->linux_files[dirfd-3].open) {
+                        node=vm->linux_files[dirfd-3].node;
+                        found=true;
+                        r[AX]=0;
+                    } else if (!*path||!elf_resolve_at_path(vm,dirfd,path,absolute))
+                        r[AX]=(uint64_t)(int64_t)-2;
+                    else {
+                        path=absolute;
+                        found=elf_tmp_stat(path,&node)||disk_system_stat(path,&node);
+                        r[AX]=found?0:(uint64_t)(int64_t)-2;
+                    }
+#ifdef __x86_64__
+                } else if (r[AX]==99&&vm->elf_dynamic) {
+                    uint8_t *out=memory(vm,r[DI],112);
+                    uint64_t sec,ns;
+                    if (!out) r[AX]=(uint64_t)(int64_t)-14;
+                    else if (!elf_monotonic_time(&sec,&ns)) r[AX]=(uint64_t)(int64_t)-5;
+                    else {
+                        memset(out,0,112);
+                        put_pointer(out,sec,8);
+                        put_pointer(out+32,(uint64_t)available_mib()<<20,8);
+                        put_pointer(out+40,vm->elf_map_limit-vm->elf_map_next,8);
+                        put_pointer(out+80,1,2);
+                        put_u32(out+104,1);
+                        r[AX]=0;
+                    }
+                } else if (r[AX]==204) {
+                    /* The cooperative scheduler runs all threads on CPU 0. */
+                    uint8_t *mask=memory(vm,r[DX],8);
+                    if (r[SI]<8||(r[SI]&7)) r[AX]=(uint64_t)(int64_t)-22;
+                    else if (!mask) r[AX]=(uint64_t)(int64_t)-14;
+                    else { put_pointer(mask,1,8); r[AX]=8; }
+                } else if (r[AX]==141) {
+                    /* Raw getpriority returns 20 minus the nice value. */
+                    r[AX]=r[DI]<=2?20:(uint64_t)(int64_t)-22;
+                } else if (r[AX]==137) {
+                    const char *path=win_string(vm,r[DI],4096);
+                    uint8_t *out=memory(vm,r[SI],120);
+                    struct exfat_node node;
+                    uint32_t bytes,total,available;
+                    if (!path||!out) r[AX]=(uint64_t)(int64_t)-14;
+                    else if (!elf_tmp_stat(path,&node)&&!disk_system_stat(path,&node))
+                        r[AX]=(uint64_t)(int64_t)-2;
+                    else if (!exfat_space(&bytes,&total,&available)) r[AX]=(uint64_t)(int64_t)-5;
+                    else {
+                        memset(out,0,120);
+                        put_pointer(out,0x2011bab0,8);
+                        put_pointer(out+8,bytes,8);
+                        put_pointer(out+16,total,8);
+                        put_pointer(out+24,available,8);
+                        put_pointer(out+32,available,8);
+                        put_pointer(out+64,255,8);
+                        put_pointer(out+72,bytes,8);
+                        r[AX]=0;
+                    }
+                } else if (r[AX]==302||r[AX]==97) {
+                    bool prlimit=r[AX]==302;
+                    unsigned resource=prlimit?r[SI]:r[DI];
+                    uint64_t address=prlimit?r[10]:r[SI];
+                    uint8_t *out=address?memory(vm,address,16):NULL;
+                    if (prlimit&&r[DI]&&r[DI]!=vm->pid) r[AX]=(uint64_t)(int64_t)-3;
+                    else if (resource>=16) r[AX]=(uint64_t)(int64_t)-22;
+                    else if (prlimit&&r[DX]) r[AX]=(uint64_t)(int64_t)-1;
+                    else if (!out&&(address||!prlimit)) r[AX]=(uint64_t)(int64_t)-14;
+                    else {
+                        uint64_t limit=UINT64_MAX;
+                        if (resource==3) limit=vm->elf_space?ELF_STACK_BYTES:STACK_BYTES;
+                        if (resource==4) limit=0;
+                        if (resource==6) limit=ELF_THREADS;
+                        if (resource==7) limit=3+sizeof(vm->linux_files)/sizeof(vm->linux_files[0]);
+                        if (out) {
+                            put_pointer(out,limit,8);
+                            put_pointer(out+8,limit,8);
+                        }
+                        r[AX]=0;
+                    }
+                } else if (r[AX]==201) {
+                    uint64_t seconds;
+                    uint8_t *out=r[DI]?memory(vm,r[DI],8):NULL;
+                    if (r[DI]&&!out) r[AX]=(uint64_t)(int64_t)-14;
+                    else if (!rtc_epoch(&seconds)) r[AX]=(uint64_t)(int64_t)-5;
+                    else {
+                        if (out) put_pointer(out,seconds,8);
+                        r[AX]=seconds;
+                    }
+                } else if (r[AX]==230||r[AX]==35) {
+                    bool clock=r[AX]==230;
+                    uint64_t deadline=0;
+                    int result=clock&&(r[DI]>1||r[SI]>1)?-22:
+                        elf_deadline(vm,clock?r[DX]:r[DI],clock&&r[SI],clock&&!r[DI],&deadline);
+                    if (!result) {
+                        elf_thread_init(vm);
+                        struct linux_thread_state *thread=&vm->elf_space->threads[vm->linux_current_thread];
+                        if (vm->linux_thread_count>1) {
+                            thread->wait_address=0;
+                            thread->wait_mask=0;
+                            thread->waiting=true;
+                            thread->wake_ns=deadline;
+                        } else {
+                            uint64_t sec,ns;
+                            while (elf_monotonic_time(&sec,&ns)&&sec*1000000000+ns<deadline)
+                                __asm__ volatile("pause");
+                        }
+                    }
+                    r[AX]=result==-110?0:(uint64_t)(int64_t)result;
+                } else if (r[AX]==96||(r[AX]==228&&(r[DI]==0||r[DI]==5))) {
+                    bool timeval=r[AX]==96;
+                    uint64_t ptr=timeval?r[DI]:r[SI];
+                    uint8_t *out=ptr?memory(vm,ptr,16):NULL;
+                    uint8_t *zone=timeval&&r[SI]?memory(vm,r[SI],8):NULL;
+
+                    uint64_t sec,ns,epoch;
+                    if ((!out&&(ptr||!timeval))||(timeval&&r[SI]&&!zone)) r[AX]=(uint64_t)(int64_t)-14;
+                    else if (!elf_monotonic_time(&sec,&ns)||(!epoch_ns&&!rtc_epoch(&epoch)))
+                        r[AX]=(uint64_t)(int64_t)-5;
+                    else {
+                        uint64_t elapsed=sec*1000000000+ns;
+                        if (!epoch_ns) epoch_ns=epoch*1000000000-elapsed;
+                        uint64_t now=epoch_ns+elapsed;
+                        if (out) {
+                            put_pointer(out,now/1000000000,8);
+                            put_pointer(out+8,(now%1000000000)/(timeval?1000:1),8);
+                        }
+                        if (zone) memset(zone,0,8);
+                        r[AX]=0;
+                    }
+                } else if (r[AX]==228&&(r[DI]==2||r[DI]==3)) {
+                    /* Virtual CPU time at one nanosecond per interpreted instruction. */
+                    uint64_t ns=r[DI]==3?vm->cpu.retired:vm->process_retired;
+                    uint8_t *out=memory(vm,r[SI],16);
+                    if (!out) r[AX]=(uint64_t)(int64_t)-14;
+                    else {
+                        put_pointer(out,ns/1000000000,8);
+                        put_pointer(out+8,ns%1000000000,8);
+                        r[AX]=0;
+                    }
+                } else if (r[AX]==228&&(r[DI]==1||r[DI]==4||r[DI]==6||r[DI]==7)) {
+                    uint8_t *out=memory(vm,r[SI],16);
+                    uint64_t seconds,nanoseconds;
+                    if (!out) r[AX]=(uint64_t)(int64_t)-14;
+                    else if (!elf_monotonic_time(&seconds,&nanoseconds)) r[AX]=(uint64_t)(int64_t)-5;
+                    else {
+                        put_pointer(out,seconds,8);
+                        put_pointer(out+8,nanoseconds,8);
+                        r[AX]=0;
+                    }
+#endif
+                } else if (r[AX]==13&&vm->elf_dynamic) {
+                    uint64_t signal=r[DI];
+                    if (r[10]!=8||!signal||signal>64||(r[SI]&&(signal==9||signal==19)))
+                        r[AX]=(uint64_t)(int64_t)-22;
+                    else {
+                        uint8_t requested[32];
+                        const uint8_t *action=r[SI]?read_memory(vm,r[SI],sizeof(requested)):NULL;
+                        uint8_t *old=r[DX]?memory(vm,r[DX],sizeof(requested)):NULL;
+                        if ((r[SI]&&!action)||(r[DX]&&!old)) r[AX]=(uint64_t)(int64_t)-14;
+                        else {
+                            uint8_t *current=vm->elf_space->signal_actions[signal-1];
+                            if (action) memcpy(requested,action,sizeof(requested));
+                            if (old) memcpy(old,current,sizeof(requested));
+                            if (action) memcpy(current,requested,sizeof(requested));
+                            r[AX]=0;
+                        }
+                    }
+                } else if (r[AX]==14) {
+                    const uint8_t *set=r[SI]?read_memory(vm,r[SI],8):NULL;
+                    uint8_t *old=r[DX]?memory(vm,r[DX],8):NULL;
+                    if (r[10]!=8||(set&&r[DI]>2)) r[AX]=(uint64_t)(int64_t)-22;
+                    else if ((r[SI]&&!set)||(r[DX]&&!old)) r[AX]=(uint64_t)(int64_t)-14;
+                    else {
+                        uint64_t previous=vm->elf_signal_mask;
+                        if (set) {
+                            uint64_t mask=read_pointer(set,8);
+                            const uint64_t unblockable=(UINT64_C(1)<<8)|(UINT64_C(1)<<18);
+                            uint64_t updated=r[DI]==0?previous|mask:r[DI]==1?previous&~mask:mask;
+                            vm->elf_signal_mask=updated&~unblockable;
+                        }
+                        if (old) put_pointer(old,previous,8);
+                        r[AX]=0;
+                    }
+                } else if (r[AX]==72) {
+                    uint64_t fd=r[DI],command=r[SI];
+                    if (command==0||command==1030)
+                        r[AX]=(uint64_t)(int64_t)elf_dup(vm,fd,r[DX],command==1030);
+                    else if (fd<3||fd>=ELF_FD_LIMIT||!vm->linux_files[fd-3].open) r[AX]=(uint64_t)(int64_t)-9;
+                    else if (command==1) r[AX]=vm->linux_files[fd-3].descriptor_flags;
+                    else if (command==2) {
+                        vm->linux_files[fd-3].descriptor_flags=(unsigned)r[DX]&1;
+                        r[AX]=0;
+                    } else if (command==3||command==4) {
+                        unsigned id=vm->linux_files[fd-3].socket;
+                        unsigned *flags=id?&elf_sockets[id-1].flags:&vm->linux_files[fd-3].open_flags;
+                        if (command==3) r[AX]=*flags&~0x800c0u;
+                        else {
+                            *flags=(*flags&~0xc00u)|(r[DX]&0xc00u);
+                            r[AX]=0;
+                        }
+                    } else if (command>=5&&command<=7&&vm->linux_files[fd-3].temporary) {
+                        /* POSIX byte locks belong to the process. All threads in
+                         * this single-process tmpfs share a single lock owner. */
+                        uint8_t *lock=memory_access(vm,r[DX],32,command==5,NULL);
+                        if (!lock) r[AX]=(uint64_t)(int64_t)-14;
+                        else if (le16(lock)>2||le16(lock+2)>2) r[AX]=(uint64_t)(int64_t)-22;
+                        else if (command!=5&&le16(lock)==1&&vm->linux_files[fd-3].readonly)
+                            r[AX]=(uint64_t)(int64_t)-9;
+                        else {
+                            if (command==5) put_pointer(lock,2,2);
+                            r[AX]=0;
+                        }
+                    } else if (command==1034&&vm->linux_files[fd-3].memfd)
+                        r[AX]=vm->linux_files[fd-3].seals;
+                    else if (command==1033&&vm->linux_files[fd-3].memfd) {
+                        unsigned seals=vm->linux_files[fd-3].seals;
+                        if (vm->linux_files[fd-3].readonly) r[AX]=(uint64_t)(int64_t)-1;
+                        else if (r[DX]&~UINT64_C(7)) r[AX]=(uint64_t)(int64_t)-22;
+                        else if (seals&1) r[AX]=(uint64_t)(int64_t)-1;
+                        else {
+                            vm->linux_files[fd-3].seals=seals|(unsigned)r[DX];
+                            r[AX]=0;
+                        }
+                    } else {
+                        print("Unsupported fcntl "); number((uint32_t)command); print("\n");
+                        r[AX]=(uint64_t)(int64_t)-22;
+                    }
+                } else if (r[AX]==319&&vm->elf_dynamic) {
+                    const char *name=win_string(vm,r[DI],250);
+                    if (!name) r[AX]=(uint64_t)(int64_t)-14;
+                    else if (r[SI]&~UINT64_C(3)) r[AX]=(uint64_t)(int64_t)-22;
+                    else {
+                        unsigned slot=0;
+                        while (slot<ELF_FD_SLOTS&&vm->linux_files[slot].open) ++slot;
+                        if (slot==ELF_FD_SLOTS) r[AX]=(uint64_t)(int64_t)-24;
+                        else {
+                            memset(&vm->linux_files[slot],0,sizeof(vm->linux_files[slot]));
+                            vm->linux_files[slot].open=true;
+                            vm->linux_files[slot].memfd=true;
+                            vm->linux_files[slot].open_flags=2;
+                            vm->linux_files[slot].descriptor_flags=(unsigned)r[SI]&1;
+                            vm->linux_files[slot].seals=(r[SI]&2)?0:1;
+                            r[AX]=slot+3;
+                        }
+                    }
+                } else if (r[AX]==285) { /* fallocate; the temporary file store is memory-backed. */
+                    uint64_t fd=r[DI],mode=r[SI],offset=r[DX],length=r[10];
+                    if (fd<3||fd>=ELF_FD_LIMIT||!vm->linux_files[fd-3].open)
+                        r[AX]=(uint64_t)(int64_t)-9;
+                    else if ((int64_t)offset<0||(int64_t)length<0||offset>UINT64_MAX-length)
+                        r[AX]=(uint64_t)(int64_t)-22;
+                    else if (mode&~UINT64_C(1)) r[AX]=(uint64_t)(int64_t)-95;
+                    else if (!vm->linux_files[fd-3].temporary||vm->linux_files[fd-3].readonly)
+                        r[AX]=0; /* Fixed exFAT files need no reservation and cannot grow. */
+                    else {
+                        struct elf_tmp_file *tmp=&elf_tmp_files[vm->linux_files[fd-3].temp_slot-1];
+                        uint64_t end=offset+length;
+                        if (!elf_tmp_reserve(vm,tmp,end,false)) r[AX]=(uint64_t)(int64_t)-27;
+                        else {
+                            if (!(mode&1)&&end>tmp->length) {
+                                memset(tmp->data+tmp->length,0,(size_t)(end-tmp->length));
+                                tmp->length=(size_t)end;
+                                vm->linux_files[fd-3].node.length=end;
+                            }
+                            r[AX]=0;
+                        }
+                    }
+                } else if (r[AX]==77) {
+                    uint64_t fd=r[DI],length=r[SI];
+                    if (fd<3||fd>=ELF_FD_LIMIT||!vm->linux_files[fd-3].open) r[AX]=(uint64_t)(int64_t)-9;
+                    else if (vm->linux_files[fd-3].temporary) {
+                        if (vm->linux_files[fd-3].readonly) r[AX]=(uint64_t)(int64_t)-9;
+                        else if ((int64_t)length<0) r[AX]=(uint64_t)(int64_t)-22;
+                        else if (!elf_tmp_reserve(vm,&elf_tmp_files[vm->linux_files[fd-3].temp_slot-1],length,false)) r[AX]=(uint64_t)(int64_t)-27;
+                        else {
+                            struct elf_tmp_file *tmp=&elf_tmp_files[vm->linux_files[fd-3].temp_slot-1];
+                            if (length>tmp->length) memset(tmp->data+tmp->length,0,(size_t)(length-tmp->length));
+                            tmp->length=(size_t)length;
+                            vm->linux_files[fd-3].node.length=length;
+                            r[AX]=0;
+                        }
+                    }
+                    else if (!vm->linux_files[fd-3].memfd||vm->linux_files[fd-3].readonly||(int64_t)length<0)
+                        r[AX]=(uint64_t)(int64_t)-22;
+                    else if (length==vm->linux_files[fd-3].mem_size) r[AX]=0;
+                    else if (vm->linux_files[fd-3].seals&(length<vm->linux_files[fd-3].mem_size?2:4))
+                        r[AX]=(uint64_t)(int64_t)-1;
+                    else if (vm->linux_files[fd-3].mem_size) r[AX]=(uint64_t)(int64_t)-95;
+                    else {
+                        uint64_t size=(length+4095)&~UINT64_C(4095);
+                        if (size>vm->elf_map_limit-vm->elf_map_next) r[AX]=(uint64_t)(int64_t)-12;
+                        else {
+                            vm->elf_map_limit-=size;
+                            size_t offset=(size_t)(vm->elf_map_limit-vm->base);
+                            memset(vm->elf_space->storage+offset,0,(size_t)size);
+                            vm->linux_files[fd-3].mem_data=vm->elf_space->storage+offset;
+                            vm->linux_files[fd-3].mem_size=length;
+                            vm->linux_files[fd-3].node.length=length;
+                            r[AX]=0;
+                        }
+                    }
+                } else if (r[AX]==88||r[AX]==266) {
+                    const char *target=win_string(vm,r[DI],4096);
+                    const char *path=win_string(vm,r[r[AX]==88?SI:DX],4096);
+                    struct exfat_node existing;
+                    if (!target||!path) r[AX]=(uint64_t)(int64_t)-14;
+                    else if (!*target) r[AX]=(uint64_t)(int64_t)-2;
+                    else if (strlen(path)<6||memcmp(path,"/tmp/",5)) r[AX]=(uint64_t)(int64_t)-30;
+                    else if (strlen(path)>=ELF_TMP_PATH) r[AX]=(uint64_t)(int64_t)-36;
+                    else if (elf_tmp_find(path,false)||disk_system_stat(path,&existing)) r[AX]=(uint64_t)(int64_t)-17;
+                    else {
+                        int slot=elf_tmp_find(path,true);
+                        if (!slot) r[AX]=(uint64_t)(int64_t)-28;
+                        else {
+                            struct elf_tmp_file *file=&elf_tmp_files[slot-1];
+                            file->symlink=true;
+                            file->length=strlen(target);
+                            memcpy(file->data,target,file->length+1);
+                            r[AX]=0;
+                        }
+                    }
+                } else if (r[AX]==89) {
+                    const char *path=win_string(vm,r[DI],4096);
+                    int slot=elf_tmp_find(path,false);
+                    const char *target=slot&&elf_tmp_files[slot-1].symlink?
+                        (const char *)elf_tmp_files[slot-1].data:NULL;
+                    if (path&&strlen(path)==14&&!memcmp(path,"/proc/self/exe",14)) target=vm->elf_path;
+                    if (!r[DX]) r[AX]=(uint64_t)(int64_t)-22;
+                    else if (!path) r[AX]=(uint64_t)(int64_t)-14;
+                    else if (!target) r[AX]=(uint64_t)(int64_t)(slot?-22:-2);
+                    else {
+                        size_t length=strlen(target);
+                        if (r[DX]<length) length=(size_t)r[DX];
+                        uint8_t *out=memory(vm,r[SI],length);
+                        if (!out) r[AX]=(uint64_t)(int64_t)-14;
+                        else { memcpy(out,target,length); r[AX]=length; }
+                    }
+                } else if (r[AX]==202) {
+                    uint64_t address=r[DI], operation=r[SI]&~UINT64_C(128);
+                    const uint8_t *word=read_memory(vm,address,4);
+                    if ((address&3)||r[SI]>UINT32_MAX)
+                        r[AX]=(uint64_t)(int64_t)-22;
+                    else if (!word) r[AX]=(uint64_t)(int64_t)-14;
+                    else if (operation==1||operation==10) {
+                        uint32_t mask=operation==10?(uint32_t)r[9]:UINT32_MAX;
+                        if ((int32_t)r[DX]<0||!mask) r[AX]=(uint64_t)(int64_t)-22;
+                        else r[AX]=elf_thread_wake(vm,address,r[DX]>ELF_THREADS?ELF_THREADS:(unsigned)r[DX],mask);
+                    } else if (operation==0||operation==9||operation==265) {
+                        if (le32(word)!=(uint32_t)r[DX]||(operation!=0&&!(uint32_t)r[9]))
+                            r[AX]=(uint64_t)(int64_t)-11;
+                        else if (vm->linux_thread_count<2) r[AX]=(uint64_t)(int64_t)-11;
+                        else {
+                            struct linux_thread_state *thread=&vm->elf_space->threads[vm->linux_current_thread];
+                            thread->wake_ns=0;
+#ifdef __x86_64__
+                            if (r[10]) {
+                                int result=elf_deadline(vm,r[10],operation!=0,operation==265,&thread->wake_ns);
+                                if (result) { r[AX]=(uint64_t)(int64_t)result; continue; }
+                            }
+#endif
+                            thread->waiting=true;
+                            thread->wait_address=address;
+                            thread->wait_mask=operation==0?UINT32_MAX:(uint32_t)r[9];
+                            r[AX]=0;
+                        }
+                    } else {
+                        print("Unsupported futex operation "); number((uint32_t)r[SI]); print("\n");
+                        r[AX]=(uint64_t)(int64_t)-38;
+                    }
+                } else if (r[AX]==63) {
+                    uint8_t *name=memory(vm,r[DI],390);
+                    if (!name) r[AX]=(uint64_t)(int64_t)-14;
+                    else {
+                        memset(name,0,390);
+                        memcpy(name,"Linux",5);
+                        memcpy(name+65,"BasicOS",7);
+                        memcpy(name+130,"6.1.0-basicos",13);
+                        memcpy(name+195,"#1 BasicOS",11);
+                        memcpy(name+260,vm->long_mode?"x86_64":"i686",vm->long_mode?6:4);
+                        memcpy(name+325,"localdomain",12);
+                        r[AX]=0;
+                    }
+                } else if (r[AX]==28) {
+                    /* madvise changes paging policy, which this ELF runner does not model. */
+                    r[AX]=0;
+                } else if (r[AX]==115) {
+                    /* A single primary group, no supplementary memberships. */
+                    r[AX]=(int32_t)r[DI]<0?(uint64_t)(int64_t)-22:0;
+                } else if (r[AX]==102||r[AX]==104||r[AX]==107||r[AX]==108) {
+                    r[AX]=security_authorized()?0:1000; /* Match the guest UID and GID in the ELF auxiliary vector. */
+                } else if (r[AX]==118||r[AX]==120) {
+                    uint8_t *real=memory(vm,r[DI],4);
+                    uint8_t *effective=memory(vm,r[SI],4);
+                    uint8_t *saved=memory(vm,r[DX],4);
+                    if (!real||!effective||!saved) r[AX]=(uint64_t)(int64_t)-14;
+                    else {
+                        put_u32(real,0);
+                        put_u32(effective,0);
+                        put_u32(saved,0);
+                        r[AX]=0;
+                    }
+                } else if (r[AX]==229) {
+                    uint8_t *out=r[SI]?memory(vm,r[SI],16):NULL;
+                    if (r[DI]>7) r[AX]=(uint64_t)(int64_t)-22;
+                    else if (r[SI]&&!out) r[AX]=(uint64_t)(int64_t)-14;
+                    else {
+                        if (out) {
+                            put_pointer(out,0,8);
+                            put_pointer(out+8,r[DI]==5||r[DI]==6?1000000:1,8);
+                        }
+                        r[AX]=0;
+                    }
+                } else if (r[AX]==186||r[AX]==39) {
+                    r[AX]=r[AX]==186?vm->cpu.tid:vm->pid;
+                } else if (r[AX]==157) {
+                    /* Chrome probes Linux process controls that this single-process
+                       ELF runtime does not implement. Keep harmless queries useful. */
+                    uint64_t option=r[DI];
+                    if (option==3) r[AX]=1; /* PR_GET_DUMPABLE */
+                    else if (option==16) { /* PR_GET_NAME */
+                        uint8_t *name=memory(vm,r[SI],16);
+                        if (!name) r[AX]=(uint64_t)(int64_t)-14;
+                        else { memset(name,0,16); memcpy(name,"BasicOS",7); r[AX]=0; }
+                    } else if (option==15) { /* PR_SET_NAME */
+                        r[AX]=read_memory(vm,r[SI],16)?0:(uint64_t)(int64_t)-14;
+                    } else if (option==38) r[AX]=0; /* PR_SET_NO_NEW_PRIVS */
+                    else if (option==0x59616d61||option==0x53564d41||option==1||option==4||option==8||option==22||option==24||option==29||option==36)
+                        r[AX]=0;
+                    else r[AX]=(uint64_t)(int64_t)-22;
+                } else if (r[AX]==112) {
+                    /* Crashpad starts a detached helper after fork. */
+                    r[AX]=vm->pid;
+                } else if (r[AX]==131) {
+                    uint64_t new_stack=r[DI],old_stack=r[SI];
+                    const uint8_t *requested=new_stack?read_memory(vm,new_stack,24):NULL;
+                    uint8_t *previous=old_stack?memory(vm,old_stack,24):NULL;
+                    if ((new_stack&&!requested)||(old_stack&&!previous)) r[AX]=(uint64_t)(int64_t)-14;
+                    else if (requested&&((le32(requested+8)&~UINT32_C(2))||
+                             (!(le32(requested+8)&2)&&read_pointer(requested+16,8)<2048)))
+                        r[AX]=(uint64_t)(int64_t)-22;
+                    else {
+                        if (previous) {
+                            put_pointer(previous,vm->linux_altstack_sp,8);
+                            put_u32(previous+8,vm->linux_altstack_flags);
+                            put_u32(previous+12,0);
+                            put_pointer(previous+16,vm->linux_altstack_size,8);
+                        }
+                        if (requested) {
+                            vm->linux_altstack_sp=read_pointer(requested,8);
+                            vm->linux_altstack_flags=le32(requested+8);
+                            vm->linux_altstack_size=read_pointer(requested+16,8);
+                        }
+                        r[AX]=0;
+                    }
+                } else if (r[AX]==435&&vm->elf_space) {
+                    const uint8_t *args=r[DI]&&r[SI]>=64?read_memory(vm,r[DI],(size_t)(r[SI]<88?r[SI]:88)):NULL;
+                    if (!args) r[AX]=(uint64_t)(int64_t)-22;
+                    else {
+                        uint64_t flags=read_pointer(args,8),child_tid=0;
+                        uint64_t signal=read_pointer(args+32,8);
+                        const uint64_t known=UINT64_C(0x100000000)|UINT64_C(0x1000000)|UINT64_C(0x200000)|
+                            UINT64_C(0x100000)|UINT64_C(0x80000)|UINT64_C(0x40000)|UINT64_C(0x4000)|
+                            UINT64_C(0x800)|UINT64_C(0x400)|UINT64_C(0x200)|UINT64_C(0x100);
+                        if (flags&UINT64_C(0x10000)) r[AX]=(uint64_t)(int64_t)-38;
+                        else if ((flags&~known)||signal!=17) r[AX]=(uint64_t)(int64_t)-38;
+                        else {
+                            uint64_t fork_flags=17;
+                            if (flags&UINT64_C(0x1000000)) { fork_flags|=UINT64_C(0x1000000); child_tid=read_pointer(args+16,8); }
+                            if (flags&UINT64_C(0x200000)) { fork_flags|=UINT64_C(0x200000); if (!child_tid) child_tid=read_pointer(args+16,8); }
+                            uint64_t stack=read_pointer(args+40,8),stack_size=read_pointer(args+48,8),child_stack=0;
+                            if (stack) {
+                                if (!stack_size||stack>UINT64_MAX-stack_size||!memory(vm,stack,stack_size)) {
+                                    r[AX]=(uint64_t)(int64_t)-22;
+                                    continue;
+                                }
+                                child_stack=stack+stack_size;
+                            }
+                            int pid=elf_fork(vm,fork_flags,child_tid,child_stack);
+                            if (pid>0&&(flags&UINT64_C(0x100000))) {
+                                uint64_t parent_tid=read_pointer(args+24,8);
+                                uint8_t *target=parent_tid?memory(vm,parent_tid,4):NULL;
+                                if (parent_tid&&!target) pid=-14;
+                                else if (target) put_u32(target,(uint32_t)pid);
+                            }
+                            r[AX]=(uint64_t)(int64_t)pid;
+                        }
+                    }
+                } else if (r[AX]==293) { /* pipe2 */
+                    uint64_t flags=r[SI];
+                    uint8_t *out=memory(vm,r[DI],8);
+                    if (flags&~UINT64_C(0x80800)) r[AX]=(uint64_t)(int64_t)-22;
+                    else if (!out) r[AX]=(uint64_t)(int64_t)-14;
+                    else {
+                        unsigned fds[2],ids[2],fd_count=0,id_count=0;
+                        for (unsigned i=0;i<ELF_FD_SLOTS&&(fd_count<2||id_count<2);++i) {
+                            if (fd_count<2&&!vm->linux_files[i].open) fds[fd_count++]=i;
+                            if (id_count<2&&!elf_sockets[i].references) ids[id_count++]=i;
+                        }
+                        if (fd_count<2||id_count<2) r[AX]=(uint64_t)(int64_t)-24;
+                        else {
+                            for (unsigned i=0;i<2;++i) {
+                                unsigned fd=fds[i],id=ids[i];
+                                memset(&vm->linux_files[fd],0,sizeof(vm->linux_files[fd]));
+                                vm->linux_files[fd].open=true;
+                                vm->linux_files[fd].descriptor_flags=(flags&0x80000)!=0;
+                                vm->linux_files[fd].socket=id+1;
+                                elf_sockets[id]=(struct elf_socket){
+                                    .flags=i|(flags&0x800),.references=1,.peer=ids[1-i]+1
+                                };
+                                put_u32(out+4*i,fd+3);
+                            }
+                            r[AX]=0;
+                        }
+                    }
+                } else if (r[AX]==234) {
+                    uint64_t signal=r[DX];
+                    if (signal>64) r[AX]=(uint64_t)(int64_t)-22;
+                    else if (vm->elf_child_process&&(signal==6||signal==9||signal==11||signal==15)) {
+                        vm->cpu.exit_code=128+(uint32_t)signal;
+                        return true;
+                    }
+                    else r[AX]=0; /* Signals are not delivered by the single-process runner. */
+                } else if (r[AX]==59&&vm->elf_child_process) {
+                    const char *path=win_string(vm,r[DI],4096);
+                    if (path&&(eq(path,"/proc/self/exe")||eq(path,vm->elf_path))&&
+                        vm->pid>=2&&vm->pid-2<RENDER_SLOTS&&
+                        vm!=&render_slots[vm->pid-2].task&&capture_exec(vm,r[SI],r[DX])) {
+                        exec_pending=true;
+                        return true;
+                    }
+                    if (path&&wine_strcmp(path,"/opt/google/chrome/chrome_crashpad_handler")==0) {
+                        /* The single-child runner has no second ELF image space. */
+                        vm->cpu.exit_code=0;
+                        return true;
+                    }
+                    r[AX]=(uint64_t)(int64_t)-38;
+                } else if (r[AX]==318) {
+                    unsigned count=r[SI]>256?256:(unsigned)r[SI];
+                    uint8_t *destination=count?memory(vm,r[DI],count):NULL;
+                    if (r[DX]&~UINT64_C(3)) r[AX]=(uint64_t)(int64_t)-22;
+                    else if (!count) r[AX]=0;
+                    else if (!destination) r[AX]=(uint64_t)(int64_t)-14;
+                    else r[AX]=rng_read(destination,count)?count:(uint64_t)(int64_t)-11;
+                } else if (r[AX]==218) {
+                    vm->linux_clear_tid=r[DI];
+                    if (vm->linux_thread_count&&vm->linux_current_thread<vm->linux_thread_count)
+                        vm->elf_space->threads[vm->linux_current_thread].clear_tid=r[DI];
+                    r[AX]=vm->cpu.tid;
+#ifdef __x86_64__
+                } else if (r[AX]==291&&vm->elf_space) {
+                    unsigned slot=0;
+                    while (slot<ELF_FD_SLOTS&&vm->linux_files[slot].open) ++slot;
+                    if (r[DI]&~UINT64_C(0x80000)) r[AX]=(uint64_t)(int64_t)-22;
+                    else if (slot==ELF_FD_SLOTS) r[AX]=(uint64_t)(int64_t)-24;
+                    else {
+                        memset(&vm->linux_files[slot],0,sizeof(vm->linux_files[slot]));
+                        vm->linux_files[slot].open=true;
+                        vm->linux_files[slot].descriptor_flags=!!r[DI];
+                        vm->elf_space->epoll[slot]=true;
+                        memset(vm->elf_space->watches[slot],0,sizeof(vm->elf_space->watches[slot]));
+                        r[AX]=slot+3;
+                    }
+                } else if (r[AX]==233&&vm->elf_space) {
+                    uint64_t ep=r[DI],op=r[SI],fd=r[DX];
+                    if (ep<3||ep>=ELF_FD_LIMIT||!vm->linux_files[ep-3].open||
+                        fd>=ELF_FD_LIMIT||(fd>=3&&!vm->linux_files[fd-3].open)) r[AX]=(uint64_t)(int64_t)-9;
+                    else if (ep==fd||!vm->elf_space->epoll[ep-3]||op<1||op>3) r[AX]=(uint64_t)(int64_t)-22;
+                    else {
+                        struct elf_watch *w=&vm->elf_space->watches[ep-3][fd];
+                        const uint8_t *event=op==2?NULL:read_memory(vm,r[10],12);
+                        if (op!=2&&!event) r[AX]=(uint64_t)(int64_t)-14;
+                        else if (op==1&&w->active) r[AX]=(uint64_t)(int64_t)-17;
+                        else if (op!=1&&!w->active) r[AX]=(uint64_t)(int64_t)-2;
+                        else {
+                            if (op==2) w->active=false;
+                            else *w=(struct elf_watch){.active=true,.events=le32(event),.data=read_pointer(event+4,8)};
+                            r[AX]=0;
+                        }
+                    }
+                } else if ((r[AX]==7||r[AX]==271||r[AX]==232||r[AX]==281)&&vm->elf_space) {
+                    struct linux_thread_state *thread=&vm->elf_space->threads[vm->linux_current_thread];
+                    bool epoll=r[AX]!=7&&r[AX]!=271;
+                    uint64_t n=epoll?ELF_FD_LIMIT:r[SI];
+                    int timeout=(int32_t)r[epoll?10:DX];
+                    int poll_error=0;
+                    if (r[AX]==271) {
+                        timeout=-1;
+                        if (r[DX]) {
+                            const uint8_t *ts=read_memory(vm,r[DX],16);
+                            if (!ts) poll_error=-14;
+                            else if ((int64_t)disk_le64(ts)<0||disk_le64(ts+8)>=1000000000) poll_error=-22;
+                            else timeout=disk_le64(ts)>2147482?2147483647:
+                                (int)(disk_le64(ts)*1000+(disk_le64(ts+8)+999999)/1000000);
+                        }
+                    }
+                    unsigned limit=epoll&&r[DX]<ELF_FD_LIMIT?r[DX]:ELF_FD_LIMIT;
+                    uint8_t *fds=epoll?memory(vm,r[SI],12*limit):n&&n<=ELF_FD_LIMIT?memory(vm,r[DI],8*n):NULL;
+                    if (poll_error) r[AX]=(int64_t)poll_error;
+                    else if (epoll&&(r[DI]<3||r[DI]>=ELF_FD_LIMIT||!vm->linux_files[r[DI]-3].open)) r[AX]=(uint64_t)(int64_t)-9;
+                    else if (epoll&&(!vm->elf_space->epoll[r[DI]-3]||(int32_t)r[DX]<=0)) r[AX]=(uint64_t)(int64_t)-22;
+                    else if (n>ELF_FD_LIMIT) r[AX]=(uint64_t)(int64_t)-22;
+                    else if (n&&!fds) r[AX]=(uint64_t)(int64_t)-14;
+                    else {
+                        unsigned ready=0;
+                        for (unsigned i=0;i<n&&ready<limit;i++) {
+                            struct elf_watch *w=epoll?&vm->elf_space->watches[r[DI]-3][i]:NULL;
+                            if (w&&(!w->active||w->disabled)) continue;
+                            uint8_t *entry=fds+(epoll?ready*12:i*8);
+                            int fd=epoll?(int)i:(int32_t)le32(entry);
+                            unsigned events=w?w->events:le16(entry+4),result=0;
+                            if (fd>=ELF_FD_LIMIT||(fd>=3&&!vm->linux_files[fd-3].open)) result=32;
+                            else if (fd>=3&&vm->linux_files[fd-3].socket) {
+                                struct elf_socket *s=&elf_sockets[vm->linux_files[fd-3].socket-1];
+                                if (s->network) result=inet_ready(&s->endpoint)&(events|8);
+                                else if (s->netlink) {
+                                    if (s->length>s->offset) result|=events&1;
+                                    else result|=events&4;
+                                }
+                                else if (s->listening||s->notify) {
+                                    if (s->pending||s->length) result|=events&1;
+                                } else if (s->event) {
+                                    if (s->counter) result|=events&1;
+                                    if (s->counter<UINT64_MAX-1) result|=events&4;
+                                } else {
+                                    if (s->length||!s->peer) result|=events&1;
+                                    if (!s->peer) result|=16;
+                                    else if (elf_sockets[s->peer-1].length<sizeof(s->data)) result|=events&4;
+                                }
+                            } else if (fd>=0) result=events&(fd==0?0:fd<3?4:5);
+                            if (w) {
+                                unsigned current=result;
+                                if (events&0x80000000u) result&=~w->last;
+                                w->last=current;
+                                if (!result) continue;
+                                put_u32(entry,result);
+                                put_pointer(entry+4,w->data,8);
+                                w->disabled=(events&0x40000000u)!=0;
+                            } else put_pointer(entry+6,result,2);
+                            ready+=result!=0;
+                        }
+                        bool retry=!ready&&timeout<0;
+                        if (!ready&&timeout>0) {
+                            uint64_t sec,ns;
+                            if (elf_monotonic_time(&sec,&ns)) {
+                                uint64_t now=sec*1000+ns/1000000;
+                                if (!thread->poll_deadline) thread->poll_deadline=now+timeout;
+                                retry=now<thread->poll_deadline;
+                            }
+                        }
+                        /* Retry after the scheduler gives socket peers a turn. */
+                        if (retry) vm->cpu.ip-=2;
+                        else { thread->poll_deadline=0; r[AX]=ready; }
+                    }
+#endif
+                } else if (r[AX]==24) {
+                    r[AX]=0; /* sched_yield; the syscall epilogue rotates Linux workers. */
+                } else if (r[AX]==273) {
+                    r[AX]=r[SI]==24&&read_memory(vm,r[DI],24)?0:(uint64_t)(int64_t)-22;
+                } else if (r[AX]==334) {
+                    r[AX]=(uint64_t)(int64_t)-38; /* rseq is optional; libc falls back. */
+                } else if (r[AX]==158) {
+                    if ((uint32_t)r[DI]==0x1002) { vm->linux_fs_base=r[SI]; r[AX]=0; }
+                    else if ((uint32_t)r[DI]==0x1003) {
+                        uint8_t *out=memory(vm,r[SI],8);
+                        if (!out) r[AX]=(uint64_t)(int64_t)-14;
+                        else { put_pointer(out,vm->linux_fs_base,8); r[AX]=0; }
+                    } else r[AX]=(uint64_t)(int64_t)-22;
+                } else if (r[AX]==20) {
+                    if (elf_stdio(vm,r[DI])<2||r[DX]>1024) r[AX]=(uint64_t)(int64_t)-22;
+                    else {
+                        uint64_t total=0;
+                        bool valid=true;
+                        for (uint64_t i=0;i<r[DX];++i) {
+                            const uint8_t *entry=read_memory(vm,r[SI]+16*i,16);
+                            if (!entry) { valid=false; break; }
+                            uint64_t address=read_pointer(entry,8),length=read_pointer(entry+8,8);
+                            const uint8_t *bytes=read_memory(vm,address,length);
+                            if (!bytes||length>SIZE_MAX-total) { valid=false; break; }
+                            if (elf_stdio(vm,r[DI])!=4) printn(bytes,(size_t)length);
+                            total+=length;
+                        }
+                        r[AX]=valid?total:(uint64_t)(int64_t)-14;
+                    }
+                } else if (r[AX]==9&&vm->elf_space) {
+                    uint64_t requested=r[DI],length=r[SI],flags=r[10];
+                    uint64_t start=vm->elf_map_next;
+                    uint64_t fd=r[8],offset=r[9];
+                    bool fixed=(flags&0x10)!=0,anonymous=(flags&0x20)!=0;
+                    if (fixed) start=requested;
+                    uint64_t size=length>UINT64_MAX-4095?0:(length+4095)&~UINT64_C(4095);
+                    bool executable=(r[DX]&4)!=0;
+                    bool memfd=!anonymous&&fd>=3&&fd<ELF_FD_LIMIT&&vm->linux_files[fd-3].open&&
+                        vm->linux_files[fd-3].memfd;
+                    struct elf_tmp_file *shared=NULL;
+                    if (!anonymous&&fd>=3&&fd<ELF_FD_LIMIT&&vm->linux_files[fd-3].open&&vm->linux_files[fd-3].temporary)
+                        shared=&elf_tmp_files[vm->linux_files[fd-3].temp_slot-1];
+                    if (memfd||shared) {
+                        uint64_t mem_size=((shared?shared->length:vm->linux_files[fd-3].mem_size)+4095)&~UINT64_C(4095);
+                        if (!size||(offset&4095)||offset>mem_size||size>mem_size-offset)
+                            r[AX]=(uint64_t)(int64_t)-22;
+                        else if (vm->linux_files[fd-3].readonly&&(r[DX]&2))
+                            r[AX]=(uint64_t)(int64_t)-13;
+                        else if (fixed||(flags&3)!=1||(r[DX]&~UINT64_C(3)))
+                            r[AX]=(uint64_t)(int64_t)-95;
+                        else if (vm->elf_space->backing_count==sizeof(vm->elf_space->backing)/sizeof(*vm->elf_space->backing))
+                            r[AX]=(uint64_t)(int64_t)-12;
+                        else if (shared&&!elf_tmp_reserve(vm,shared,shared->length,true))
+                            r[AX]=(uint64_t)(int64_t)-12;
+                        else {
+                            r[AX]=elf_reserve(vm,requested,size);
+                            if (shared&&(int64_t)r[AX]>0) shared->mapped=true;
+                            if ((int64_t)r[AX]>0)
+                                vm->elf_space->backing[vm->elf_space->backing_count++]=(struct elf_backing){
+                                    r[AX],r[AX]+size,(shared?shared->data:vm->linux_files[fd-3].mem_data)+(size_t)offset,(unsigned)r[DX],
+                                    vm->linux_files[fd-3].readonly,true
+                                };
+                        }
+                    } else if (anonymous&&fixed&&requested>=UINT64_C(1)<<32&&size&&vm->elf_dynamic) {
+                        int result=elf_protect_high(vm,requested,size,r[DX]);
+                        if (!result) {
+                            for (unsigned i=0;i<vm->elf_space->backing_count;i++) {
+                                struct elf_backing *b=&vm->elf_space->backing[i];
+                                if (b->start>=requested&&b->end<=requested+size&&!b->shared)
+                                    memset(b->bytes,0,b->end-b->start);
+                            }
+                        }
+                        r[AX]=result?(uint64_t)(int64_t)result:requested;
+                    } else if (anonymous&&!fixed&&r[DX]==0&&vm->elf_dynamic&&
+                        ((vm->long_mode&&size>=(UINT64_C(64)<<20))||requested>=UINT64_C(1)<<32||size>vm->elf_map_limit-start)) {
+                        r[AX]=elf_reserve(vm,requested,size);
+                    } else if ((executable&&vm->code_count==sizeof(vm->code)/sizeof(*vm->code))||
+                        !size||(start&4095)||start<vm->base||start>vm->elf_map_limit||
+                        size>vm->elf_map_limit-start||(!anonymous&&
+                        (fd<3||fd>=ELF_FD_LIMIT||!vm->linux_files[fd-3].open||vm->linux_files[fd-3].socket||vm->linux_files[fd-3].stdio||(offset&4095))))
+                        r[AX]=(uint64_t)(int64_t)-12;
+                    else {
+                        uint8_t *out=vm->elf_space->storage+(size_t)(start-vm->base);
+                        memset(out,0,(size_t)size);
+                        bool okay=true;
+                        if (!anonymous) {
+                            struct exfat_node *node=&vm->linux_files[fd-3].node;
+                            uint64_t available=offset<node->length?node->length-offset:0;
+                            if (available>length) available=length;
+                            if (available) okay=exfat_read(node,offset,out,(size_t)available);
+                        }
+                        if (!okay) r[AX]=(uint64_t)(int64_t)-5;
+                        else {
+                            if (executable) {
+                                vm->code[vm->code_count++]=(struct code_range){start,start+size};
+#ifdef ORUX_TRACE_ELF
+                                if (!anonymous) {
+                                    print("ELF map "); number(vm->linux_files[fd-3].node.cluster); print(" ");
+                                    number((uint32_t)start); print(" "); number((uint32_t)size);
+                                    print(" "); number((uint32_t)offset); print("\n");
+                                }
+#endif
+                            }
+                            if (fixed) for (uint64_t i=(start-vm->base)>>12;i<(start+size-vm->base)>>12;i++)
+                                vm->elf_space->write_blocked[i>>3]&=~(1u<<(i&7));
+                            if (!fixed) vm->elf_map_next=start+size;
+                            r[AX]=start;
+                        }
+                    }
+                    if ((int64_t)r[AX]==-12) {
+                        print("ELF mmap ENOMEM addr="); print_guest_address(requested);
+                        print(" size="); print_guest_address(length);
+                        print(" flags="); print_guest_address(flags);
+                        print(" free="); print_guest_address(vm->elf_map_limit-vm->elf_map_next);
+                        print("\n");
+                    }
+                } else if (r[AX]==11&&r[DI]>=UINT64_C(1)<<32&&vm->elf_dynamic) {
+                    r[AX]=(uint64_t)(int64_t)elf_unreserve(vm,r[DI],r[SI]);
+                } else if (r[AX]==11) {
+                    /* Keep low guest mappings reserved; the current runner has no page unmap table. */
+                    r[AX]=0;
+                } else if (r[AX]==10&&r[DI]>=UINT64_C(1)<<32&&vm->elf_dynamic) {
+                    r[AX]=(uint64_t)(int64_t)elf_protect_high(vm,r[DI],r[SI],r[DX]);
+                } else if (r[AX]==10&&vm->elf_space) {
+                    uint64_t offset=r[DI]-vm->base;
+                    if ((r[DI]&4095)||(r[DX]&~UINT64_C(7))) r[AX]=(int64_t)-22;
+                    else if (offset>=vm->elf_space->size||r[SI]>vm->elf_space->size-offset) r[AX]=(int64_t)-12;
+                    else {
+                        for (uint64_t i=offset>>12;i<(offset+r[SI]+4095)>>12;i++) {
+                            uint8_t *bits=&vm->elf_space->write_blocked[i>>3];
+                            if (r[DX]&2) *bits&=~(1u<<(i&7));
+                            else *bits|=1u<<(i&7);
+                        }
+                        r[AX]=0;
+                    }
+                } else if (r[AX]==10) r[AX]=0;
+                else if (r[AX]==12) {
+                    if (!vm->image_used) vm->image_used=(uint32_t)(vm->base+ARENA-(vm->elf_space?ELF_STACK_BYTES:STACK_BYTES));
+                    r[AX]=vm->image_used;
+                } else { print("syscall "); number((uint32_t)r[AX]); print("\n"); r[AX]=(uint64_t)(int64_t)-38; }
+                if (vm->elf_path&&eq(vm->elf_path,"/opt/google/chrome/chrome")&&
+                    (fd_trace_nr==3||fd_trace_nr==32||fd_trace_nr==33||fd_trace_nr==41||
+                     fd_trace_nr==42||fd_trace_nr==43||fd_trace_nr==44||fd_trace_nr==45||
+                     fd_trace_nr==46||fd_trace_nr==47||fd_trace_nr==48||fd_trace_nr==49||
+                     fd_trace_nr==50||fd_trace_nr==51||fd_trace_nr==52||fd_trace_nr==53||
+                     fd_trace_nr==54||fd_trace_nr==55||fd_trace_nr==72||fd_trace_nr==257||
+                     fd_trace_nr==233||fd_trace_nr==285||fd_trace_nr==288||fd_trace_nr==290||fd_trace_nr==291||fd_trace_nr==292||
+                     fd_trace_nr==293||fd_trace_nr==294||fd_trace_nr==319)) {
+                    print("Chrome fd pid="); number(vm->pid); print(" nr="); number((uint32_t)fd_trace_nr);
+                    print(" a0="); number((uint32_t)fd_trace_a0); print(" a1="); number((uint32_t)fd_trace_a1);
+                    if (fd_trace_nr==257) {
+                        const char *path=win_string(vm,fd_trace_a1,1024);
+                        print(" path="); if (path) print(path); else print("<invalid>");
+                    }
+                    print(" a2="); number((uint32_t)r[DX]);
+                    print(" ret="); number((uint32_t)r[AX]); print("\n");
+                }
+                if (vm->linux_thread_count>1) (void)elf_thread_schedule(vm);
+            } else if (next==0x18||next==0x0d) {
+                uint64_t ignored;
+                if (!fetch(vm,1,&modrm)||(modrm>>6)==3||((modrm>>3)&7)>3||
+                    !operand_address(vm,modrm,rex,&ignored)) break;
+                /* Cache hints do not change the guest's architectural state. */
+            } else if (next==0x1f) {
+                uint64_t ignored;
+                if (!fetch(vm,1,&modrm)) break;
+                if ((modrm>>6)!=3&&!operand_address(vm,modrm,rex,&ignored)) break;
+             } else if (next>=0x80&&next<=0x8f) {
+                uint32_t displacement;
+                if (!fetch(vm,4,&displacement)) break;
+                if (guest_condition(vm,next-0x80)) vm->cpu.ip+=(int32_t)displacement;
+            } else if (next>=0xc8&&next<=0xcf) {
+                unsigned reg=next-0xc8+((rex&1)?8:0);
+                r[reg]=(rex&8)?__builtin_bswap64(r[reg]):__builtin_bswap32((uint32_t)r[reg]);
+            } else if (next==0xc0||next==0xc1) {
+                if (!fetch(vm,1,&modrm)) break;
+                unsigned width=next==0xc0?1:(rex&8)?8:4;
+                unsigned src=((modrm>>3)&7)+((rex&4)?8:0);
+                unsigned dst=(modrm&7)+((rex&1)?8:0);
+                unsigned src_shift=0,dst_shift=0;
+                if (width==1&&!rex_present&&src>=4) { src-=4; src_shift=8; }
+                uint8_t *target=NULL;
+                if ((modrm>>6)!=3) {
+                    uint64_t address;
+                    if (!operand_address(vm,modrm,rex,&address)) break;
+                    if (fs_override) address+=vm->linux_fs_base;
+                    target=memory(vm,address,width);
+                    if (!target) break;
+                } else {
+                    if (locked) break;
+                    if (width==1&&!rex_present&&dst>=4) { dst-=4; dst_shift=8; }
+                }
+                uint64_t mask=width==8?UINT64_MAX:width==4?UINT32_MAX:UINT8_MAX;
+                uint64_t left=target?read_pointer(target,width):(r[dst]>>dst_shift)&mask;
+                uint64_t right=(r[src]>>src_shift)&mask;
+                uint64_t result=(left+right)&mask,sign=UINT64_C(1)<<(8*width-1);
+                if (width==1) r[src]=(r[src]&~(mask<<src_shift))|(left<<src_shift);
+                else r[src]=left;
+                if (target) put_pointer(target,result,width);
+                else if (width==1) r[dst]=(r[dst]&~(mask<<dst_shift))|(result<<dst_shift);
+                else r[dst]=result;
+                vm->cpu.zero=result==0;
+                vm->cpu.carry=result<left;
+                vm->cpu.sign=(result&sign)!=0;
+                vm->cpu.overflow=((left^result)&(right^result)&sign)!=0;
+            } else if (next==0xb0||next==0xb1) {
+                if (!fetch(vm,1,&modrm)||(modrm>>6)==3) break;
+                uint64_t address;
+                if (!operand_address(vm,modrm,rex,&address)) break;
+                if (fs_override) address+=vm->linux_fs_base;
+                unsigned width=next==0xb0?1:(rex&8)?8:4;
+                uint8_t *target=memory(vm,address,width);
+                if (!target) break;
+                unsigned reg=((modrm>>3)&7)+((rex&4)?8:0);
+                uint64_t previous=width==1?*target:read_pointer(target,width);
+                uint64_t accumulator=width==1?(uint8_t)r[AX]:width==8?r[AX]:(uint32_t)r[AX];
+                uint64_t result=accumulator-previous;
+                uint64_t sign=width==1?128:width==8?UINT64_C(1)<<63:UINT64_C(1)<<31;
+                vm->cpu.zero=accumulator==previous;
+                vm->cpu.carry=accumulator<previous;
+                vm->cpu.sign=(result&sign)!=0;
+                vm->cpu.overflow=((accumulator^previous)&(accumulator^result)&sign)!=0;
+                /* Guest instructions execute serially in the interpreter. */
+                if (width==1) {
+                    if (vm->cpu.zero) *target=(uint8_t)(!rex_present&&reg>=4?r[reg-4]>>8:r[reg]);
+                    else r[AX]=(r[AX]&~UINT64_C(255))|previous;
+                } else if (vm->cpu.zero) put_pointer(target,r[reg],width);
+                else r[AX]=previous;
+            } else if (next==0xa4||next==0xa5||next==0xac||next==0xad) {
+                /* SHLD / SHRD consume bits from the second register. */
+                if (!fetch(vm,1,&modrm)) break;
+                unsigned bits=(rex&8)?64:32;
+                unsigned dst=(modrm&7)+((rex&1)?8:0);
+                unsigned src=((modrm>>3)&7)+((rex&4)?8:0);
+                uint64_t mask=bits==64?UINT64_MAX:UINT32_MAX;
+                uint8_t *ptr=NULL;
+                if (modrm<192) {
+                    uint64_t addr;
+                    if (!operand_address(vm,modrm,rex,&addr)) break;
+                    if (!(next&1)&&(modrm&0xc7)==5) ++addr;
+                    if (fs_override) addr+=vm->linux_fs_base;
+                    ptr=memory(vm,addr,bits/8);
+                    if (!ptr) break;
+                }
+                uint32_t count=r[CX];
+                if (!(next&1)&&!fetch(vm,1,&count)) break;
+                count&=bits-1;
+                if (!count) continue;
+                uint64_t a=(ptr?read_pointer(ptr,bits/8):r[dst])&mask,b=r[src]&mask;
+                bool right=next&8;
+                uint64_t result=(right?(a>>count)|(b<<(bits-count)):
+                                       (a<<count)|(b>>(bits-count)))&mask;
+                vm->cpu.carry=(a>>(right?count-1:bits-count))&1;
+                vm->cpu.sign=result>>(bits-1);
+                vm->cpu.zero=!result;
+                vm->cpu.parity=!__builtin_parity((uint8_t)result);
+                if (count==1) vm->cpu.overflow=(a^result)>>(bits-1);
+                if (ptr) put_pointer(ptr,result,bits/8);
+                else r[dst]=result;
+            } else if (next==0xaf) {
+                if (!fetch(vm,1,&modrm)) break;
+                unsigned dest=((modrm>>3)&7)+((rex&4)?8:0);
+                unsigned width=(rex&8)?8:4;
+                uint64_t value;
+                if ((modrm>>6)==3) value=r[(modrm&7)+((rex&1)?8:0)];
+                else {
+                    uint64_t address;
+                    if (!operand_address(vm,modrm,rex,&address)) break;
+                    if (fs_override) address+=vm->linux_fs_base;
+                    const uint8_t *source=read_memory(vm,address,width);
+                    if (!source) break;
+                    value=read_pointer(source,width);
+                }
+                bool overflow;
+                if (width==4) {
+                    int32_t product;
+                    overflow=__builtin_mul_overflow((int32_t)r[dest],(int32_t)value,&product);
+                    r[dest]=(uint32_t)product;
+                } else {
+#ifdef __x86_64__
+                    int64_t product;
+                    overflow=__builtin_mul_overflow((int64_t)r[dest],(int64_t)value,&product);
+                    r[dest]=(uint64_t)product;
+#else
+                    break;
+#endif
+                }
+                vm->cpu.carry=vm->cpu.overflow=overflow;
+            } else if (next==0xae) {
+                if (!fetch(vm,1,&modrm)) break;
+                if (modrm==0xe8||modrm==0xf0||modrm==0xf8) continue; /* fences */
+                if (modrm>=192) break;
+                unsigned group=(modrm>>3)&7;
+                if (group>3) break;
+                uint64_t address;
+                if (!operand_address(vm,modrm,rex,&address)) break;
+                if (fs_override) address+=vm->linux_fs_base;
+                if (group==2||group==3) {
+                    uint8_t *p=memory_access(vm,address,4,group==3,NULL);
+                    if (!p) break;
+                    if (group==3) memcpy(p,vm->cpu.fx_legacy+24,4);
+                    else {
+                        if (le32(p)&~UINT32_C(0xffff)) break;
+                        memcpy(vm->cpu.fx_legacy+24,p,4);
+                    }
+                    continue;
+                }
+                if (address&15) break;
+                if (group==0) {
+                    uint8_t *area=memory(vm,address,512);
+                    if (!area) break;
+                    memcpy(area,vm->cpu.fx_legacy,160);
+                    put_pointer(area+28,0xffff,4);
+                    memcpy(area+160,vm->cpu.xmm,sizeof(vm->cpu.xmm));
+                    memset(area+416,0,48);
+                } else {
+                    const uint8_t *area=read_memory(vm,address,512);
+                    if (!area||(le32(area+24)&~UINT32_C(0xffff))) break;
+                    memcpy(vm->cpu.fx_legacy,area,160);
+                    memcpy(vm->cpu.xmm,area+160,sizeof(vm->cpu.xmm));
+                }
+            } else if (next==0xba) {
+                if (!fetch(vm,1,&modrm)) break;
+                unsigned group=(modrm>>3)&7, width=(rex&8)?8:4;
+                bool indirect=(modrm>>6)!=3;
+                if (group<4||(locked&&(!indirect||group==4))) break;
+                uint64_t address=0;
+                if (indirect) {
+                    if (!operand_address(vm,modrm,rex,&address)) break;
+                    if ((modrm>>6)==0&&(modrm&7)==5) ++address;
+                    if (fs_override) address+=vm->linux_fs_base;
+                }
+                uint32_t index;
+                if (!fetch(vm,1,&index)) break;
+                uint8_t *target=indirect?memory_access(vm,address,width,group!=4,NULL):NULL;
+                if (indirect&&!target) break;
+                unsigned reg=(modrm&7)+((rex&1)?8:0);
+                uint64_t original=target?read_pointer(target,width):r[reg];
+                uint64_t bit=UINT64_C(1)<<(index&(width*8-1));
+                vm->cpu.carry=(original&bit)!=0;
+                if (group!=4) {
+                    uint64_t result=group==5?original|bit:group==6?original&~bit:original^bit;
+                    if (target) put_pointer(target,result,width);
+                    else r[reg]=width==8?result:(uint32_t)result;
+                }
+            } else if (next==0xa3||next==0xab||next==0xb3||next==0xbb) {
+                if (!fetch(vm,1,&modrm)||(locked&&(modrm>=192||next==0xa3))) break;
+                unsigned base=(modrm&7)+((rex&1)?8:0);
+                unsigned index=((modrm>>3)&7)+((rex&4)?8:0);
+                uint64_t mask=UINT64_C(1)<<(r[index]&((rex&8)?63:31));
+                unsigned width=(rex&8)?8:4;
+                uint8_t *target=NULL;
+                if (modrm<192) {
+                    uint64_t address;
+                    if (!operand_address(vm,modrm,rex,&address)) break;
+                    if (fs_override) address+=vm->linux_fs_base;
+                    int64_t bit=width==8?(int64_t)r[index]:(int32_t)r[index];
+                    address+=(bit>>(width==8?6:5))*width;
+                    target=memory_access(vm,address,width,next!=0xa3,NULL);
+                    if (!target) break;
+                }
+                uint64_t value=target?read_pointer(target,width):r[base];
+                vm->cpu.carry=(value&mask)!=0;
+                if (next!=0xa3) {
+                    if (next==0xab) value|=mask;
+                    else if (next==0xb3) value&=~mask;
+                    else value^=mask;
+                    if (target) put_pointer(target,value,width);
+                    else r[base]=(rex&8)?value:(uint32_t)value;
+                }
+            } else if (next==0xbc||next==0xbd) {
+                if (!fetch(vm,1,&modrm)) break;
+                unsigned dest=((modrm>>3)&7)+((rex&4)?8:0);
+                uint64_t value;
+                if ((modrm>>6)==3) value=r[(modrm&7)+((rex&1)?8:0)];
+                else {
+                    uint64_t address;
+                    if (!operand_address(vm,modrm,rex,&address)) break;
+                    const uint8_t *source=read_memory(vm,address,(rex&8)?8:4);
+                    if (!source) break;
+                    value=read_pointer(source,(rex&8)?8:4);
+                }
+                if (!(rex&8)) value=(uint32_t)value;
+                vm->cpu.zero=value==0;
+                if (value) {
+                    uint32_t low=(uint32_t)value, high=(uint32_t)(value>>32);
+                    bool reverse=next==0xbd;
+                    bool use_high=reverse?high!=0:low==0;
+                    uint32_t half=use_high?high:low;
+                    unsigned bit;
+                    if (reverse) __asm__("bsrl %1,%0" : "=r"(bit) : "r"(half));
+                    else __asm__("bsfl %1,%0" : "=r"(bit) : "r"(half));
+                    if (use_high) bit+=32;
+                    r[dest]=bit;
+                }
+            } else if (next>=0x90&&next<=0x9f) {
+                if (!fetch(vm,1,&modrm)) break;
+                uint8_t value=guest_condition(vm,next-0x90);
+                if ((modrm>>6)==3) {
+                    unsigned reg=(modrm&7)+((rex&1)?8:0), shift=0;
+                    if (!rex_present&&reg>=4) { reg-=4; shift=8; }
+                    r[reg]=(r[reg]&~(UINT64_C(255)<<shift))|((uint64_t)value<<shift);
+                } else {
+                    uint64_t address;
+                    if (!operand_address(vm,modrm,rex,&address)) break;
+                    if (fs_override) address+=vm->linux_fs_base;
+                    uint8_t *target=memory(vm,address,1);
+                    if (!target) break;
+                    *target=value;
+                }
+            } else if (next>=0x40&&next<=0x4f) {
+                if (!fetch(vm,1,&modrm)) break;
+                unsigned dest=((modrm>>3)&7)+((rex&4)?8:0);
+                uint64_t value;
+                if ((modrm>>6)==3) value=r[(modrm&7)+((rex&1)?8:0)];
+                else {
+                    uint64_t address;
+                    if (!operand_address(vm,modrm,rex,&address)) break;
+                    unsigned width=(rex&8)?8:4;
+                    const uint8_t *source=read_memory(vm,address,width);
+                    if (!source) break;
+                    value=read_pointer(source,width);
+                }
+                if (guest_condition(vm,next-0x40)) r[dest]=(rex&8)?value:(uint32_t)value;
+                else if (!(rex&8)) r[dest]=(uint32_t)r[dest];
+            } else if (next==0xb6||next==0xb7||next==0xbe||next==0xbf) {
+                if (!fetch(vm,1,&modrm)) break;
+                unsigned dest=((modrm>>3)&7)+((rex&4)?8:0);
+                unsigned width=(next&1)?2:1;
+                uint64_t value;
+                if ((modrm>>6)==3) {
+                    unsigned src=(modrm&7)+((rex&1)?8:0), shift=0;
+                    if (width==1&&!rex_present&&src>=4) { src-=4; shift=8; }
+                    value=(r[src]>>shift)&(width==1?UINT8_MAX:UINT16_MAX);
+                } else {
+                    uint64_t address;
+                    if (!operand_address(vm,modrm,rex,&address)) break;
+                    if (fs_override) address+=vm->linux_fs_base;
+                    const uint8_t *source=read_memory(vm,address,width);
+                    if (!source) break;
+                    value=read_pointer(source,width);
+                }
+                if (next>=0xbe)
+                    value=(uint64_t)(int64_t)(width==1?(int8_t)value:(int16_t)value);
+                r[dest]=(rex&8)?value:(uint32_t)value;
+            } else if (next==0xa2) {
+                uint32_t eax=(uint32_t)r[AX],ebx,ecx=(uint32_t)r[CX],edx;
+                __asm__ volatile("cpuid" : "+a"(eax),"=b"(ebx),"+c"(ecx),"=d"(edx));
+                if ((uint32_t)r[AX]==1) ecx&=0x80002011u; /* Interpreter supports SSE3, CX16 and the hypervisor bit. */
+                if ((uint32_t)r[AX]==7&&(uint32_t)r[CX]==0) { ebx=0; ecx=0; edx=0; }
+                r[AX]=eax; r[BX]=ebx; r[CX]=ecx; r[DX]=edx;
+            } else if (next==0x31) {
+                uint32_t low,high;
+                __asm__ volatile("rdtsc" : "=a"(low),"=d"(high));
+                r[AX]=low;
+                r[DX]=high;
+            } else if ((next>=0x54&&next<=0x57)
+#ifdef __x86_64__
+                       ||(next>=0x58&&next<=0x5f)||next==0x51||next==0xc2
+#endif
+                       ) {
+                if (!fetch(vm,1,&modrm)) break;
+                unsigned dest=((modrm>>3)&7)+((rex&4)?8:0);
+                unsigned src=(modrm&7)+((rex&1)?8:0);
+                uint64_t input[2]={0};
+                if ((modrm>>6)==3) memcpy(input,vm->cpu.xmm[src],16);
+                else {
+                    uint64_t address;
+                    if (!operand_address(vm,modrm,rex,&address)) break;
+                    if (next==0xc2&&(modrm&0xc7)==5) ++address;
+                    if (fs_override) address+=vm->linux_fs_base;
+                    const void *source=read_memory(vm,address,next==0x5a?8:16);
+                    if (!source) break;
+                    memcpy(input,source,next==0x5a?8:16);
+                }
+                if (next>=0x54&&next<=0x57) {
+                    for (unsigned lane=0;lane<2;lane++) {
+                        uint64_t a=vm->cpu.xmm[dest][lane],b=input[lane];
+                        vm->cpu.xmm[dest][lane]=next==0x54?(a&b):next==0x55?(~a&b):next==0x56?(a|b):(a^b);
+                    }
+                    continue;
+                }
+#ifdef __x86_64__
+#define PACKED_PS(ins) __asm__("movups %0, %%xmm0; movups %1, %%xmm1; " ins " %%xmm1, %%xmm0; movups %%xmm0, %0" : "+m"(vm->cpu.xmm[dest]) : "m"(input))
+                switch (next) {
+                    case 0x51: PACKED_PS("sqrtps"); break;
+                    case 0x58: PACKED_PS("addps"); break;
+                    case 0x59: PACKED_PS("mulps"); break;
+                    case 0x5a: PACKED_PS("cvtps2pd"); break;
+                    case 0x5b: PACKED_PS("cvtdq2ps"); break;
+                    case 0x5c: PACKED_PS("subps"); break;
+                    case 0x5d: PACKED_PS("minps"); break;
+                    case 0x5e: PACKED_PS("divps"); break;
+                    case 0x5f: PACKED_PS("maxps"); break;
+                    case 0xc2: {
+                        uint32_t predicate;
+                        if (!fetch(vm,1,&predicate)) return false;
+                        switch (predicate&7) {
+                            case 0: PACKED_PS("cmpeqps"); break;
+                            case 1: PACKED_PS("cmpltps"); break;
+                            case 2: PACKED_PS("cmpleps"); break;
+                            case 3: PACKED_PS("cmpunordps"); break;
+                            case 4: PACKED_PS("cmpneqps"); break;
+                            case 5: PACKED_PS("cmpnltps"); break;
+                            case 6: PACKED_PS("cmpnleps"); break;
+                            case 7: PACKED_PS("cmpordps"); break;
+                        }
+                    }
+                }
+#undef PACKED_PS
+#endif
+            } else if (next==0x12||next==0x16) {
+                if (!fetch(vm,1,&modrm)) break;
+                unsigned dest=((modrm>>3)&7)+((rex&4)?8:0);
+                unsigned lane=next==0x16;
+                if ((modrm>>6)==3) vm->cpu.xmm[dest][lane]=vm->cpu.xmm[(modrm&7)+((rex&1)?8:0)][1-lane];
+                else {
+                    uint64_t address;
+                    if (!operand_address(vm,modrm,rex,&address)) break;
+                    if (fs_override) address+=vm->linux_fs_base;
+                    const uint8_t *source=read_memory(vm,address,8);
+                    if (!source) break;
+                    vm->cpu.xmm[dest][lane]=read_pointer(source,8);
+                }
+#ifdef __x86_64__
+            } else if (next==0x2e||next==0x2f) {
+                if (!fetch(vm,1,&modrm)) break;
+                uint32_t left=(uint32_t)vm->cpu.xmm[((modrm>>3)&7)+((rex&4)?8:0)][0],right;
+                if ((modrm>>6)==3) right=(uint32_t)vm->cpu.xmm[(modrm&7)+((rex&1)?8:0)][0];
+                else {
+                    uint64_t address;
+                    if (!operand_address(vm,modrm,rex,&address)) break;
+                    if (fs_override) address+=vm->linux_fs_base;
+                    const uint8_t *source=read_memory(vm,address,4);
+                    if (!source) break;
+                    right=le32(source);
+                }
+                uint8_t below,equal;
+                __asm__ volatile("movd %2, %%xmm0; ucomiss %3, %%xmm0; setb %0; sete %1"
+                    : "=qm"(below),"=qm"(equal) : "r"(left),"m"(right) : "cc");
+                vm->cpu.parity=below&&equal;
+                vm->cpu.carry=below;
+                vm->cpu.zero=equal;
+                vm->cpu.sign=vm->cpu.overflow=false;
+#endif
+            } else if (next==0x14||next==0x15||next==0xc6) {
+                /* UNPCKLPS, UNPCKHPS and SHUFPS preserve the raw lane bits. */
+                if (!fetch(vm,1,&modrm)) break;
+                unsigned dest=((modrm>>3)&7)+((rex&4)?8:0);
+                unsigned src=(modrm&7)+((rex&1)?8:0);
+                const uint8_t *right=(const uint8_t *)vm->cpu.xmm[src];
+                if (modrm<192) {
+                    uint64_t address;
+                    if (!operand_address(vm,modrm,rex,&address)) break;
+                    if (next==0xc6&&(modrm&0xc7)==5) ++address;
+                    if (fs_override) address+=vm->linux_fs_base;
+                    right=read_memory(vm,address,16);
+                    if (!right) break;
+                }
+                uint32_t a[4],b[4],result[4],control;
+                memcpy(a,vm->cpu.xmm[dest],16);
+                memcpy(b,right,16);
+                if (next==0xc6) {
+                    if (!fetch(vm,1,&control)) break;
+                    for (unsigned i=0;i<4;i++) result[i]=(i<2?a:b)[(control>>(2*i))&3];
+                } else {
+                    unsigned start=next==0x14?0:2;
+                    for (unsigned i=0;i<2;i++) {
+                        result[2*i]=a[start+i];
+                        result[2*i+1]=b[start+i];
+                    }
+                }
+                memcpy(vm->cpu.xmm[dest],result,16);
+            } else if (next==0x50) {
+                if (!fetch(vm,1,&modrm)||modrm<192) break;
+                unsigned dest=((modrm>>3)&7)+((rex&4)?8:0);
+                unsigned src=(modrm&7)+((rex&1)?8:0);
+                const uint8_t *lanes=(const uint8_t *)vm->cpu.xmm[src];
+                unsigned mask=0;
+                for (unsigned i=0;i<4;i++) mask|=(lanes[4*i+3]>>7)<<i;
+                r[dest]=mask;
+            } else if (next==0x10||next==0x28) {
+                if (!fetch(vm,1,&modrm)) break;
+                unsigned dest=((modrm>>3)&7)+((rex&4)?8:0);
+                if ((modrm>>6)==3) {
+                    unsigned src=(modrm&7)+((rex&1)?8:0);
+                    if (src!=dest) memcpy(vm->cpu.xmm[dest],vm->cpu.xmm[src],16);
+                } else {
+                    uint64_t address;
+                    if (!operand_address(vm,modrm,rex,&address)) break;
+                    if (fs_override) address+=vm->linux_fs_base;
+                    if (next==0x28&&(address&15)) break;
+                    const uint8_t *source=read_memory(vm,address,16);
+                    if (!source) break;
+                    memcpy(vm->cpu.xmm[dest],source,16);
+                }
+            } else if (next==0x13||next==0x17) {
+                if (!fetch(vm,1,&modrm)||(modrm>>6)==3) break;
+                uint64_t address;
+                if (!operand_address(vm,modrm,rex,&address)) break;
+                if (fs_override) address+=vm->linux_fs_base;
+                uint8_t *destination=memory(vm,address,8);
+                if (!destination) break;
+                unsigned src=((modrm>>3)&7)+((rex&4)?8:0);
+                put_pointer(destination,vm->cpu.xmm[src][next==0x17],8);
+            } else if (next==0x29||next==0x11) {
+                if (!fetch(vm,1,&modrm)||(modrm>>6)==3) break;
+                uint64_t address;
+                if (!operand_address(vm,modrm,rex,&address)||(next==0x29&&(address&15))) break;
+                uint8_t *destination=memory(vm,address,16);
+                if (!destination) break;
+                memcpy(destination,vm->cpu.xmm[((modrm>>3)&7)+((rex&4)?8:0)],16);
+            } else break;
+            continue;
+        }
+        if (op==0x8f) {
+            if (!fetch(vm,1,&arg)||(arg&0x38)) break;
+            const uint8_t *top=read_memory(vm,r[SP],word);
+            if (!top) break;
+            uint64_t value=read_pointer(top,word);
+            /* POP computes an RSP-relative destination after advancing RSP. */
+            r[SP]+=word;
+            if (arg>=192) r[(arg&7)+((rex&1)?8:0)]=value;
+            else {
+                uint64_t address;
+                if (!operand_address(vm,arg,rex,&address)) { r[SP]-=word; break; }
+                uint8_t *target=memory(vm,address+(fs_override?vm->linux_fs_base:0),word);
+                if (!target) { r[SP]-=word; break; }
+                put_pointer(target,value,word);
+            }
+            continue;
         }
         if (op>=0xb8&&op<=0xbf) {
             if (!fetch(vm,4,&arg)) break;
@@ -283,53 +8827,306 @@ static bool interpret(struct vm *vm) {
                 value|=(uint64_t)arg<<32;
             }
             r[op-0xb8+((rex&1)?8:0)]=value;
-        } else if (op==0x31||op==0x89||op==0x85) {
-            if (!fetch(vm,1,&arg)||arg<0xc0) break;
-            unsigned dst=(arg&7)+((rex&1)?8:0), src=((arg>>3)&7)+((rex&4)?8:0);
-            uint64_t value=op==0x31?r[dst]^r[src]:r[src];
-            if (op==0x85) {
-                value=r[dst]&r[src];
-                vm->zero=(rex&8?value:(uint32_t)value)==0;
-            } else r[dst]=rex&8?value:(uint32_t)value;
-        } else if ((op==0x74||op==0x75||op==0xeb)&&!rex) {
+        } else if (op==0x01||op==0x03||op==0x09||op==0x0b||op==0x11||op==0x13||op==0x19||op==0x1b||op==0x21||op==0x23||op==0x29||op==0x2b||op==0x31||op==0x33||op==0x89||op==0x8b||op==0x85||op==0x39||op==0x3b||op==0x8d) {
             if (!fetch(vm,1,&arg)) break;
-            if (op==0xeb||(op==0x74?vm->zero:!vm->zero)) vm->ip+=(int8_t)arg;
-        } else if (op==0x8d&&vm->long_mode) {
-            if (!fetch(vm,1,&arg)||(arg&0xc7)!=5||(rex&1)) break;
-            unsigned dst=((arg>>3)&7)+((rex&4)?8:0);
-            if (!fetch(vm,4,&arg)) break;
-            uint64_t addr=vm->ip+(int32_t)arg;
-            r[dst]=rex&8?addr:(uint32_t)addr;
-        } else if (op==0x68||op==0x6a||(op>=0x50&&op<=0x57)) {
-            if (vm->long_mode) break;
-            if (op>=0x50&&op<=0x57) arg=(uint32_t)r[op-0x50];
-            else {
-                if (!fetch(vm,op==0x68?4:1,&arg)) break;
-                if (op==0x6a) arg=(uint32_t)(int32_t)(int8_t)arg;
+            if (locked&&arg>=192) break;
+            unsigned rm=(arg&7)+((rex&1)?8:0), reg=((arg>>3)&7)+((rex&4)?8:0);
+            unsigned width=rex&8?8:4;
+            uint8_t *operand=NULL;
+            uint64_t value_rm=r[rm];
+            if (arg<0xc0) {
+                uint64_t address;
+                if (!operand_address(vm,arg,rex,&address)) break;
+                if (fs_override) address+=vm->linux_fs_base;
+                if (op==0x8d) {
+                    r[reg]=width==8?address:(uint32_t)address;
+                    continue;
+                }
+                bool writes=op==0x01||op==0x09||op==0x11||op==0x19||op==0x21||op==0x29||op==0x31||op==0x89;
+                const uint8_t *source=memory_access(vm,address,width,writes,NULL);
+                if (!source) {
+                    if (vm->elf_dynamic) { print("ELF operand "); number((uint32_t)(address>>32)); print("/"); number((uint32_t)address); print("\n"); }
+                    break;
+                }
+                if (writes) operand=(uint8_t *)source;
+                if (op!=0x89) value_rm=read_pointer(source,width);
+            } else if (op==0x8d) break;
+            if (op==0x39||op==0x3b) {
+                uint64_t left=op==0x39?value_rm:r[reg],right=op==0x39?r[reg]:value_rm;
+                if (width==4) { left=(uint32_t)left; right=(uint32_t)right; }
+                if (vm->elf_dynamic&&op==0x3b&&width==8&&vm->linux_fs_base<=UINT64_MAX-0x28) {
+                    const uint8_t *guard=read_memory(vm,vm->linux_fs_base+0x28,8);
+                    if (guard) {
+                        uint64_t canary=read_pointer(guard,8);
+                        if (left!=right&&(left==canary||right==canary)) {
+                            print("ELF guard mismatch at "); print_guest_address(vm->instruction_start);
+                            print(" fs="); print_guest_address(vm->linux_fs_base);
+                            print(" left="); print_guest_address(left);
+                            print(" right="); print_guest_address(right);
+                            print(" bp="); print_guest_address(vm->cpu.r[BP]); print("\n");
+                        }
+                    }
+                }
+                vm->cpu.zero=left==right;
+                vm->cpu.carry=left<right;
+                uint64_t result=left-right;
+                uint64_t signbit=width==8?UINT64_C(1)<<63:UINT64_C(1)<<31;
+                vm->cpu.parity=!__builtin_parity((uint8_t)result);
+                vm->cpu.sign=(result&signbit)!=0;
+                vm->cpu.overflow=((left^right)&(left^result)&signbit)!=0;
+            } else {
+                bool adc=op==0x11||op==0x13, incoming=vm->cpu.carry;
+                uint64_t value=adc?value_rm+r[reg]+incoming:(op==0x21||op==0x23)?value_rm&r[reg]:(op==0x01||op==0x03)?value_rm+r[reg]:op==0x1b?r[reg]-value_rm-incoming:op==0x19?value_rm-r[reg]-vm->cpu.carry:op==0x29?value_rm-r[reg]:op==0x2b?r[reg]-value_rm:(op==0x09||op==0x0b)?value_rm|r[reg]:(op==0x31||op==0x33)?value_rm^r[reg]:op==0x85?value_rm&r[reg]:op==0x8b?value_rm:r[reg];
+                if (width==4) value=(uint32_t)value;
+                uint64_t original_reg=r[reg];
+                if (op==0x8b||op==0x03||op==0x0b||op==0x13||op==0x1b||op==0x23||op==0x2b||op==0x33) r[reg]=value;
+                else if (op!=0x85) {
+                    if (operand) put_pointer(operand,value,width);
+                    else r[rm]=value;
+                }
+                if (op!=0x89&&op!=0x8b) {
+                    bool add=adc||op==0x01||op==0x03,sub=op==0x19||op==0x1b||op==0x29||op==0x2b;
+                    uint64_t left=(op==0x2b||op==0x1b)?original_reg:value_rm, right=(op==0x2b||op==0x1b)?value_rm:original_reg;
+                    if (width==4) { left=(uint32_t)left; right=(uint32_t)right; }
+                    uint64_t sign=width==8?UINT64_C(1)<<63:UINT64_C(1)<<31;
+                    vm->cpu.zero=value==0;
+                    vm->cpu.parity=!__builtin_parity((uint8_t)value);
+                    vm->cpu.sign=(value&sign)!=0;
+                    vm->cpu.carry=add?(value<left||(adc&&incoming&&value==left)):
+                        sub&&(left<right||((op==0x19||op==0x1b)&&incoming&&left==right));
+                    vm->cpu.overflow=add?((~(left^right)&(left^value)&sign)!=0):
+                        sub&&((left^right)&(left^value)&sign)!=0;
+                }
             }
-            r[SP]-=4;
-            uint8_t *p=memory(vm,r[SP],4);
+        } else if (op==0x05||op==0x0d||op==0x25||op==0x2d||op==0x35||op==0x3d) {
+            if (!fetch(vm,4,&arg)) break;
+            bool wide=(rex&8)!=0;
+            uint64_t left=wide?r[AX]:(uint32_t)r[AX];
+            uint64_t right=wide?(uint64_t)(int64_t)(int32_t)arg:arg;
+            uint64_t sign=wide?UINT64_C(1)<<63:UINT64_C(1)<<31;
+            uint64_t value;
+            switch (op) {
+            case 0x05: value=left+right; break;
+            case 0x0d: value=left|right; break;
+            case 0x25: value=left&right; break;
+            case 0x35: value=left^right; break;
+            default: value=left-right; break;
+            }
+            if (!wide) value=(uint32_t)value;
+            if (op!=0x3d) r[AX]=value;
+            bool sub=op==0x2d||op==0x3d;
+            vm->cpu.zero=value==0;
+            vm->cpu.sign=(value&sign)!=0;
+            vm->cpu.carry=op==0x05?value<left:sub&&left<right;
+            vm->cpu.overflow=op==0x05?((~(left^right)&(left^value)&sign)!=0):
+                sub&&((left^right)&(left^value)&sign)!=0;
+        } else if (op>=0xe0&&op<=0xe3) {
+            if (!fetch(vm,1,&arg)) break;
+            bool wide=vm->long_mode&&!vm->address_size_32;
+            if (op!=0xe3) r[CX]=wide?r[CX]-1:(uint32_t)(r[CX]-1);
+            uint64_t counter=wide?r[CX]:(uint32_t)r[CX];
+            if (op==0xe3?!counter:counter&&(op==0xe2||vm->cpu.zero==(op==0xe1)))
+                vm->cpu.ip+=(int8_t)arg;
+        } else if (((op>=0x70&&op<=0x7f)||op==0xeb)&&!rex) {
+            if (!fetch(vm,1,&arg)) break;
+            if (op==0xeb||guest_condition(vm,op-0x70)) vm->cpu.ip+=(int8_t)arg;
+        } else if (op==0x68||op==0x6a||(op>=0x50&&op<=0x57)||(op==0xe8)) {
+            uint64_t value;
+            int32_t displacement=0;
+            if (op>=0x50&&op<=0x57) value=r[op-0x50+((rex&1)?8:0)];
+            else {
+                if (!fetch(vm,op==0x6a?1:4,&arg)) break;
+                if (op==0xe8) { displacement=(int32_t)arg; value=vm->cpu.ip; }
+                else value=(uint64_t)(int64_t)(op==0x6a?(int8_t)arg:(int32_t)arg);
+            }
+            r[SP]-=word;
+            uint8_t *p=memory(vm,r[SP],word);
             if (!p) break;
-            put_u32(p,arg);
-        } else if (op==0xff&&vm->windows) {
-            if (rex||!fetch(vm,1,&arg)||arg!=0x15||!fetch(vm,4,&arg)) break;
-            uint64_t address=vm->long_mode?vm->ip+(int32_t)arg:arg;
-            enum call_result result=windows_call(vm,address);
+            put_u32(p,(uint32_t)value);
+            if (word==8) put_u32(p+4,(uint32_t)(value>>32));
+            vm->cpu.ip+=displacement;
+        } else if ((op==0xe9||op==0xc2||op==0xc3||op==0xc9||(op>=0x58&&op<=0x5f))) {
+            if (op==0xe9) {
+                if (!fetch(vm,4,&arg)) break;
+                vm->cpu.ip+=(int32_t)arg;
+                continue;
+            }
+            unsigned discard=0;
+            if (op==0xc2) {
+                uint32_t high;
+                if (!fetch(vm,1,&arg)||!fetch(vm,1,&high)) break;
+                discard=arg|(high<<8);
+            }
+            if (op==0xc9) r[SP]=r[BP];
+            const uint8_t *p=read_memory(vm,r[SP],word);
+            if (!p) break;
+            uint64_t value=le32(p);
+            if (word==8) value|=(uint64_t)le32(p+4)<<32;
+            bool ret=op==0xc2||op==0xc3;
+            if (ret&&!value&&vm->cpu.once_depth&&r[SP]==vm->cpu.once[vm->cpu.once_depth-1].frame) {
+                if (once_finish(vm)==CALL_FAIL) break;
+                continue;
+            }
+            if (ret&&vm->cpu.locales.callback&&r[SP]==vm->cpu.locales.frame&&!value) {
+                if (locale_next(vm,(uint32_t)r[AX]!=0)==CALL_FAIL) break;
+                continue;
+            }
+            if (ret&&vm->cpu.exception.active&&r[SP]==vm->cpu.exception.callback_stack&&!value) {
+                enum call_result result=exception_return(vm);
+                if (result==CALL_EXIT) return true;
+                if (result==CALL_FAIL) break;
+                continue;
+            }
+            if (ret&&r[SP]==entry_stack&&!value) {
+                if (vm->cpu.attaching) return true;
+                if (vm->parked) vm->cpu.exit_code=(uint32_t)r[AX];
+                else status(vm,(uint32_t)r[AX]);
+                return true;
+            }
+            r[SP]+=word+discard;
+            if (ret) vm->cpu.ip=value;
+            else if (op==0xc9) r[BP]=value;
+            else r[op-0x58+((rex&1)?8:0)]=value;
+        } else if (op==0xff) {
+            if (!fetch(vm,1,&arg)) break;
+            unsigned group=(arg>>3)&7;
+            if (group<=1) {
+                unsigned reg=(arg&7)+((rex&1)?8:0), width=(rex&8)?8:4;
+                uint8_t *target=NULL;
+                uint64_t old;
+                if (arg>=0xc0) {
+                    if (locked) break;
+                    old=width==8?r[reg]:(uint32_t)r[reg];
+                } else {
+                    uint64_t address;
+                    if (!operand_address(vm,arg,rex,&address)) break;
+                    if (fs_override) address+=vm->linux_fs_base;
+                    target=memory(vm,address,width);
+                    if (!target) break;
+                    old=read_pointer(target,width);
+                }
+                uint64_t sign=width==8?UINT64_C(1)<<63:UINT64_C(1)<<31;
+                uint64_t value=group?old-1:old+1;
+                if (width==4) value=(uint32_t)value;
+                /* Guest instructions execute serially, including locked updates. */
+                if (target) put_pointer(target,value,width);
+                else r[reg]=value;
+                vm->cpu.zero=value==0;
+                vm->cpu.sign=(value&sign)!=0;
+                vm->cpu.overflow=old==(group?sign:sign-1);
+                continue;
+            }
+            if (locked) break;
+            if ((group!=2&&group!=4&&group!=6)||(rex&4)) break;
+            uint64_t target;
+            if (arg>=0xc0) target=r[(arg&7)+((rex&1)?8:0)];
+            else {
+                uint64_t address;
+                if (!operand_address(vm,arg,rex,&address)) break;
+                const struct import_slot *slot=windows_import(vm,address);
+                if (slot&&!slot->target) {
+                    if (group==4) {
+                        /* A tail jump reuses the caller's return slot. windows_call
+                           expects SP just above that slot, as for a direct call. */
+                        const uint8_t *ret=read_memory(vm,r[SP],word);
+                        if (!ret) break;
+                        uint64_t resume=read_pointer(ret,word);
+                        if (!executable_address(vm,resume)) break;
+                        r[SP]+=word;
+                        vm->cpu.ip=resume;
+                    } else if (group!=2) break;
+                    enum call_result result=windows_call(vm,slot);
+#ifdef ORUX_TRACE_PE_IMPORTS
+                    print("API "); number(slot->api); print(" "); print_guest_address(r[AX]); print("\n");
+#endif
+                    if (result==CALL_EXIT) return true;
+                    if (result==CALL_FAIL) break;
+                    continue;
+                }
+                const uint8_t *p=read_memory(vm,address,word);
+                if (!p) break;
+                target=le32(p);
+                if (word==8) target|=(uint64_t)le32(p+4)<<32;
+            }
+            if (group==6) {
+                uint8_t *stack=memory(vm,r[SP]-word,word);
+                if (!stack) break;
+                r[SP]-=word;
+                put_pointer(stack,target,word);
+                continue;
+            }
+            if (vm->windows&&!executable_address(vm,target)) break;
+            if (group==2) {
+                uint8_t *stack=memory(vm,r[SP]-word,word);
+                if (!stack) break;
+                r[SP]-=word;
+                put_pointer(stack,vm->cpu.ip,word);
+            }
+            vm->cpu.ip=target;
+        } else if (vm->windows&&op==0xcc&&!rex) {
+#ifdef ORUX_TRACE_PE_IMPORTS
+            for (unsigned j=0;j<1024;j+=8) {
+                const uint8_t *p=read_memory(vm,r[SP]+j,8);
+                if (!p) break;
+                uint64_t addr=disk_le64(p);
+                if (executable_address(vm,addr)) {
+                    print("frame "); print_guest_address(addr-vm->base); print("\n");
+                }
+                const uint8_t *msg=read_memory(vm,addr,100);
+                if (!msg) continue;
+                unsigned n=0;
+                while (n<100&&msg[n]>=32&&msg[n]<127) ++n;
+                if (n>=8) { print("detail "); printn((const char *)msg,n); print("\n"); }
+            }
+#endif
+            --vm->cpu.ip; /* The handler can advance the saved instruction pointer past INT3. */
+            enum call_result result=dispatch_exception(vm,0x80000003u,0,vm->cpu.ip,0,NULL);
             if (result==CALL_EXIT) return true;
             if (result==CALL_FAIL) break;
-        } else if (op==0x83) {
-            if ((rex&7)||!fetch(vm,1,&arg)||(arg!=0xc4&&arg!=0xec)) break;
+        } else if (op==0x83||op==0x81||op==0x15||op==0x1d) {
+            /* ADC/SBB accumulator forms imply the register and opcode extension. */
+            if (op==0x15||op==0x1d) arg=op==0x15?0xd0:0xd8;
+            else if ((rex&4)||!fetch(vm,1,&arg)) break;
+            unsigned action=(arg>>3)&7, reg=(arg&7)+((rex&1)?8:0);
+            uint64_t address=0;
+            unsigned width=(rex&8)?8:4;
+            bool indirect=arg<0xc0;
+            if (indirect&&!operand_address(vm,arg,rex,&address)) break;
+            unsigned immediate_size=op==0x83?1:4;
+            if (indirect&&vm->long_mode&&(arg>>6)==0&&(arg&7)==5) address+=immediate_size;
+            if (indirect&&fs_override) address+=vm->linux_fs_base;
+            uint8_t *target=indirect?memory_access(vm,address,width,action!=7,NULL):NULL;
+            if (indirect&&!target) break;
+            uint64_t original=indirect?read_pointer(target,width):r[reg];
+            if (width==4) original=(uint32_t)original;
             uint32_t delta;
-            if (!fetch(vm,1,&delta)||delta>127) break;
-            uint64_t sp=arg==0xc4?r[SP]+delta:r[SP]-delta;
-            r[SP]=rex&8?sp:(uint32_t)sp;
+            if (!fetch(vm,immediate_size,&delta)) break;
+            uint64_t offset=op==0x83?(uint64_t)(int64_t)(int8_t)delta:(uint64_t)(int64_t)(int32_t)delta;
+            if (width==4) offset=(uint32_t)offset;
+            bool incoming=vm->cpu.carry&&(action==2||action==3);
+            bool addition=action==0||action==2;
+            uint64_t value=addition?original+offset+incoming:action==1?original|offset:action==4?original&offset:action==6?original^offset:original-offset-incoming;
+            if (width==4) value=(uint32_t)value;
+            if (action!=7) {
+                if (target) put_pointer(target,value,width);
+                else r[reg]=value;
+            }
+            uint64_t signbit=width==8?UINT64_C(1)<<63:UINT64_C(1)<<31;
+            bool subtraction=action==3||action==5||action==7;
+            vm->cpu.sign=(value&signbit)!=0;
+            vm->cpu.carry=addition?(value<original||(incoming&&value==original)):
+                subtraction&&(original<offset||(incoming&&original==offset));
+            vm->cpu.overflow=addition?((~(original^offset)&(original^value)&signbit)!=0):
+                subtraction&&((original^offset)&(original^value)&signbit)!=0;
+            vm->cpu.zero=!value;
+            vm->cpu.parity=!__builtin_parity((uint8_t)value);
         } else if (!vm->windows && op==(vm->long_mode?0x0f:0xcd)) {
             if (!fetch(vm,1,&arg)||arg!=(vm->long_mode?0x05:0x80)) break;
-            if (r[AX]==(vm->long_mode?60:1)) { status(r[vm->long_mode?DI:BX]); return true; }
+            if (r[AX]==(vm->long_mode?60:1)) { status(vm,r[vm->long_mode?DI:BX]); return true; }
             if (r[AX]!=(vm->long_mode?1:4)) { r[AX]=(uint32_t)-38; continue; }
             uint64_t fd=r[vm->long_mode?DI:BX], ptr=r[vm->long_mode?SI:CX], len=r[DX];
             if (len>4096||(fd!=1&&fd!=2)) break;
-            const uint8_t *p=memory(vm,ptr,len);
+            const uint8_t *p=read_memory(vm,ptr,len);
             if (!p) break;
             printn(p,len);
             r[AX]=len;
@@ -337,26 +9134,176 @@ static bool interpret(struct vm *vm) {
     }
     return false;
 }
-void execute(const struct file *file) {
+static void execute_source(const struct executable *source) {
+    const struct file *file=source->file;
     if (!file) { print(tr("Program bulunamadi.\n","Program not found.\n")); return; }
-    memset(arena,0,sizeof(arena));
-    struct vm vm={0};
-    if (strlen(file->name)==9) {
-        char name[10];
-        for (unsigned i=0;i<9;++i) {
-            char c=file->name[i];
-            name[i]=c>='A'&&c<='Z'?(char)(c+32):c;
-        }
-        name[9]=0;
-        vm.installer=eq(name,"setup.exe");
+    running_elf=source; memset(render_slots,0,sizeof(render_slots));
+#ifdef ORUX_TRACE_ELF
+    elf_trace_count=0;
+#endif
+    memset(elf_tmp_files,0,sizeof(elf_tmp_files));
+    account_file("/etc/passwd","root:x:0:0:BasicOS:/root:/bin/sh\n",":x:1000:1000:BasicOS:/home/basic:/bin/sh\n");
+    account_file("/etc/group","root:x:0:\n",":x:1000:\n");
+    int watch_slot=elf_tmp_find(watch_limit_path,true);
+    if (watch_slot) {
+        struct elf_tmp_file *limit=&elf_tmp_files[watch_slot-1];
+        unsigned n=ELF_WATCH_COUNT,divisor=1;
+        while (n/divisor>=10) divisor*=10;
+        for (;divisor;divisor/=10) limit->data[limit->length++]='0'+(n/divisor)%10;
+        limit->data[limit->length++]='\n';
     }
+    memset(elf_dir_modes,0,sizeof(elf_dir_modes));
+    struct vm vm={.pid=1,.elf_path=file->name,.cpu={.tid=1},.installer=same_library(file->name,"setup.exe")};
+    if (source->arguments) strcopy(vm.elf_arguments,source->arguments,sizeof(vm.elf_arguments));
+    put_pointer(vm.cpu.fx_legacy,0x037f,2);
+    put_pointer(vm.cpu.fx_legacy+24,0x1f80,4);
     bool valid=false;
-    if (file->size>=16&&!memcmp(file->data,"\x7f" "ELF",4)) valid=elf_load(file,&vm);
-    else if (file->size>=2&&!memcmp(file->data,"MZ",2)) valid=pe_load(file,&vm);
+    uint8_t magic[4];
+    if (read_executable(source,0,magic,sizeof(magic))) {
+        if (file->size>=16&&!memcmp(magic,"\x7f" "ELF",4)) {
+            (void)prepare_arena(0);
+            valid=elf_load(source,&vm);
+        } else if (!memcmp(magic,"MZ",2)) valid=pe_load(source,&vm);
+    }
     if (vm.needs_clr) print(tr("Bu uygulama .NET Framework veya .NET çalışma zamanı gerektirir.\n",
                               "This application requires a .NET runtime.\n"));
     else if (vm.needs_msvc) print(tr("Bu uygulama Visual C++ Redistributable gerektirir.\n",
                                     "This application requires the Visual C++ Redistributable.\n"));
+    else if (vm.missing_module) {
+        print(tr("Desteklenmeyen Windows içe aktarımı: ","Unsupported Windows import: "));
+        print(vm.missing_module);
+        if (vm.missing_symbol) { print("!"); print(vm.missing_symbol); }
+        print("\n");
+        print(tr("İstenen DLL: ","Requested DLLs: ")); number(vm.import_modules);
+        print(tr(" | Eksik içe aktarım: "," | Missing imports: ")); number(vm.missing_count); print("\n");
+    }
+    else if (vm.dll_initializer) {
+        print(tr("DLL başlangıç yordamı desteklenmiyor. ","DLL initialization routine is unsupported. "));
+        print(vm.dll_initializer); print("\n");
+    }
+    else if (vm.image_too_large) print(tr("Windows programı için kullanılabilir bellek yetersiz.\n",
+                                          "Not enough available memory for the Windows image.\n"));
     else if (!valid) print(tr("Desteklenmeyen veya gecersiz ELF/PE.\n","Unsupported or invalid ELF/PE file.\n"));
-    else if (!interpret(&vm)) print(tr("Program durdu: komut veya bellek erisimi desteklenmiyor.\n","Program stopped: unsupported instruction or memory access.\n"));
+    else {
+        if (vm.windows) {
+            win_file_finish_inheritance();
+            win_file_clear_locks();
+            reset_windows_state();
+            memset(children,0,sizeof(children));
+            pending_child=NULL;
+            child_serial=0;
+            worker_serial=0;
+        }
+        if (vm.elf_dynamic) {
+            if (!disk_ensure_machine_id()) print("ELF: machine-id unavailable\n");
+#ifdef ORUX_TRACE_ELF
+            print("ELF starting\n");
+#endif
+        }
+        if (!interpret(&vm)) {
+            print("IP "); print_guest_address(vm.instruction_start);
+            print(" NEXT "); print_guest_address(vm.cpu.ip);
+            print(" BASE "); print_guest_address(vm.base);
+            if (vm.windows) {
+                print(" R8 "); print_guest_address(vm.cpu.r[8]); print(" RCX "); print_guest_address(vm.cpu.r[CX]); print(" RDX "); print_guest_address(vm.cpu.r[DX]);
+                for (unsigned i=0;i<vm.image_count;++i) {
+                    uint64_t rva=vm.instruction_start-vm.base-vm.images[i].offset;
+                    if (rva<vm.images[i].size) { print(" "); print(vm.images[i].name); print(" RVA "); print_guest_address(rva); }
+                }
+            }
+            if (vm.elf_dynamic) {
+                print(" INTERP "); print_guest_address(vm.elf_interp_base);
+                const uint8_t *instruction=read_memory(&vm,vm.instruction_start,8);
+                if (instruction) {
+                    print(" BYTES_LE "); print_guest_address(read_pointer(instruction,8));
+                }
+            }
+            print(" ");
+            print(tr("Program durdu: komut veya bellek erisimi desteklenmiyor.\n",
+                     "Program stopped: unsupported instruction or memory access.\n"));
+            if (vm.elf_dynamic) {
+                uint64_t frame=vm.cpu.r[BP];
+                for (unsigned i=0;i<12&&frame;++i) {
+                    const uint8_t *saved=read_memory(&vm,frame,16);
+                    if (!saved) break;
+                    uint64_t parent=read_pointer(saved,8);
+                    print("ELF frame "); print_guest_address(read_pointer(saved+8,8)); print("\n");
+                    if (parent<=frame) break;
+                    frame=parent;
+                }
+            }
+        }
+#ifdef ORUX_TRACE_PE_IMPORTS
+        if (vm.windows) for (unsigned i=pe_step>256?pe_step-256:0;i<pe_step;++i) {
+            print("STEP ");
+            for (unsigned j=0;j<3;++j) { print_guest_address(pe_trace[i%256][j]); print(" "); }
+            print("\n");
+        }
+#endif
+        if (vm.windows) run_child();
+    }
+}
+void execute_args(const struct file *file,const char *args) {
+    execute_source(&(struct executable){.file=file,.arguments=args});
+}
+void execute(const struct file *file) {
+    execute_source(&(struct executable){.file=file});
+}
+bool execute_system_path(const char *path) {
+    char executable[GUEST_PATH_MAX];
+    size_t length=0;
+    while (path[length]&&path[length]!=' '&&path[length]!='\t'&&length+1<sizeof(executable)) ++length;
+    if (!length||(path[length]&&path[length]!=' '&&path[length]!='\t')) return false;
+    memcpy(executable,path,length); executable[length]=0;
+    const char *arguments=path+length;
+    while (*arguments==' '||*arguments=='\t') ++arguments;
+    struct exfat_node node;
+    if (!disk_system_file(executable,&node)||node.length>SIZE_MAX) return false;
+    /* BasicOS has no Linux zygote transport or display server. Keep the
+       sandbox decision explicit and leave custom launch commands alone. */
+    char chrome_args[1024];
+    if (eq(executable,"/opt/google/chrome/chrome")&&
+        (!arguments[0]||starts(arguments,"http://")||starts(arguments,"https://")||
+         eq(arguments,"--no-sandbox")||starts(arguments,"--no-sandbox http://")||
+         starts(arguments,"--no-sandbox https://"))) {
+        static const char flags[]="--no-sandbox --no-zygote --headless=new --disable-breakpad --disable-crashpad-for-testing --no-first-run --disable-default-apps "
+                  "--ozone-platform=headless "
+                  "--ozone-dump-file=/tmp --disable-gpu --in-process-gpu --js-flags=--jitless "
+                  "--disable-dev-shm-usage --window-size=800,600 --disable-background-networking "
+                  "--disable-component-update --disable-extensions --disable-sync "
+                  "--no-default-browser-check --disable-features=OptimizationHints,MediaRouter ";
+        const char *url="about:blank";
+        if (starts(arguments,"http://")||starts(arguments,"https://")) url=arguments;
+        else if (starts(arguments,"--no-sandbox ")) url=arguments+13;
+        const char *proxy=guest_http_proxy();
+        size_t used=sizeof(flags)-1;
+        memcpy(chrome_args,flags,used);
+        if (proxy) {
+            /* Chromium must use the HTTP gateway for HTTPS CONNECT as well.
+               A scheme-specific `http=` proxy silently sends HTTPS direct. */
+            static const char prefix[]="--proxy-server=";
+            size_t n=strlen(proxy);
+            if (used+sizeof(prefix)+n>=sizeof(chrome_args)) return false;
+            memcpy(chrome_args+used,prefix,sizeof(prefix)-1);
+            used+=sizeof(prefix)-1;
+            memcpy(chrome_args+used,proxy,n); used+=n;
+            chrome_args[used++]=' ';
+        }
+        if (strlen(url)>=sizeof(chrome_args)-used) {
+            print("Chrome URL too long\n");
+            return true;
+        }
+        strcopy(chrome_args+used,url,sizeof(chrome_args)-used);
+        arguments=chrome_args;
+    }
+    struct file file={executable,NULL,(size_t)node.length};
+    execute_source(&(struct executable){.file=&file,.node=&node,.arguments=arguments});
+    return true;
+}
+void execute_disk(unsigned index) {
+    const struct file *file=disk_file_at(index);
+    if (file&&file_kind(file->name)==FILE_EXE&&!disk_is_directory(index)) {
+        const struct file metadata={file->name,NULL,file->size};
+        execute_source(&(struct executable){.file=&metadata,.index=index});
+    } else execute(disk_open_file(index));
 }
