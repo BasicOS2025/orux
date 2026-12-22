@@ -237,6 +237,43 @@ _start:
     jne fail
     cmpl $0,4096(%r12)
     jne fail
+    /* Crashpad enumerates the current guest's real descriptor table. */
+    mov $2,%eax
+    lea proc_dir(%rip),%rdi
+    mov $0x90000,%esi
+    xor %edx,%edx
+    syscall
+    test %rax,%rax
+    js fail
+    mov %rax,%r11
+    push %r11
+    mov %rax,%rdi
+    mov $217,%eax
+    lea scratch(%rip),%rsi
+    mov $64,%edx
+    syscall
+    test %rax,%rax
+    jle fail
+    cmpb $4,scratch+18(%rip)
+    jne fail
+    cmpb $46,scratch+19(%rip)
+    jne fail
+    pop %rdi
+    mov $3,%eax
+    syscall
+    test %rax,%rax
+    jne fail
+    /* glibc uses operand-size-prefixed TEST AX,imm16. */
+    mov $0x12340003,%eax
+    testw $0x7f8,%ax
+    jne fail
+    cmpl $0x12340003,%eax
+    jne fail
+    mov $0x123407f8,%eax
+    testw $0x7f8,%ax
+    je fail
+    cmpl $0x123407f8,%eax
+    jne fail
     /* Two clients may connect to the same virtual Wayland listener.
        A connected client is never a server binding. */
     mov $41,%eax
@@ -337,6 +374,7 @@ ok:.ascii "MEMFD_MMAP_OK\n"
 ok_end:
 bad:.ascii "MEMFD_MMAP_FAIL\n"
 bad_end:
+proc_dir:.asciz "/proc/self/fd"
 wl_addr:.short 1
 .asciz "/tmp/orux-wayland-0"
 wl_addr_end:

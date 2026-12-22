@@ -162,7 +162,7 @@ struct guest_worker {
 };
 #include "seccomp-bpf.h"
 struct elf_address_space;
-struct elf_file { struct exfat_node node; uint64_t offset, mem_size; uint8_t *mem_data; char path[256]; unsigned seals, descriptor_flags, socket, stdio, open_flags, temp_slot; bool open, memfd, readonly, temporary, proc_memory, ramzip; };
+struct elf_file { struct exfat_node node; uint64_t offset, mem_size; uint8_t *mem_data; char path[256]; unsigned seals, descriptor_flags, socket, stdio, open_flags, temp_slot; bool open, memfd, readonly, temporary, proc_memory, proc_fd_directory, ramzip; };
 struct process_ref {
     uint32_t handle,access;
     struct child_process *child;
@@ -5661,6 +5661,18 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                 r[reg]=(r[reg]&~UINT64_C(65535))|old;
                 continue;
             }
+            if (integer_opcode==0xa9&&!word_locked) { /* TEST AX, imm16 (or REX.W imm32) */
+                uint32_t immediate;
+                unsigned width=(integer_rex&8)?4:2;
+                if(!fetch(vm,width,&immediate))break;
+                uint64_t value=(integer_rex&8)?r[AX]&(uint64_t)(int64_t)(int32_t)immediate:
+                    (uint16_t)r[AX]&(uint16_t)immediate;
+                vm->cpu.zero=value==0;
+                vm->cpu.sign=(value>>((integer_rex&8)?63:15))&1;
+                vm->cpu.parity=!__builtin_parity((uint8_t)value);
+                vm->cpu.carry=vm->cpu.overflow=false;
+                continue;
+            }
             if (integer_opcode==0x85&&!(integer_rex&8)) {
                 if (!fetch(vm,1,&modrm)) break;
                 unsigned reg=((modrm>>3)&7)+((integer_rex&4)?8:0);
@@ -7479,7 +7491,20 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     uint32_t flags=r[AX]==85?0x241u:(uint32_t)r[relative?DX:SI];
                     struct exfat_node node;
                     const char proc_fd[]="/proc/self/fd/";
-                    if (path&&eq(path,"/proc/self/maps")) {
+                    if(path&&(eq(path,"/proc/self/fd")||eq(path,proc_fd))){
+                        unsigned slot=0;
+                        while(slot<ELF_FD_SLOTS&&vm->linux_files[slot].open)++slot;
+                        if(flags&3)r[AX]=(uint64_t)(int64_t)-21;
+                        else if(flags&0x240u)r[AX]=(uint64_t)(int64_t)-30;
+                        else if(slot==ELF_FD_SLOTS)r[AX]=(uint64_t)(int64_t)-24;
+                        else{
+                            vm->linux_files[slot]=(struct elf_file){.open=true,.readonly=true,
+                                .proc_fd_directory=true,.open_flags=flags,.descriptor_flags=(flags&0x80000u)!=0};
+                            vm->linux_files[slot].node.directory=true;
+                            strcopy(vm->linux_files[slot].path,"/proc/self/fd",sizeof(vm->linux_files[slot].path));
+                            r[AX]=slot+3;
+                        }
+                    } else if (path&&eq(path,"/proc/self/maps")) {
                         int temp=(flags&3)?0:elf_proc_maps(vm);
                         unsigned slot=0;
                         while (slot<ELF_FD_SLOTS&&vm->linux_files[slot].open) ++slot;
@@ -7627,7 +7652,29 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     uint64_t fd=r[DI];
                     if (fd<3||fd>=ELF_FD_LIMIT||!vm->linux_files[fd-3].open) r[AX]=(uint64_t)(int64_t)-9;
                     else if (!vm->linux_files[fd-3].node.directory) r[AX]=(uint64_t)(int64_t)-20;
-                    else {
+                    else if(vm->linux_files[fd-3].proc_fd_directory) {
+                        uint64_t *offset=&vm->linux_files[fd-3].offset,used=0;
+                        while(*offset<ELF_FD_LIMIT+2u){
+                            unsigned index=(unsigned)*offset,descriptor=index>=2?index-2:0;
+                            bool present=index<2||(descriptor<3?elf_stdio(vm,descriptor)!=0:
+                                vm->linux_files[descriptor-3].open);
+                            if(!present){++*offset;continue;}
+                            char name[16];unsigned n=0;
+                            if(index<2){name[n++]='.';if(index==1)name[n++]='.';}
+                            else {char reversed[12];unsigned v=descriptor,k=0;do{
+                                reversed[k++]=(char)('0'+v%10);v/=10;
+                            }while(v);while(k)name[n++]=reversed[--k];}
+                            name[n++]=0;
+                            size_t record=(19+n+7)&~7u;
+                            if(record>r[DX]-used){if(!used)used=(uint64_t)(int64_t)-22;break;}
+                            uint8_t *out=memory(vm,r[SI]+used,record);
+                            if(!out){if(!used)used=(uint64_t)(int64_t)-14;break;}
+                            memset(out,0,record);put_pointer(out,index+1,8);
+                            put_pointer(out+8,index+1,8);put_pointer(out+16,record,2);
+                            out[18]=index<2?4:10;memcpy(out+19,name,n);++*offset;used+=record;
+                        }
+                        r[AX]=used;
+                    } else {
                         uint64_t *offset=&vm->linux_files[fd-3].offset;
                         uint64_t used=0;
                         for (;;) {
