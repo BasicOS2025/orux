@@ -67,7 +67,7 @@ def main():
     if a.lxqt:
         for name in ("lxqt-session","lxqt-panel","lxqt-config","lxqt-runner","lxqt-notificationd",
                      "lxqt-globalkeysd","lxqt-policykit-agent","lxqt-leave","pcmanfm-qt","qterminal",
-                     "dbus-daemon"):
+                     "dbus-daemon","dbus-send"):
             path=source/"usr/bin"/name
             if path.is_file():
                 real=resolve_guest(path)
