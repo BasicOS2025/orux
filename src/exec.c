@@ -6257,6 +6257,14 @@ static bool small_static_exec(const struct exfat_node *node){
     }
     return true;
 }
+/* The process-tree root is sometimes the small static session supervisor,
+   not the browser. Keep a conservative 128 MiB for a tiny static root that
+   uses at most 16 MiB of low memory; real dynamic/large roots retain 384. */
+static size_t elf_root_reserve(const struct vm *root){
+    if(root->elf_dynamic&&!root->elf_interp_base&&root->elf_map_next>=root->base&&
+       root->elf_map_next-root->base<=(16u<<20))return 128u<<20;
+    return 384u<<20;
+}
 static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_slot *slot) {
     struct vm *task=&slot->task;
     struct elf_address_space *space=&render_spaces[slot-render_slots];
@@ -6266,6 +6274,12 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
     bool large_target=!exec_same_image&&exec_target_node.length>=(128u<<20);
     bool large_fresh=large_target&&!same_current;
     bool compact_exec=!exec_same_image&&!large_target&&small_static_exec(&exec_target_node);
+    /* The shipped Crashpad helper is a measured ~2 MiB ELF with only
+       libc/libm/libgcc dependencies and ~5 MiB initial private use.
+       Give it 64 MiB, not the generic Qt service's 144 MiB arena.
+       It remains a genuine, independent process with normal crash IPC. */
+    bool compact_helper=!exec_same_image&&!large_target&&exec_target_node.length<=(4u<<20)&&
+        eq(exec_target,"/opt/google/chrome/chrome_crashpad_handler");
     /* An exec of the same verified on-disk child executable can reuse the
        already loaded immutable prefix even when the root is LXQt. Never
        infer image identity from the path alone. */
@@ -6301,21 +6315,26 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
        runtime/heap arena, not the small generic service exec allocation.
        Re-exec of the same large image uses the smaller child budget. */
     size_t physical_floor=same_layout?((448u<<20)>shared?(448u<<20)-shared:64u<<20):
-        large_fresh?(512u<<20):large_target?(448u<<20):compact_exec?(64u<<20):(128u<<20);
+        large_fresh?(512u<<20):large_target?(448u<<20):(compact_exec||compact_helper)?(64u<<20):(128u<<20);
     if(capacity<physical_floor&&room>=physical_floor*2)capacity=physical_floor;
     if(shared&&capacity>(512u<<20)-shared)capacity=(512u<<20)-shared;
     capacity&=~(size_t)4095;
     /* Allocate from actual >4GiB usable RAM when available. Each arena is
        disjoint, and remains reserved until the entire root execution ends. */
     size_t target_physical=same_layout?((512u<<20)-shared):
-        large_fresh?(1536u<<20):large_target?(512u<<20):compact_exec?(64u<<20):(144u<<20);
+        large_fresh?(1536u<<20):large_target?(512u<<20):(compact_exec||compact_helper)?(64u<<20):(144u<<20);
     size_t high_slice=(high_remaining<target_physical?high_remaining:target_physical)&~(size_t)4095;
     size_t minimum=ELF_STACK_BYTES+image_bytes-shared;
     if(minimum<physical_floor)minimum=physical_floor;
     int retired=arena_find_retired(large_fresh?target_physical:minimum,forked);
     bool upper=retired>=0||(high_arena&&high_slice>=minimum);
-    if(large_fresh&&retired<0&&room>(384u<<20)&&room-(384u<<20)>=minimum&&
-       room-(384u<<20)>high_slice&&high_slice<(1344u<<20))upper=false;
+    const size_t reserve=elf_root_reserve(parent);
+    /* A browser currently reaches about 1.25 GiB of low image plus backing.
+       With a tiny root, prefer a physically available 1.28 GiB high arena
+       instead of starving its children in the root's large contiguous pool. */
+    size_t high_floor=reserve==(128u<<20)?(1280u<<20):(1344u<<20);
+    if(large_fresh&&retired<0&&room>reserve&&room-reserve>=minimum&&
+       room-reserve>high_slice&&high_slice<high_floor)upper=false;
     if(upper){
         /* A fresh exec needs its own new image, not the huge fork scratch
            reservation. Apply the same 512MiB starting budget as a fresh
@@ -6327,12 +6346,11 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
         }else capacity=high_slice;
     }
     else {
-        const size_t reserve=384u<<20;
-        if(room<=reserve)return false;
+        if(room<=reserve){print("ELF exec blocked root reserve MiB ");number(reserve>>20);print(" room MiB ");number(room>>20);print(" minimum MiB ");number(minimum>>20);print("\n");return false;}
         if(large_target||(!same_layout&&capacity>target_physical))capacity=target_physical;
         if(capacity>room-reserve)capacity=(room-reserve)&~(size_t)4095;
     }
-    if(capacity<minimum)return false;
+    if(capacity<minimum){print("ELF exec insufficient capacity MiB ");number(capacity>>20);print(" minimum MiB ");number(minimum>>20);print("\n");return false;}
     if(large_fresh){print("ELF large application exec target MiB ");number(target_physical>>20);print("\n");}
     print("ELF child ");number(forked->pid);print(" capacity MiB ");number((capacity+shared)>>20);
     if(shared){print(" immutable shared MiB ");number(shared>>20);print(" private physical MiB ");number(capacity>>20);}
@@ -6573,6 +6591,20 @@ static bool elf_schedule_peers(struct vm *root){
     }
     return true;
 }
+/* Linux keeps a numeric PID reserved while it is a live process group
+   or session ID, even when the original leader has been reaped. A new
+   process must not accidentally become leader of its inherited group. */
+static bool elf_pid_slot_available(unsigned index){
+    if(index>=RENDER_SLOTS||render_slots[index].pid)return false;
+    unsigned pid=index+2;
+    if(elf_process_root&&(elf_process_root->elf_process_group==pid||
+       elf_process_root->elf_session_id==pid))return false;
+    for(unsigned i=0;i<RENDER_SLOTS;i++){
+        const struct render_slot *slot=&render_slots[i];
+        if(slot->pid&&(slot->task.elf_process_group==pid||slot->task.elf_session_id==pid))return false;
+    }
+    return true;
+}
 static void elf_child_identity(struct vm *child,const struct vm *parent,unsigned pid,bool newpid){
     child->pid=pid;render_slots[pid-2].generation=++elf_process_generation;
     child->elf_start_ticks=elf_proc_start_ticks();child->parent_pid=parent->pid;child->parent_visible_pid=guest_pid(parent);
@@ -6614,12 +6646,19 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
        Keep minimum viable size and isolation when physical RAM is scarce. */
     size_t preferred=need;
     if(!shared&&need>=(448u<<20)&&need<=SIZE_MAX/2)preferred=need*2;
+    /* A child entering another PID namespace from an already namespaced
+       process needs its own working set after the full private copy.
+       Prefer an additional 64 MiB when physically available. */
+    bool isolated_child=shared&&parent->pid_namespace&&(flags&UINT64_C(0x20000000));
+    if(isolated_child&&need<=SIZE_MAX-(64u<<20))preferred=need+(64u<<20);
     /* Nested children use disjoint backing from either validated RAM arena;
        page sharing happens only through existing shared mappings. */
-    unsigned available=0;for(unsigned i=0;i<RENDER_SLOTS;i++)available+=render_slots[i].pid==0;
+    unsigned available=0;for(unsigned i=0;i<RENDER_SLOTS;i++)available+=elf_pid_slot_available(i);
     /* The root browser is a live process too. Never hand the remaining
        entire arena to a last child: preserve its future thread/heap space. */
-    size_t reserve=384u<<20;
+    size_t reserve=elf_root_reserve(root);
+    if(isolated_child&&reserve==(128u<<20)&&room>(96u<<20)&&
+       preferred<=room-(96u<<20)&&preferred>room-reserve)reserve=96u<<20;
     print("ELF nested fork parent ");number(parent->pid);
     if(shared){print(" immutable shared MiB ");number(shared>>20);print(" private");}
     print(" need MiB ");number((need+((1u<<20)-1))>>20);
@@ -6668,16 +6707,25 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
         if(mapped<=ELF_SHARE_BYTES-used&&(small>=0||(high_arena&&target<=high_remaining)||
                                          (room>low_reserve&&target<=room-low_reserve))){
             cow_pool=NESTED_COW_POOL;shared=used;private_used=0;
-            need=minimum=preferred=target;retired=small;reserve=low_reserve;
+            need=minimum=preferred=target;retired=small;reserve=low_reserve;isolated_child=false;
             print("ELF nested COW borrowed MiB ");number(used>>20);
             print(" private pool MiB ");number(target>>20);print("\n");
         }
     }
 #endif
-    bool upper=retired>=0||(high_arena&&minimum<=high_remaining);
+    /* A small static supervisor's launcher usually forks only to exec a
+       larger program. Keep the contiguous high arena available for that
+       real executable if low RAM has abundant, bounded headroom. */
+    bool compact_low=!root->elf_interp_base&&!parent->elf_interp_base&&!shared&&
+        private_used<=(8u<<20)&&high<=(4u<<20)&&room>reserve&&need<=room-reserve;
+    if(compact_low)retired=-1;
+    bool upper=!compact_low&&(retired>=0||(high_arena&&minimum<=high_remaining));
     size_t capacity;
     if(upper){
-        if(retired>=0)capacity=shared&&need<retired_arena[retired].size?need:retired_arena[retired].size;
+        if(retired>=0){
+            size_t desired=isolated_child?preferred:need;
+            capacity=shared&&desired<retired_arena[retired].size?desired:retired_arena[retired].size;
+        }
         else{
             /* Tiny nested children often immediately exec. Avoid reserving
                a 512 MiB arena to copy a 1 MiB launcher plus real headroom. */
@@ -6685,16 +6733,16 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
             capacity=shared?(high_remaining<need?high_remaining:need):
                 (high_remaining<initial?high_remaining:initial);
             if(capacity<need)capacity=need<=high_remaining?need:high_remaining;
-            if(preferred>need&&preferred<=high_remaining&&need<=(high_remaining-preferred)/2)capacity=preferred;
+            if(preferred>need&&preferred<=high_remaining&&(isolated_child||need<=(high_remaining-preferred)/2))capacity=preferred;
             capacity=(capacity+4095)&~(size_t)4095;
             if(capacity>high_remaining)capacity=high_remaining&~(size_t)4095;
             if(capacity<minimum)return -12;
         }
     }else{
         if(room<=reserve||minimum>room-reserve)return -12;
-        capacity=shared?need:room/(available+1u);
+        capacity=(shared||compact_low)?need:room/(available+1u);
         if(capacity<need)capacity=need<=room-reserve?need:room-reserve;
-        if(preferred>need&&preferred<=room-reserve&&need<=(room-reserve-preferred)/2)capacity=preferred;
+        if(preferred>need&&preferred<=room-reserve&&(isolated_child||need<=(room-reserve-preferred)/2))capacity=preferred;
         capacity=(capacity+4095)&~(size_t)4095;
         if(capacity>room-reserve)capacity=(room-reserve)&~(size_t)4095;
         if(capacity<minimum)return -12;
@@ -6721,6 +6769,7 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
     else {
         root->elf_map_limit-=capacity;storage=root->elf_space->storage+(root->elf_map_limit-root->base);
         slot->arena_storage=storage;slot->arena_bytes=capacity;
+        if(compact_low){print("ELF compact launcher low physical RAM MiB ");number(capacity>>20);print("\n");}
     }
     struct vm *child=&slot->task;*child=*parent;*space=*old;child->elf_space=space;
     child->elf_fs_sealed=guest_fs_sealed(parent);child->elf_shared_seal=NULL;child->elf_shared_cwd=NULL;
@@ -6793,7 +6842,7 @@ static int elf_shared_vfork(struct vm *parent,uint64_t flags,uint64_t stack,uint
        (parent->pid<2||parent->pid>=2+RENDER_SLOTS||parent!=&render_slots[parent->pid-2].task))return -11;
     if(!stack||stack<8||!memory(parent,stack-8,8))return -14;
     if((flags&set_tls)&&!memory(parent,tls,1))return -14;
-    unsigned index=0;while(index<RENDER_SLOTS&&render_slots[index].pid)++index;
+    unsigned index=0;while(index<RENDER_SLOTS&&!elf_pid_slot_available(index))++index;
     if(index==RENDER_SLOTS)return -11;
     struct render_slot *slot=&render_slots[index];child=*parent;
     /* CLONE_VM: same address space; CLONE_FS: same cwd and sealed-root
@@ -6841,7 +6890,7 @@ static int elf_fork(struct vm *parent,uint64_t flags,uint64_t child_tid_address,
        its own storage; a running scheduled process can genuinely fork. */
     if(nested&&(parent->pid<2||parent->pid>=2+RENDER_SLOTS||parent!=&render_slots[parent->pid-2].task))return -11;
     unsigned index=0;
-    while (index<RENDER_SLOTS&&render_slots[index].pid) ++index;
+    while(index<RENDER_SLOTS&&!elf_pid_slot_available(index))++index;
     if (index==RENDER_SLOTS) return -11;
     struct render_slot *slot=&render_slots[index];
     const uint64_t set_tid=UINT64_C(0x1000000),clear_tid=UINT64_C(0x200000);

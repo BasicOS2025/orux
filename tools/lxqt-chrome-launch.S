@@ -83,6 +83,8 @@ update:.asciz "--disable-component-update"
 first:.asciz "--no-first-run"
 limit:.asciz "--renderer-process-limit=1"
 site:.asciz "--site-per-process"
+/* Speculative spare renderer is optional, not site isolation. */
+spare:.asciz "--disable-features=SpareRendererForSitePerProcess"
 quic:.asciz "--disable-quic"
 http2:.asciz "--disable-http2"
 timeout:.asciz "--ipc-connection-timeout=1800"
@@ -111,6 +113,6 @@ lockrec:.short 1,0
 .long 0,0
 status:.long 0
 .balign 8
-argv:.quad chrome,ui,qt,ozone,gpu,shm,background,update,first,limit,site,quic,http2,timeout,logging,url,0
+argv:.quad chrome,ui,qt,ozone,gpu,shm,background,update,first,limit,site,spare,quic,http2,timeout,logging,url,0
 envp:.quad path,home,lang,wayland,qpa,plugins,platform,session_type,desktop,config,data,runtime,bus,0
 .section .note.GNU-stack,"",@progbits
