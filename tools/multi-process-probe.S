@@ -5,6 +5,8 @@
 _start:
     cmpq $2,(%rsp)
     jae renderer
+    mov $3,%r13d
+batch:
     xor %r12d,%r12d
 spawn:
     mov $56,%eax
@@ -49,6 +51,8 @@ wait_one:
     inc %r12d
     cmp $4,%r12d
     jb wait_one
+    dec %r13d
+    jnz batch
     mov $1,%eax
     mov $1,%edi
     lea done(%rip),%rsi

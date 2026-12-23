@@ -5117,8 +5117,83 @@ static struct render_slot {
     uint64_t stack;
     unsigned pid,status,parent_pid,pid_for_parent;
     bool active;
+    uint8_t *high_storage;
+    size_t high_size;
 } render_slots[RENDER_SLOTS];
 static struct vm *elf_process_root;
+/* A reaped task's high physical arena is reusable only when no surviving
+   address space, descriptor, queued rights, temporary file, or compositor
+   object can still refer to it. Keep pinned ranges reserved rather than
+   risking a use-after-free or cross-process data disclosure. */
+struct retired_high_range {uint8_t *base;size_t size;};
+static struct retired_high_range retired_high[64];
+static bool high_overlap(const struct retired_high_range *range,const void *ptr,size_t len){
+    if(!ptr||!len)return false;
+    uintptr_t a=(uintptr_t)range->base,b=(uintptr_t)ptr;
+    return b>=a?b-a<range->size:a-b<len;
+}
+static bool high_vm_pinned(const struct retired_high_range *range,const struct vm *vm){
+    if(!vm)return false;
+    if(vm->elf_space){
+        const struct elf_address_space *space=vm->elf_space;
+        if(high_overlap(range,space->storage,1)||high_overlap(range,space->stack,ELF_STACK_BYTES))return true;
+        for(unsigned i=0;i<space->backing_count;i++){
+            const struct elf_backing *b=&space->backing[i];
+            if(high_overlap(range,b->bytes,(size_t)(b->end-b->start)))return true;
+        }
+    }
+    for(unsigned i=0;i<ELF_FD_SLOTS;i++){
+        const struct elf_file *f=&vm->linux_files[i];
+        if(f->open&&high_overlap(range,f->mem_data,(size_t)f->mem_size))return true;
+    }
+    return false;
+}
+static bool high_range_pinned(const struct retired_high_range *range,const struct vm *extra){
+    if(high_vm_pinned(range,elf_process_root)||high_vm_pinned(range,extra))return true;
+    for(unsigned i=0;i<RENDER_SLOTS;i++)
+        if(render_slots[i].active&&high_vm_pinned(range,&render_slots[i].task))return true;
+    for(unsigned i=0;i<ELF_TMP_FILES;i++){
+        const struct elf_tmp_file *f=&elf_tmp_files[i];
+        if((f->used||f->mapped)&&high_overlap(range,f->data,f->capacity))return true;
+    }
+    for(unsigned i=0;i<ELF_FD_SLOTS;i++)if(elf_sockets[i].references)
+        for(unsigned j=0;j<elf_sockets[i].rights_count;j++){
+            const struct elf_file *f=&elf_sockets[i].rights[j];
+            if(high_overlap(range,f->mem_data,(size_t)f->mem_size))return true;
+        }
+    for(unsigned i=0;i<ORUX_WL_CONNECTIONS;i++)if(wayland_connections[i].used){
+        const struct orux_wl *w=&wayland_connections[i].state;
+        if(high_overlap(range,w->fd_pixels,w->fd_size))return true;
+        for(unsigned j=0;j<ORUX_WL_OBJECTS;j++)
+            if(w->objects[j].id&&high_overlap(range,w->objects[j].pixels,w->objects[j].capacity))return true;
+    }
+    return false;
+}
+static void high_retire(uint8_t *base,size_t bytes){
+    if(!base||!bytes)return;
+    for(unsigned i=0;i<sizeof(retired_high)/sizeof(*retired_high);i++)if(!retired_high[i].base){
+        retired_high[i]=(struct retired_high_range){base,bytes};return;
+    }
+    /* A saturated bounded registry leaks only this reservation, fail closed. */
+}
+static int high_find_retired(size_t need,const struct vm *extra){
+    int best=-1;
+    for(unsigned i=0;i<sizeof(retired_high)/sizeof(*retired_high);i++)
+        if(retired_high[i].base&&retired_high[i].size>=need&&
+           (best<0||retired_high[i].size<retired_high[best].size)&&
+           !high_range_pinned(&retired_high[i],extra))best=(int)i;
+    return best;
+}
+static uint8_t *high_take_retired(int index){
+    uint8_t *base=retired_high[index].base;
+    size_t size=retired_high[index].size;
+    retired_high[index]=(struct retired_high_range){0};
+    /* The interpreter's low guest reserve can be read before commitment;
+       zero the entire reclaimed physical range before assigning it. */
+    memset(base,0,size);
+    print("ELF reclaimed high MiB ");number(size>>20);print("\n");
+    return base;
+}
 
 static const struct executable *running_elf;
 static bool exec_pending,renderer_yield;
@@ -5182,8 +5257,11 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
     /* Allocate from actual >4GiB usable RAM when available. Each arena is
        disjoint, and remains reserved until the entire root execution ends. */
     size_t high_slice=(high_remaining<(512u<<20)?high_remaining:(512u<<20))&~(size_t)4095;
-    bool upper=high_arena&&high_slice>=448u*1024*1024&&high_slice>=ELF_STACK_BYTES+parent->elf_interp_base-parent->base;
-    if(upper)capacity=high_slice;
+    size_t minimum=ELF_STACK_BYTES+parent->elf_interp_base-parent->base;
+    if(minimum<(448u<<20))minimum=448u<<20;
+    int retired=high_find_retired(minimum,forked);
+    bool upper=retired>=0||(high_arena&&high_slice>=minimum);
+    if(upper)capacity=retired>=0?retired_high[retired].size:high_slice;
     else {
         const size_t reserve=384u<<20;
         if(room<=reserve)return false;
@@ -5197,8 +5275,11 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
     size_t previous_high=high_remaining;
     uint8_t *saved_extra=extra_arena,*saved_arena=arena;
     size_t saved_capacity=extra_capacity,saved_size=arena_size,saved_max=arena_capacity;
-    if(upper){high_remaining-=capacity;extra_arena=high_arena+high_remaining;}
-    else {parent->elf_map_limit-=capacity;extra_arena=parent->elf_space->storage+(parent->elf_map_limit-parent->base);}
+    if(upper){
+        if(retired>=0)extra_arena=high_take_retired(retired);
+        else{high_remaining-=capacity;extra_arena=high_arena+high_remaining;}
+        slot->high_storage=extra_arena;slot->high_size=capacity;
+    }else {parent->elf_map_limit-=capacity;extra_arena=parent->elf_space->storage+(parent->elf_map_limit-parent->base);}
     extra_capacity=capacity;
     memset(task,0,sizeof(*task));
     task->pid=forked->pid;task->pid_namespace=forked->pid_namespace;
@@ -5254,7 +5335,11 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
         security_nonce((uint8_t *)stack+4000);
         slot->stack=task->cpu.r[SP]=base;
         print("ELF renderer launched\n");
-    } else {parent->elf_map_limit=previous_limit;high_remaining=previous_high;}
+    } else {
+        if(retired>=0)high_retire(slot->high_storage,slot->high_size);
+        slot->high_storage=NULL;slot->high_size=0;
+        parent->elf_map_limit=previous_limit;high_remaining=previous_high;
+    }
     extra_arena=saved_extra; extra_capacity=saved_capacity;
     arena=saved_arena; arena_size=saved_size; arena_capacity=saved_max;
     return ok;
@@ -5311,12 +5396,21 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
     /* The root browser is a live process too. Never hand the remaining
        entire arena to a last child: preserve its future thread/heap space. */
     const size_t reserve=384u<<20;
-    bool upper=high_arena&&need<=high_remaining;
+    print("ELF nested fork parent ");number(parent->pid);
+    print(" need MiB ");number((need+((1u<<20)-1))>>20);
+    print(" root free MiB ");number(room>>20);
+    print(" high free MiB ");number(high_remaining>>20);
+    print(" slots ");number(available);print("\n");
+    int retired=high_find_retired((need+4095)&~(size_t)4095,parent);
+    bool upper=retired>=0||(high_arena&&need<=high_remaining);
     size_t capacity;
     if(upper){
-        capacity=high_remaining<(512u<<20)?high_remaining:(512u<<20);
-        if(capacity<need)capacity=need;
-        capacity=(capacity+4095)&~(size_t)4095;if(capacity>high_remaining)return -12;
+        if(retired>=0)capacity=retired_high[retired].size;
+        else{
+            capacity=high_remaining<(512u<<20)?high_remaining:(512u<<20);
+            if(capacity<need)capacity=need;
+            capacity=(capacity+4095)&~(size_t)4095;if(capacity>high_remaining)return -12;
+        }
     }else{
         if(room<=reserve||need>room-reserve)return -12;
         capacity=room/(available+1u);
@@ -5327,7 +5421,12 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
     uint64_t prior_limit=root->elf_map_limit;
     size_t prior_high=high_remaining;
     uint8_t *storage;
-    if(upper){high_remaining-=capacity;storage=high_arena+high_remaining;print("ELF nested high physical RAM MiB ");number(capacity>>20);print("\n");}
+    if(upper){
+        if(retired>=0)storage=high_take_retired(retired);
+        else{high_remaining-=capacity;storage=high_arena+high_remaining;}
+        slot->high_storage=storage;slot->high_size=capacity;
+        print("ELF nested high physical RAM MiB ");number(capacity>>20);print("\n");
+    }
     else {root->elf_map_limit-=capacity;storage=root->elf_space->storage+(root->elf_map_limit-root->base);}
     struct vm *child=&slot->task;*child=*parent;*space=*old;child->elf_space=space;
     child->elf_fs_sealed=guest_fs_sealed(parent);child->elf_shared_seal=NULL;child->elf_shared_cwd=NULL;
@@ -5348,7 +5447,10 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
         struct elf_backing *b=&space->backing[i];if(b->shared)continue;
         size_t count=(size_t)(b->end-b->start);memcpy(next,b->bytes,count);b->bytes=next;next+=count;
     }
-    if(flags&0x1000000u){uint8_t *at=memory(child,child_tid,4);if(!at){root->elf_map_limit=prior_limit;high_remaining=prior_high;return -14;}put_u32(at,child->cpu.tid);}
+    if(flags&0x1000000u){uint8_t *at=memory(child,child_tid,4);if(!at){
+        if(retired>=0)high_retire(slot->high_storage,slot->high_size);
+        slot->high_storage=NULL;slot->high_size=0;
+        root->elf_map_limit=prior_limit;high_remaining=prior_high;return -14;}put_u32(at,child->cpu.tid);}
     for(unsigned i=0;i<ELF_FD_SLOTS;i++){
         struct elf_file *f=&child->linux_files[i];if(!f->open)continue;
         if(f->socket)++elf_sockets[f->socket-1].references;
@@ -7785,6 +7887,10 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                            of its mapped writable region before entering it. */
                         if(stack&&(stack<8||!memory(vm,stack-8,8)))r[AX]=(uint64_t)(int64_t)-14;
                         else r[AX]=(uint64_t)(int64_t)elf_fork(vm,flags,r[10],stack);
+                        if((int64_t)r[AX]<0){
+                            print("ELF fork error pid ");number(vm->pid);print(" flags ");print_guest_address(flags);
+                            print(" errno ");number((uint32_t)-(int64_t)r[AX]);print("\n");
+                        }
                     }
                 } else if (r[AX]==61&&vm->elf_space) {
                     int64_t pid=(int64_t)r[DI];
@@ -7807,6 +7913,8 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         else {
                             if (result) put_u32(result,found->status);
                             r[AX]=found->pid_for_parent;
+                            high_retire(found->high_storage,found->high_size);
+                            found->high_storage=NULL;found->high_size=0;
                             found->pid=0;found->parent_pid=0;
                         }
                     }
@@ -9273,6 +9381,10 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                                 else if (target) put_u32(target,(uint32_t)pid);
                             }
                             r[AX]=(uint64_t)(int64_t)pid;
+                            if(pid<0){
+                                print("ELF clone3 error pid ");number(vm->pid);print(" flags ");print_guest_address(flags);
+                                print(" errno ");number((uint32_t)-pid);print("\n");
+                            }
                         }
                     }
                 } else if (r[AX]==22||r[AX]==293) { /* pipe / pipe2 */
@@ -10419,7 +10531,7 @@ static void execute_source(const struct executable *source) {
     ui_guest_reset();
     active_wayland_socket=0;wayland_prepare_keymap();
     next_namespace_id=1;pidns_count=0;
-    running_elf=source; high_remaining=high_capacity; memset(render_slots,0,sizeof(render_slots));
+    running_elf=source; high_remaining=high_capacity; memset(render_slots,0,sizeof(render_slots));memset(retired_high,0,sizeof(retired_high));
     static_memfd_count=0;
     memset(elf_sockets,0,sizeof(elf_sockets));
     memset(wayland_connections,0,sizeof(wayland_connections));
