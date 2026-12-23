@@ -8760,7 +8760,12 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             r[AX]=count;
                         }
                     } else if (vm->linux_files[fd-3].temporary) {
-                        struct elf_tmp_file *tmp=&elf_tmp_files[vm->linux_files[fd-3].temp_slot-1];
+                        struct elf_file *f=&vm->linux_files[fd-3];
+                        struct elf_tmp_file *tmp=&elf_tmp_files[f->temp_slot-1];
+                        /* read(2) uses the open descriptor offset, never the
+                           unused fourth syscall argument (pread offset).
+                           Otherwise proc snapshots repeat forever at EOF. */
+                        if(r[AX]==0)offset=f->offset;
                         uint64_t available=offset<tmp->length?tmp->length-offset:0;
                         uint64_t count=requested<available?requested:available;
                         uint8_t *out=count?memory(vm,r[SI],(size_t)count):NULL;
@@ -9908,6 +9913,18 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     if(vm->elf_child_process){renderer_yield=true;return true;}
                     for(unsigned k=0;k<RENDER_SLOTS;k++)if(render_slots[k].active)renderer_step(&render_slots[k]);
                     continue;
+                }
+                if(vm->elf_path&&eq(vm->elf_path,"/opt/google/chrome/chrome")&&
+                   (fd_trace_nr==9||fd_trace_nr==10||fd_trace_nr==11||fd_trace_nr==28)&&
+                   (int64_t)r[AX]<0){
+                    print("ELF Chrome memory syscall ");number((uint32_t)fd_trace_nr);
+                    print(" addr ");print_guest_address(fd_trace_a0);
+                    print(" size ");print_guest_address(fd_trace_a1);
+                    print(" prot/advice ");print_guest_address(r[DX]);
+                    print(" errno ");number((uint32_t)-(int64_t)r[AX]);
+                    print(" free ");print_guest_address(vm->elf_map_limit-vm->elf_map_next);
+                    print(" reservations ");number(vm->elf_space->reservation_count);
+                    print(" backing ");number(vm->elf_space->backing_count);print("\n");
                 }
                 if (vm->elf_path&&eq(vm->elf_path,"/opt/google/chrome/chrome")&&
                     (fd_trace_nr==3||fd_trace_nr==16||fd_trace_nr==32||fd_trace_nr==33||fd_trace_nr==41||

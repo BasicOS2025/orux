@@ -90,9 +90,21 @@ read_proc:
     mov %ebx,%edi
     lea buf(%rip),%rsi
     mov $256,%edx
+    xor %r10d,%r10d
     syscall
     cmp $4,%rax
     jl fail
+    cmp $256,%rax
+    jae fail
+    /* A second read must observe genuine EOF, independent of R10. */
+    xor %eax,%eax
+    mov %ebx,%edi
+    lea eof_byte(%rip),%rsi
+    mov $1,%edx
+    xor %r10d,%r10d
+    syscall
+    test %rax,%rax
+    jne fail
     mov $3,%eax
     mov %ebx,%edi
     syscall
@@ -123,4 +135,5 @@ bad_end:
 args:.skip 24
 result:.skip 4
 buf:.skip 256
+eof_byte:.skip 1
 .section .note.GNU-stack,"",@progbits
