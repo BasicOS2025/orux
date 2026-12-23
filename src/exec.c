@@ -5755,7 +5755,7 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
     unsigned available=0;for(unsigned i=0;i<RENDER_SLOTS;i++)available+=render_slots[i].pid==0;
     /* The root browser is a live process too. Never hand the remaining
        entire arena to a last child: preserve its future thread/heap space. */
-    const size_t reserve=384u<<20;
+    size_t reserve=384u<<20;
     print("ELF nested fork parent ");number(parent->pid);
     print(" need MiB ");number((need+((1u<<20)-1))>>20);
     print(" target MiB ");number((preferred+((1u<<20)-1))>>20);
@@ -5769,6 +5769,15 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
         arena_reclaim_root_tail(parent);
         room=(size_t)(root->elf_map_limit-root->elf_map_next);
         retired=arena_find_retired(minimum,parent);
+    }
+    /* Keep the normal 384MiB browser growth cushion whenever possible.
+       On real allocation pressure, allow a smaller bounded cushion only
+       if the complete private image and at least 128MiB of root headroom
+       physically fit. Never lend already committed or pinned root memory. */
+    if(retired<0&&(!high_arena||minimum>high_remaining)&&
+       (room<=reserve||minimum>room-reserve)&&room>(128u<<20)&&minimum<=room-(128u<<20)){
+        reserve=128u<<20;
+        print("ELF root pressure reserve MiB ");number(reserve>>20);print("\n");
     }
     bool upper=retired>=0||(high_arena&&minimum<=high_remaining);
     size_t capacity;
