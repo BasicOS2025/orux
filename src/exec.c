@@ -316,6 +316,7 @@ struct elf_backing {
 struct elf_watch {
     uint64_t data;
     uint32_t events,last;
+    uint16_t seen_read,seen_write;
     bool active,disabled;
 };
 struct elf_address_space {
@@ -369,6 +370,7 @@ static struct elf_socket {
     unsigned rights_count;
     struct elf_file rights[16];
     unsigned peer, length, offset, references, flags, wayland;
+    uint16_t read_epoch,write_epoch;
     unsigned sender_pid,sender_pidns,sender_local_pid;
     bool sender_valid;
     struct inet_endpoint endpoint;
@@ -412,6 +414,7 @@ static bool elf_wayland_emit(void *context,const uint8_t *data,size_t size) {
     struct elf_socket *socket=context;
     if (size>sizeof(socket->data)-socket->length) return false;
     memcpy(socket->data+socket->length,data,size);
+    if(size)++socket->read_epoch;
     socket->length+=(unsigned)size;
     return true;
 }
@@ -2589,6 +2592,7 @@ static void elf_notify(const char *path,unsigned event) {
         put_u32(entry+12,bytes);
         if (bytes) memcpy(entry+16,name,strlen(name));
         s->length+=16+bytes;
+        ++s->read_epoch;
     }
 }
 
@@ -2641,12 +2645,20 @@ static int elf_inotify(struct vm *vm,uint64_t *r) {
    The kernel presently exposes just one underlying unprivileged UID/GID;
    translate that identity and PID into the receiver's namespace. */
 static void elf_record_sender(struct elf_socket *peer,const struct vm *vm){
+    ++peer->read_epoch;
     if(peer->length){
         if(peer->sender_pid!=vm->pid||peer->sender_pidns!=vm->pid_namespace)peer->sender_valid=false;
         return;
     }
     peer->sender_pid=vm->pid;peer->sender_pidns=vm->pid_namespace;
     peer->sender_local_pid=guest_pid(vm);peer->sender_valid=true;
+}
+/* Preserve readiness transitions between separate epoll_wait calls.
+   A stream may fill, drain and refill entirely while its edge watcher is
+   executing its callback; sampling only the last poll loses that edge. */
+static void elf_socket_consumed(struct elf_socket *s,unsigned before){
+    if(s->peer&&before>s->length&&(before==sizeof(s->data)||!s->length))
+        ++elf_sockets[s->peer-1].write_epoch;
 }
 static int elf_message(struct vm *vm,uint64_t fd,uint64_t ptr,unsigned flags,bool send) {
     fd=(uint32_t)fd;
@@ -2782,9 +2794,10 @@ static int elf_message(struct vm *vm,uint64_t fd,uint64_t ptr,unsigned flags,boo
         put_pointer(msg+40,used,8);
         put_u32(msg+48,out_flags);
         if (!(flags&2)) {
-            unsigned consumed=prefix?prefix+limit:n;
+            unsigned consumed=prefix?prefix+limit:n,before=s->length;
             s->length-=consumed;
             memmove(s->data,s->data+consumed,s->length);
+            elf_socket_consumed(s,before);
         }
     }
     return n;
@@ -2969,8 +2982,10 @@ static int64_t elf_local_vector(struct vm *vm,const uint64_t *r) {
             } else {
                 if(!socket->length) return total?(int64_t)total:(socket->peer?-11:0);
                 if(n>socket->length)n=socket->length;
+                unsigned before=socket->length;
                 memcpy(buf,socket->data,n);socket->length-=(unsigned)n;
                 memmove(socket->data,socket->data+n,socket->length);
+                elf_socket_consumed(socket,before);
             }
         } else if(stream) {
             if(!writing)return (int64_t)total;
@@ -8247,6 +8262,20 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         print("ELF Chrome exit pid ");number(vm->pid);print(" tid ");number(vm->cpu.tid);
                         print(" syscall ");number((uint32_t)r[AX]);print(" code ");number((uint32_t)r[DI]);
                         print(" active threads ");number(live);print("\n");
+                        if(r[AX]==231){
+                            print("ELF Chrome exit stack pid ");number(vm->pid);print(" sp ");
+                            const uint8_t *top=read_memory(vm,r[SP],8);
+                            if(top)print_guest_address(disk_le64(top));
+                            uint64_t frame=r[BP];
+                            for(unsigned i=0;i<12&&frame;i++){
+                                const uint8_t *pair=read_memory(vm,frame,16);if(!pair)break;
+                                uint64_t next=disk_le64(pair),ret=disk_le64(pair+8);
+                                print(" ");print_guest_address(ret);
+                                if(next<=frame||next-frame>(1u<<20))break;
+                                frame=next;
+                            }
+                            print("\n");
+                        }
                     }
                     /* SYS_exit terminates one thread, including the original
                        thread. Only exit_group or the last live thread ends
@@ -8513,7 +8542,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             if (r[DX]<8||value==UINT64_MAX) r[AX]=(uint64_t)(int64_t)-22;
                             else if (!bytes) r[AX]=(uint64_t)(int64_t)-14;
                             else if (value>=UINT64_MAX-socket->counter) r[AX]=(uint64_t)(int64_t)-11;
-                            else { socket->counter+=value; r[AX]=8; }
+                            else { socket->counter+=value;if(value)++socket->read_epoch;r[AX]=8; }
                         } else if (!r[DX]) r[AX]=0;
                         else if (!bytes) r[AX]=(uint64_t)(int64_t)-14;
                         else if (!socket->peer) r[AX]=(uint64_t)(int64_t)-32;
@@ -9032,7 +9061,9 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             else {
                                 uint64_t value=socket->semaphore?1:socket->counter;
                                 put_pointer(out,value,8);
+                                bool was_full=socket->counter==UINT64_MAX-1;
                                 socket->counter-=value;
+                                if(was_full)++socket->write_epoch;
                                 r[AX]=8;
                             }
                         } else if (!requested) r[AX]=0;
@@ -9055,9 +9086,10 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             if (!out) r[AX]=(uint64_t)(int64_t)-14;
                             else {
                                 memcpy(out,socket->data+header,count);
-                                unsigned consumed=header?header+pending:count;
+                                unsigned consumed=header?header+pending:count,before=socket->length;
                                 socket->length-=consumed;
                                 memmove(socket->data,socket->data+consumed,socket->length);
+                                elf_socket_consumed(socket,before);
                                 r[AX]=count;
                             }
                         }
@@ -10027,9 +10059,11 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             uint8_t *entry=fds+(epoll?ready*12:i*8);
                             int fd=epoll?(int)i:(int32_t)le32(entry);
                             unsigned events=w?w->events:le16(entry+4),result=0;
+                            struct elf_socket *edge_socket=NULL;
                             if (fd>=ELF_FD_LIMIT||(fd>=3&&!vm->linux_files[fd-3].open)) result=32;
                             else if (fd>=3&&vm->linux_files[fd-3].socket) {
                                 struct elf_socket *s=&elf_sockets[vm->linux_files[fd-3].socket-1];
+                                if(!s->network&&!s->netlink)edge_socket=s;
                                 if (s->network) result=inet_ready(&s->endpoint)&(events|8);
                                 else if (s->netlink) {
                                     if (s->length>s->offset) result|=events&1;
@@ -10048,7 +10082,15 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             } else if (fd>=0) result=events&(fd==0?0:fd<3?4:5);
                             if (w) {
                                 unsigned current=result;
-                                if (events&0x80000000u) result&=~w->last;
+                                if (events&0x80000000u){
+                                    result&=~w->last;
+                                    if(edge_socket){
+                                        if((current&1)&&w->seen_read!=edge_socket->read_epoch)result|=1;
+                                        if((current&4)&&w->seen_write!=edge_socket->write_epoch)result|=4;
+                                        w->seen_read=edge_socket->read_epoch;
+                                        w->seen_write=edge_socket->write_epoch;
+                                    }
+                                }
                                 w->last=current;
                                 if (!result) continue;
                                 put_u32(entry,result);
