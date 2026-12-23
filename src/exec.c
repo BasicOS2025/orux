@@ -5355,6 +5355,72 @@ static void arena_reclaim_root_tail(const struct vm *extra){
     }
 }
 
+/* A contiguous kernel virtual scratch view over two actual physical
+   reservations. Only the supervisor mappings use this address; guest
+   addresses remain checked by the ELF interpreter. */
+#if defined(__x86_64__)
+#define SCRATCH_ALIAS_BASE UINT64_C(0x4000000000)
+#define SCRATCH_ALIAS_MAX (UINT64_C(3)<<30)
+extern uint64_t pml4[];
+static uint64_t scratch_alias_pd[3][512] __attribute__((aligned(4096)));
+static uint64_t scratch_alias_pt[1536][512] __attribute__((aligned(4096)));
+static struct retired_arena_range scratch_alias_parts[2];
+static size_t scratch_alias_size;
+static uint64_t *scratch_alias_pdpt(void){
+    return (uint64_t *)(uintptr_t)(pml4[0]&UINT64_C(0x000ffffffffff000));
+}
+static void scratch_alias_flush(void){
+    uintptr_t cr3;
+    __asm__ volatile("mov %%cr3,%0":"=r"(cr3));
+    __asm__ volatile("mov %0,%%cr3"::"r"(cr3):"memory");
+}
+static void scratch_alias_reset(void){
+    if(!scratch_alias_size)return;
+    uint64_t *pdpt=scratch_alias_pdpt();
+    for(unsigned i=0;i<(scratch_alias_size+((1u<<30)-1))/(1u<<30);i++)pdpt[256+i]=0;
+    scratch_alias_flush();
+    scratch_alias_size=0;
+}
+static uint8_t *scratch_alias_map(uint8_t *a,size_t na,uint8_t *b,size_t nb){
+    if(scratch_alias_size||!a||!b||!na||!nb||((uintptr_t)a|(uintptr_t)b|na|nb)&4095u||
+       na>SCRATCH_ALIAS_MAX||nb>SCRATCH_ALIAS_MAX-na)return NULL;
+    size_t total=na+nb;
+    uint64_t *pdpt=scratch_alias_pdpt();
+    unsigned dirs=(unsigned)((total+((1u<<30)-1))/(1u<<30));
+    for(unsigned i=0;i<dirs;i++)if(pdpt[256+i])return NULL;
+    memset(scratch_alias_pd,0,sizeof(scratch_alias_pd));
+    memset(scratch_alias_pt,0,sizeof(scratch_alias_pt));
+    for(size_t offset=0;offset<total;offset+=4096){
+        unsigned table=(unsigned)(offset>>21),page=(unsigned)((offset>>12)&511);
+        uintptr_t physical=offset<na?(uintptr_t)a+offset:(uintptr_t)b+offset-na;
+        scratch_alias_pt[table][page]=(uint64_t)physical|3;
+        if(!page)scratch_alias_pd[table>>9][table&511]=(uintptr_t)scratch_alias_pt[table]|3;
+    }
+    for(unsigned i=0;i<dirs;i++)pdpt[256+i]=(uintptr_t)scratch_alias_pd[i]|3;
+    scratch_alias_flush();
+    scratch_alias_parts[0]=(struct retired_arena_range){a,na};
+    scratch_alias_parts[1]=(struct retired_arena_range){b,nb};
+    scratch_alias_size=total;
+    return (uint8_t *)(uintptr_t)SCRATCH_ALIAS_BASE;
+}
+static bool scratch_alias_release(const struct vm *extra){
+    if(!scratch_alias_size)return true;
+    struct retired_arena_range virtual_range={(uint8_t *)(uintptr_t)SCRATCH_ALIAS_BASE,scratch_alias_size};
+    if(arena_range_pinned(&virtual_range,extra)||
+       arena_range_pinned(&scratch_alias_parts[0],extra)||
+       arena_range_pinned(&scratch_alias_parts[1],extra))return false;
+    scratch_alias_reset();
+    for(unsigned i=0;i<2;i++)arena_retire(scratch_alias_parts[i].base,scratch_alias_parts[i].size);
+    arena_reclaim_root_tail(extra);
+    return true;
+}
+#else
+static void scratch_alias_reset(void){}
+static uint8_t *scratch_alias_map(uint8_t *a,size_t na,uint8_t *b,size_t nb){
+    (void)a;(void)na;(void)b;(void)nb;return NULL;
+}
+static bool scratch_alias_release(const struct vm *extra){(void)extra;return true;}
+#endif
 static const struct executable *running_elf;
 static bool exec_pending,renderer_yield;
 
@@ -5710,6 +5776,7 @@ static int elf_fork(struct vm *parent,uint64_t flags,uint64_t child_tid_address,
     if(!result&&(namespaces&0x20000000u)&&!(child_ns.effective&ORUX_NS_ADMIN))result=-1;
     if(result)return result;
     if(nested)return elf_nested_fork(parent,flags,child_tid_address,child_stack,child_ns,slot,index);
+    (void)scratch_alias_release(parent);
     if (parent->elf_map_next<parent->base||parent->elf_map_limit<parent->elf_map_next) return -12;
     size_t used=(size_t)(parent->elf_map_next-parent->base);
     size_t room=(size_t)(parent->elf_map_limit-parent->elf_map_next);
@@ -5723,6 +5790,7 @@ static int elf_fork(struct vm *parent,uint64_t flags,uint64_t child_tid_address,
     /* A synchronous pre-exec fork still requires a complete distinct copy.
        If root low RAM cannot hold it, use actual disjoint physical RAM from
        the same reference-checked retired pool or fresh high arena. */
+    bool scratch_is_alias=false;
     uint8_t *scratch_storage=NULL,*scratch_private=NULL;
     size_t scratch_room=room,scratch_private_room=0;
     if(!range(used,private_bytes,room)){
@@ -5748,6 +5816,22 @@ static int elf_fork(struct vm *parent,uint64_t flags,uint64_t child_tid_address,
             scratch_storage=space->storage+(parent->elf_map_limit-parent->base);
             high_remaining-=private_need;scratch_private=high_arena+high_remaining;
             scratch_private_room=private_need;
+        }else if(high_arena&&high_remaining&&minimum>high_remaining&&
+                 minimum-high_remaining<=room){
+            size_t highpart=high_remaining&~(size_t)4095;
+            size_t lowpart=minimum-highpart;
+            if(lowpart<=room){
+                uint8_t *low=space->storage+(parent->elf_map_limit-parent->base)-lowpart;
+                uint8_t *high=high_arena+high_remaining-highpart;
+                scratch_storage=scratch_alias_map(high,highpart,low,lowpart);
+                if(scratch_storage){
+                    scratch_is_alias=true;scratch_room=minimum;
+                    parent->elf_map_limit-=lowpart;high_remaining-=highpart;
+                    print("ELF root fork alias high MiB ");number(highpart>>20);
+                    print(" low MiB ");number(lowpart>>20);print("\n");
+                }
+            }
+            if(!scratch_storage)return -12;
         }else{
             print("ELF root fork scratch need MiB ");number(minimum>>20);
             print(" low image MiB ");number(low_need>>20);
@@ -5792,7 +5876,8 @@ static int elf_fork(struct vm *parent,uint64_t flags,uint64_t child_tid_address,
     if (flags&set_tid) {
         uint8_t *target=memory(&child,child_tid_address,4);
         if (!target){
-            if(scratch_storage)arena_retire(scratch_storage,scratch_room);
+            if(scratch_is_alias)(void)scratch_alias_release(NULL);
+            else if(scratch_storage)arena_retire(scratch_storage,scratch_room);
             if(scratch_private)arena_retire(scratch_private,scratch_private_room);
             arena_reclaim_root_tail(NULL);
             return -14;
@@ -5814,8 +5899,10 @@ static int elf_fork(struct vm *parent,uint64_t flags,uint64_t child_tid_address,
            Detach only the obsolete address ranges, keep seccomp/epoll
            metadata, and let the reference-checked allocator decide reuse. */
         child_space.storage=NULL;child_space.stack=NULL;child_space.backing_count=0;
-        arena_retire(scratch_storage,scratch_room);
+        if(scratch_is_alias)(void)scratch_alias_release(&child);
+        else arena_retire(scratch_storage,scratch_room);
         if(scratch_private)arena_retire(scratch_private,scratch_private_room);
+        scratch_is_alias=false;
         scratch_storage=NULL;scratch_room=0;scratch_private=NULL;scratch_private_room=0;
         /* The not-yet-transferred exec descriptors are live even though
            the old address space itself is gone. */
@@ -5832,9 +5919,9 @@ static int elf_fork(struct vm *parent,uint64_t flags,uint64_t child_tid_address,
     slot->status=exited?(child.cpu.exit_code&255u)<<8:4;
     /* A descriptor or compositor reference can outlive the scratch child;
        the retired registry will pin such physical data until safe reuse. */
-    if(scratch_storage)arena_retire(scratch_storage,scratch_room);
+    if(scratch_storage&&!scratch_is_alias)arena_retire(scratch_storage,scratch_room);
     if(scratch_private)arena_retire(scratch_private,scratch_private_room);
-    if(scratch_storage||scratch_private)arena_reclaim_root_tail(NULL);
+    if(!scratch_is_alias&&(scratch_storage||scratch_private))arena_reclaim_root_tail(NULL);
     if (!exited) {
         print("ELF child stopped at "); print_guest_address(child.instruction_start);
         print(" bp="); print_guest_address(child.cpu.r[BP]);
@@ -5850,6 +5937,7 @@ static int elf_fork(struct vm *parent,uint64_t flags,uint64_t child_tid_address,
         }
         print("\n");
     }
+    if(scratch_is_alias)(void)scratch_alias_release(NULL);
     return (int)child.pid;
 }
 static int64_t elf_disk_error(enum guest_disk_result result) {
@@ -10861,6 +10949,7 @@ static void execute_source(const struct executable *source) {
     const struct file *file=source->file;
     if (!file) { print(tr("Program bulunamadi.\n","Program not found.\n")); return; }
     ui_guest_reset();
+    scratch_alias_reset();
     active_wayland_socket=0;wayland_prepare_keymap();
     next_namespace_id=1;pidns_count=0;
     running_elf=source; high_remaining=high_capacity; next_guest_tid=1024; memset(render_slots,0,sizeof(render_slots));memset(retired_arena,0,sizeof(retired_arena));
