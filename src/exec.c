@@ -448,9 +448,23 @@ static void elf_wayland_frame(void *context,const uint8_t *pixels,unsigned width
     }
     print("Wayland SHM frame ready\n");
 }
+static unsigned wayland_request_trace;
 static int elf_wayland_send(struct elf_socket *socket,const uint8_t *data,size_t size,
                            const uint8_t *pixels,size_t capacity) {
     if (!socket->wayland||size>ORUX_WL_WIRE) return -90;
+    struct orux_wl *trace=&wayland_connections[socket->wayland-1].state;
+    if(!trace->length){
+        for(size_t off=0;off+8<=size&&wayland_request_trace<200;){
+            unsigned id=le32(data+off),header=le32(data+off+4),bytes=header>>16;
+            if(bytes<8||bytes>size-off)break;
+            unsigned type=0;for(unsigned i=0;i<ORUX_WL_OBJECTS;i++)
+                if(trace->objects[i].id==id){type=trace->objects[i].type;break;}
+            print("ELF Wayland request client ");number(socket->wayland);print(" object ");number(id);
+            print(" type ");number(type);print(" opcode ");number(header&65535u);
+            print(" bytes ");number(bytes);print(" fd bytes ");number((uint32_t)capacity);print("\n");
+            ++wayland_request_trace;off+=bytes;
+        }
+    }
     if (!orux_wl_feed(&wayland_connections[socket->wayland-1].state,data,size,
                       pixels,capacity,elf_wayland_emit,elf_wayland_frame,socket)) {
         struct orux_wl *state=&wayland_connections[socket->wayland-1].state;
@@ -5501,7 +5515,12 @@ static bool capture_exec(struct vm *vm,uint64_t argv,uint64_t envp) {
         size_t n=strlen(s)+1;
         if (n>sizeof(exec_strings)-exec_size) return false;
         if (eq(s,"--type=renderer")||eq(s,"--type=zygote")||eq(s,"--type=utility")||eq(s,"--type=gpu-process")||
-            starts(s,"--utility-sub-type=")) render=true;
+            starts(s,"--utility-sub-type=")){
+            render=true;
+            if(vm->elf_path&&eq(vm->elf_path,"/opt/google/chrome/chrome")){
+                print("ELF Chrome exec pid ");number(vm->pid);print(" ");print(s);print("\n");
+            }
+        }
         exec_offsets[exec_count]=exec_size;
         memcpy(exec_strings+exec_size,s,n);
         exec_size+=n;
@@ -8220,7 +8239,19 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     ++chrome_syscall_trace;
                 }
                 if (r[AX]==60||r[AX]==231) {
-                    if (r[AX]==60&&vm->linux_thread_count>1&&vm->linux_current_thread!=0) {
+                    unsigned live=0;
+                    if(vm->linux_thread_count&&vm->elf_space)
+                        for(unsigned i=0;i<vm->linux_thread_count;i++)live+=vm->elf_space->threads[i].active;
+                    if(!live)live=1;
+                    if(vm->elf_path&&eq(vm->elf_path,"/opt/google/chrome/chrome")){
+                        print("ELF Chrome exit pid ");number(vm->pid);print(" tid ");number(vm->cpu.tid);
+                        print(" syscall ");number((uint32_t)r[AX]);print(" code ");number((uint32_t)r[DI]);
+                        print(" active threads ");number(live);print("\n");
+                    }
+                    /* SYS_exit terminates one thread, including the original
+                       thread. Only exit_group or the last live thread ends
+                       the entire Linux process. */
+                    if (r[AX]==60&&live>1) {
                         elf_thread_exit(vm);
                         if (!elf_thread_schedule(vm)) {
                             /* The exiting worker is not runnable, but the
@@ -8234,9 +8265,10 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                                    (next==vm->linux_thread_count||t->wake_ns<vm->elf_space->threads[next].wake_ns))next=i;
                             }
                             if(next==vm->linux_thread_count){
-                                print("ELF: no runnable or timed waiting thread after exit\n");
-                                return false;
+                                for(unsigned i=0;i<vm->linux_thread_count;i++)
+                                    if(vm->elf_space->threads[i].active){next=i;break;}
                             }
+                            if(next==vm->linux_thread_count)return false;
                             vm->linux_current_thread=next;
                             vm->cpu=vm->elf_space->threads[next].cpu;
                             vm->linux_fs_base=vm->elf_space->threads[next].fs_base;
@@ -11028,7 +11060,7 @@ static void execute_source(const struct executable *source) {
     if (!file) { print(tr("Program bulunamadi.\n","Program not found.\n")); return; }
     ui_guest_reset();
     scratch_alias_reset();
-    active_wayland_socket=0;wayland_prepare_keymap();
+    active_wayland_socket=0;wayland_request_trace=0;wayland_prepare_keymap();
     next_namespace_id=1;pidns_count=0;
     running_elf=source; high_remaining=high_capacity; next_guest_tid=1024; memset(render_slots,0,sizeof(render_slots));memset(retired_arena,0,sizeof(retired_arena));
     static_memfd_count=0;
