@@ -398,6 +398,7 @@ static struct elf_socket {
     struct elf_file rights[16];
     unsigned peer, length, offset, references, flags, wayland;
     uint16_t read_epoch,write_epoch;
+    bool pointer_event_pending;
     unsigned sender_pid,sender_pidns,sender_local_pid;
     bool sender_valid;
     struct inet_endpoint endpoint;
@@ -412,11 +413,11 @@ static struct elf_socket {
     uint8_t name[108];
     char client_title[64];
     uint64_t counter;
-    uint8_t data[4096];
+    uint8_t data[16384];
 } elf_sockets[ELF_FD_SLOTS];
 enum { ORUX_WL_CONNECTIONS=20 };
-static struct { bool used; struct orux_wl state; } wayland_connections[ORUX_WL_CONNECTIONS];
-static unsigned active_wayland_socket,wayland_keymap_size,active_layer_pointer_socket;
+static struct { bool used,layer_seen,toplevel_seen; unsigned trace_count; struct orux_wl state; } wayland_connections[ORUX_WL_CONNECTIONS];
+static unsigned active_wayland_socket,active_toplevel_socket,active_toplevel_surface,wayland_keymap_size,active_layer_pointer_socket;
 static void elf_socket_creator(struct elf_socket *s,const struct vm *vm){
     s->creator_pid=vm->pid;s->creator_pidns=vm->pid_namespace;s->creator_local_pid=guest_pid(vm);
 }
@@ -468,6 +469,16 @@ static bool elf_wayland_emit(void *context,const uint8_t *data,size_t size) {
     return true;
 }
 bool wayland_guest_active(void){return active_wayland_socket&&elf_sockets[active_wayland_socket-1].wayland;}
+bool wayland_guest_window_active(void){return active_toplevel_socket&&elf_sockets[active_toplevel_socket-1].wayland;}
+static void wayland_guest_focus(unsigned client,unsigned surface){
+    if(wayland_guest_active()&&active_wayland_socket!=client){
+        struct elf_socket *old=&elf_sockets[active_wayland_socket-1];
+        (void)orux_wl_focus(&wayland_connections[old->wayland-1].state,0,elf_wayland_emit,old);
+    }
+    active_wayland_socket=client;
+    if(client){struct elf_socket *sock=&elf_sockets[client-1];
+        (void)orux_wl_focus(&wayland_connections[sock->wayland-1].state,surface,elf_wayland_emit,sock);}
+}
 bool wayland_guest_scan(uint8_t scan,bool extended){
     if(!wayland_guest_active())return false;
     unsigned key=scan&127u;
@@ -479,9 +490,16 @@ bool wayland_guest_scan(uint8_t scan,bool extended){
     return orux_wl_key(&wayland_connections[sock->wayland-1].state,key,(scan&128u)==0,wayland_time(),elf_wayland_emit,sock);
 }
 void wayland_guest_pointer(int x,int y,bool inside,unsigned buttons){
-    if(!wayland_guest_active())return;
-    struct elf_socket *sock=&elf_sockets[active_wayland_socket-1];
-    (void)orux_wl_pointer(&wayland_connections[sock->wayland-1].state,x,y,inside,buttons,wayland_time(),elf_wayland_emit,sock);
+    if(!wayland_guest_window_active())return;
+    struct elf_socket *sock=&elf_sockets[active_toplevel_socket-1];
+    struct orux_wl *w=&wayland_connections[sock->wayland-1].state;
+    if(inside&&buttons&&!w->buttons)wayland_guest_focus(active_toplevel_socket,active_toplevel_surface);
+    (void)orux_wl_pointer_surface(w,active_toplevel_surface,x,y,inside,buttons,wayland_time(),elf_wayland_emit,sock);
+}
+void wayland_guest_close(void){
+    if(!wayland_guest_window_active())return;
+    struct elf_socket *sock=&elf_sockets[active_toplevel_socket-1];
+    (void)orux_wl_toplevel_close(&wayland_connections[sock->wayland-1].state,active_toplevel_surface,elf_wayland_emit,sock);
 }
 void wayland_guest_layer_pointer(unsigned client,unsigned surface,int x,int y,unsigned buttons){
     if(active_layer_pointer_socket&&active_layer_pointer_socket!=client){
@@ -494,15 +512,17 @@ void wayland_guest_layer_pointer(unsigned client,unsigned surface,int x,int y,un
     if(!sock->wayland)return;
     struct orux_wl *w=&wayland_connections[sock->wayland-1].state;
     if(buttons&&!w->buttons&&orux_wl_layer_keyboard(w,surface)){
-        if(wayland_guest_active()&&active_wayland_socket!=client){
-            struct elf_socket *old=&elf_sockets[active_wayland_socket-1];
-            (void)orux_wl_focus(&wayland_connections[old->wayland-1].state,0,elf_wayland_emit,old);
-        }
-        active_wayland_socket=client;
-        (void)orux_wl_focus(w,surface,elf_wayland_emit,sock);
+        wayland_guest_focus(client,surface);
     }
     active_layer_pointer_socket=client;
-    (void)orux_wl_pointer_surface(w,surface,x,y,true,buttons,wayland_time(),elf_wayland_emit,sock);
+    unsigned prior=w->buttons,before=sock->length;
+    bool accepted=orux_wl_pointer_surface(w,surface,x,y,true,buttons,wayland_time(),elf_wayland_emit,sock);
+    if(prior!=buttons){
+        print("Wayland layer button client ");number(sock->wayland);print(" surface ");number(surface);
+        print(" x ");number((uint32_t)x);print(" y ");number((uint32_t)y);print(" buttons ");number(buttons);
+        print(" accepted ");number(accepted);print(" queue ");number(before);print(" -> ");number(sock->length);print("\n");
+        if(accepted&&sock->length>before)sock->pointer_event_pending=true;
+    }
 }
 static void elf_wayland_frame(void *context,const uint8_t *pixels,unsigned width,unsigned height,unsigned stride,
                               unsigned x,unsigned y,unsigned logical_width,unsigned logical_height,bool layer,bool opaque) {
@@ -515,33 +535,44 @@ static void elf_wayland_frame(void *context,const uint8_t *pixels,unsigned width
     }
     else {
         unsigned id=(unsigned)(sock-elf_sockets)+1;
-        if(wayland_guest_active()&&active_wayland_socket!=id){
-            struct elf_socket *old=&elf_sockets[active_wayland_socket-1];
-            (void)orux_wl_focus(&wayland_connections[old->wayland-1].state,0,elf_wayland_emit,old);
-        }
-        active_wayland_socket=id;
         struct orux_wl *w=&wayland_connections[sock->wayland-1].state;
+        if(!pixels){
+            if(active_toplevel_socket==id&&active_toplevel_surface==w->frame_surface){
+                active_toplevel_socket=active_toplevel_surface=0;ui_guest_wayland_hide();
+            }
+            return;
+        }
+        if(active_toplevel_socket!=id||active_toplevel_surface!=w->frame_surface){
+            active_toplevel_socket=id;active_toplevel_surface=w->frame_surface;
+            wayland_guest_focus(id,w->frame_surface);
+        }
         ui_guest_title(w->frame_title[0]?w->frame_title:sock->client_title);
         ui_guest_wayland_frame(pixels,width,height,stride);
     }
-    print("Wayland SHM frame ready\n");
+    /* Log an actual first layer/toplevel, not every identical repaint. */
+    bool *seen=layer?&wayland_connections[sock->wayland-1].layer_seen:&wayland_connections[sock->wayland-1].toplevel_seen;
+    if(!*seen){*seen=true;print(layer?"Wayland SHM frame ready (layer)\n":"Wayland SHM frame ready (toplevel) ");
+        if(!layer){print(sock->client_title);print("\n");}}
 }
-static unsigned wayland_request_trace;
 static int elf_wayland_send_fds(struct elf_socket *socket,const uint8_t *data,size_t size,
                                 const struct orux_wl_fd *fds,unsigned count) {
     size_t capacity=count?fds[0].size:0;
     if (!socket->wayland||size>ORUX_WL_WIRE) return -90;
     struct orux_wl *trace=&wayland_connections[socket->wayland-1].state;
     if(!trace->length){
-        for(size_t off=0;off+8<=size&&wayland_request_trace<200;){
+        unsigned *count=&wayland_connections[socket->wayland-1].trace_count;
+        for(size_t off=0;off+8<=size;){
             unsigned id=le32(data+off),header=le32(data+off+4),bytes=header>>16;
             if(bytes<8||bytes>size-off)break;
             unsigned type=0;for(unsigned i=0;i<ORUX_WL_OBJECTS;i++)
                 if(trace->objects[i].id==id){type=trace->objects[i].type;break;}
-            print("ELF Wayland request client ");number(socket->wayland);print(" object ");number(id);
-            print(" type ");number(type);print(" opcode ");number(header&65535u);
-            print(" bytes ");number(bytes);print(" fd bytes ");number((uint32_t)capacity);print("\n");
-            ++wayland_request_trace;off+=bytes;
+            if(*count<80||((type==10||type==11||type==12)&&*count<160)){
+                print("ELF Wayland request client ");number(socket->wayland);print(" object ");number(id);
+                print(" type ");number(type);print(" opcode ");number(header&65535u);
+                print(" bytes ");number(bytes);print(" fd bytes ");number((uint32_t)capacity);print("\n");
+                ++*count;
+            }
+            off+=bytes;
         }
     }
     if (!orux_wl_feed_fds(&wayland_connections[socket->wayland-1].state,data,size,
@@ -930,6 +961,7 @@ static void elf_socket_close(unsigned id) {
     }
     if (socket->wayland) {
         if(active_wayland_socket==id)active_wayland_socket=0;
+        if(active_toplevel_socket==id){active_toplevel_socket=active_toplevel_surface=0;ui_guest_wayland_hide();}
         if(active_layer_pointer_socket==id)active_layer_pointer_socket=0;
         ui_guest_wayland_drop(id);
         wayland_connections[socket->wayland-1].used=false;
@@ -2556,6 +2588,42 @@ static bool guest_moffs(struct vm *vm,unsigned op,unsigned width,bool fs_overrid
     }
     return true;
 }
+/* Single architectural string operation, without REP. Qt's optimized
+   copy paths use 66 A5 (MOVSW) after copying larger chunks. SI/DI follow DF;
+   source honors FS, destination is the flat ES segment. No changes to CX. */
+static bool guest_string_one(struct vm *vm,unsigned op,unsigned width,bool fs_override){
+    uint64_t *r=vm->cpu.r;
+    bool addr32=!vm->long_mode||vm->address_size_32;
+    bool mov=op==0xa4||op==0xa5,cmp=op==0xa6||op==0xa7;
+    bool store=op==0xaa||op==0xab,load=op==0xac||op==0xad,scan=op==0xae||op==0xaf;
+    if(!mov&&!cmp&&!store&&!load&&!scan)return false;
+    if(!(op&1))width=1;
+    uint64_t si=addr32?(uint32_t)r[SI]:r[SI],di=addr32?(uint32_t)r[DI]:r[DI];
+    uint64_t left=r[AX],right=0;
+    if(mov||cmp||load){
+        uint64_t source=si;
+        if(fs_override){if(source>UINT64_MAX-vm->linux_fs_base)return false;source+=vm->linux_fs_base;}
+        const uint8_t *at=read_memory(vm,source,width);if(!at)return false;
+        left=read_pointer(at,width);
+    }
+    if(mov||store){uint8_t *at=memory(vm,di,width);if(!at)return false;put_pointer(at,left,width);}
+    if(load){
+        if(width==1)r[AX]=(r[AX]&~UINT64_C(255))|left;
+        else if(width==2)r[AX]=(r[AX]&~UINT64_C(65535))|left;
+        else r[AX]=left;
+    }
+    if(cmp||scan){
+        const uint8_t *at=read_memory(vm,di,width);if(!at)return false;right=read_pointer(at,width);
+        uint64_t mask=width==8?UINT64_MAX:((UINT64_C(1)<<(width*8))-1),sign=UINT64_C(1)<<(width*8-1);
+        left&=mask;uint64_t result=(left-right)&mask;
+        vm->cpu.zero=result==0;vm->cpu.carry=left<right;vm->cpu.sign=(result&sign)!=0;
+        vm->cpu.overflow=((left^right)&(left^result)&sign)!=0;
+        vm->cpu.parity=!__builtin_parity((uint8_t)result);vm->cpu.auxiliary=((left^right^result)&16)!=0;
+    }
+    if(mov||cmp||load){uint64_t next=vm->cpu.direction?si-width:si+width;r[SI]=addr32?(uint32_t)next:next;}
+    if(mov||cmp||store||scan){uint64_t next=vm->cpu.direction?di-width:di+width;r[DI]=addr32?(uint32_t)next:next;}
+    return true;
+}
 static void write_locale(uint8_t *target,const char *name) {
     do { *target++=(uint8_t)*name; *target++=0; } while (*name++);
 }
@@ -2942,6 +3010,10 @@ static void elf_record_sender(struct elf_socket *peer,const struct vm *vm){
    A stream may fill, drain and refill entirely while its edge watcher is
    executing its callback; sampling only the last poll loses that edge. */
 static void elf_socket_consumed(struct elf_socket *s,unsigned before){
+    if(s->wayland&&s->pointer_event_pending&&before>s->length){
+        print("Wayland button queue consumed client ");number(s->wayland);print(" ");number(before);print(" -> ");number(s->length);print("\n");
+        if(!s->length)s->pointer_event_pending=false;
+    }
     if(s->peer&&before>s->length&&(before==sizeof(s->data)||!s->length))
         ++elf_sockets[s->peer-1].write_epoch;
 }
@@ -3535,6 +3607,8 @@ static int elf_unix_socket(struct vm *vm,uint64_t *r) {
                 while(index<ORUX_WL_CONNECTIONS&&wayland_connections[index].used) ++index;
                 if (index==ORUX_WL_CONNECTIONS||id==ELF_FD_SLOTS) return -24;
                 wayland_connections[index].used=true;
+                wayland_connections[index].layer_seen=wayland_connections[index].toplevel_seen=false;
+                wayland_connections[index].trace_count=0;
                 orux_wl_init(&wayland_connections[index].state);
                 orux_wl_seat_enable(&wayland_connections[index].state,wayland_keymap_size,elf_wayland_keymap_fd);
                 elf_sockets[id]=(struct elf_socket){.references=1,.peer=handle,.flags=2};
@@ -6484,6 +6558,21 @@ static void renderer_step(struct render_slot *slot) {
     arena_reclaim_root_tail(NULL);
 }
 
+/* Root process owns event collection. Poll before and during each peer
+   round, not only after many full rounds of busy guest work. */
+static bool elf_schedule_peers(struct vm *root){
+    if(root->elf_child_process)return true;
+    if(guest_cancel_requested()){root->process_exit=true;return false;}
+    unsigned since_input=0;
+    for(unsigned k=0;k<RENDER_SLOTS;k++)if(render_slots[k].active){
+        renderer_step(&render_slots[k]);
+        if(++since_input==4){
+            since_input=0;
+            if(guest_cancel_requested()){root->process_exit=true;return false;}
+        }
+    }
+    return true;
+}
 static void elf_child_identity(struct vm *child,const struct vm *parent,unsigned pid,bool newpid){
     child->pid=pid;render_slots[pid-2].generation=++elf_process_generation;
     child->elf_start_ticks=elf_proc_start_ticks();child->parent_pid=parent->pid;child->parent_visible_pid=guest_pid(parent);
@@ -7151,8 +7240,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
            vm->elf_space->threads[vm->linux_current_thread].waiting){
             if(!elf_thread_schedule(vm)&&vm->elf_space->threads[vm->linux_current_thread].waiting){
                 if(vm->elf_child_process&&vm->pid>=2&&vm->pid<2+RENDER_SLOTS&&vm==&render_slots[vm->pid-2].task){renderer_yield=true;return true;}
-                if(!vm->elf_child_process)for(unsigned k=0;k<RENDER_SLOTS;k++)if(render_slots[k].active)renderer_step(&render_slots[k]);
-                if(!(fuel&65535)&&guest_cancel_requested()){vm->process_exit=true;return true;}
+                if(!vm->elf_child_process&&!elf_schedule_peers(vm))return true;
                 __asm__ volatile("pause");continue;
             }
         }
@@ -7162,17 +7250,10 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
            or browser doing expensive interpreted JIT work must not park
            the network service for an entire oversized 64K-instruction
            quantum. Every process still executes on actual guest time. */
-        if (vm->elf_dynamic&&fuel&&!(fuel&8191)) {
+        if (vm->elf_dynamic&&fuel&&!(fuel&4095)) {
             if (vm->linux_thread_count>1) (void)elf_thread_schedule(vm);
             if (vm->elf_child_process&&vm->pid>=2&&vm->pid<2+RENDER_SLOTS&&vm==&render_slots[vm->pid-2].task) { renderer_yield=true; return true; }
-            if (!vm->elf_child_process)
-                for (unsigned k=0;k<RENDER_SLOTS;k++)
-                    if (render_slots[k].active) renderer_step(&render_slots[k]);
-            if (!(fuel&1048575)&&guest_cancel_requested()) {
-                print("Guest interrupted\n");
-                vm->process_exit=true;
-                return true;
-            }
+            if (!vm->elf_child_process&&!elf_schedule_peers(vm))return true;
         }
         uint32_t op,arg;
         vm->instruction_start=vm->cpu.ip;
@@ -7630,6 +7711,29 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
             }
             if(integer_opcode>=0xa0&&integer_opcode<=0xa3&&!word_locked){
                 if(!guest_moffs(vm,integer_opcode,(integer_rex&8)?8:2,fs_override))break;
+                continue;
+            }
+            if(((integer_opcode>=0xa4&&integer_opcode<=0xa7)||(integer_opcode>=0xaa&&integer_opcode<=0xaf))&&!word_locked){
+                if(!guest_string_one(vm,integer_opcode,(integer_rex&8)?8:2,fs_override))break;
+                continue;
+            }
+            if((integer_opcode==0x69||integer_opcode==0x6b)&&!word_locked&&!(integer_rex&8)){
+                /* IMUL r16,r/m16,imm16 or sign-extended imm8. Preserve the
+                   upper register bits; CF/OF report signed truncation. */
+                if(!fetch(vm,1,&modrm))break;
+                unsigned dest=((modrm>>3)&7)+((integer_rex&4)?8:0);
+                unsigned immediate_size=integer_opcode==0x69?2:1;
+                uint16_t source=(uint16_t)r[(modrm&7)+((integer_rex&1)?8:0)];
+                if(modrm<192){uint64_t address;
+                    if(!operand_address(vm,modrm,integer_rex,&address))break;
+                    if((modrm>>6)==0&&(modrm&7)==5&&!vm->address_size_32)address+=immediate_size;
+                    if(fs_override)address+=vm->linux_fs_base;
+                    const uint8_t *at=read_memory(vm,address,2);if(!at)break;source=le16(at);
+                }
+                uint32_t imm;if(!fetch(vm,immediate_size,&imm))break;
+                int32_t product=(int32_t)(int16_t)source*(integer_opcode==0x69?(int16_t)imm:(int8_t)imm);
+                r[dest]=(r[dest]&~UINT64_C(65535))|(uint16_t)product;
+                vm->cpu.carry=vm->cpu.overflow=product!=(int16_t)product;
                 continue;
             }
             if((integer_opcode==0x9c||integer_opcode==0x9d)&&!word_locked){
@@ -9255,6 +9359,10 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
             if(!guest_moffs(vm,op,(vm->long_mode&&(rex&8))?8:4,fs_override))break;
             continue;
         }
+        if((op>=0xa4&&op<=0xa7)||(op>=0xaa&&op<=0xaf)){
+            if(!guest_string_one(vm,op,(vm->long_mode&&(rex&8))?8:4,fs_override))break;
+            continue;
+        }
         if (op==0xa9) {
             uint32_t immediate;
             if (!fetch(vm,4,&immediate)) break;
@@ -9501,7 +9609,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         vm->cpu.ip-=2;
                         if(vm->linux_thread_count>1)(void)elf_thread_schedule(vm);
                         if(vm->elf_child_process){renderer_yield=true;return true;}
-                        for(unsigned k=0;k<RENDER_SLOTS;k++)if(render_slots[k].active)renderer_step(&render_slots[k]);
+                        if(!elf_schedule_peers(vm))return true;
                         continue;
                     }else r[AX]=(int64_t)rc;
                 } else if (r[AX]==41||r[AX]==42||r[AX]==43||(r[AX]>=49&&r[AX]<=52)||r[AX]==288) {
@@ -9613,8 +9721,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                                 if(vm->elf_child_process&&vm->pid>=2&&vm->pid<2+RENDER_SLOTS&&
                                    vm==&render_slots[vm->pid-2].task){renderer_yield=true;return true;}
                                 if(!vm->elf_child_process){
-                                    for(unsigned k=0;k<RENDER_SLOTS;k++)if(render_slots[k].active)renderer_step(&render_slots[k]);
-                                    if(!(fuel&15)&&guest_cancel_requested()){vm->process_exit=true;return true;}
+                                    if(!elf_schedule_peers(vm))return true;
                                 }
                                 continue;
                             }
@@ -9658,8 +9765,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                                 if(vm->elf_child_process&&vm->pid>=2&&vm->pid<2+RENDER_SLOTS&&
                                    vm==&render_slots[vm->pid-2].task){renderer_yield=true;return true;}
                                 if(!vm->elf_child_process){
-                                    for(unsigned k=0;k<RENDER_SLOTS;k++)if(render_slots[k].active)renderer_step(&render_slots[k]);
-                                    if(!(fuel&15)&&guest_cancel_requested()){vm->process_exit=true;return true;}
+                                    if(!elf_schedule_peers(vm))return true;
                                 }
                                 continue;
                             }
@@ -10731,9 +10837,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         } else {
                             uint64_t sec,ns;
                             while(elf_monotonic_time(&sec,&ns)&&sec*1000000000+ns<deadline){
-                                if(!vm->elf_child_process)
-                                    for(unsigned k=0;k<RENDER_SLOTS;k++)
-                                        if(render_slots[k].active)renderer_step(&render_slots[k]);
+                                if(!vm->elf_child_process&&!elf_schedule_peers(vm))return true;
                                 __asm__ volatile("pause");
                             }
                         }
@@ -10858,7 +10962,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             vm->cpu.ip=vm->instruction_start;
                             if(vm->linux_thread_count>1)(void)elf_thread_schedule(vm);
                             if(vm->elf_child_process){renderer_yield=true;return true;}
-                            for(unsigned k=0;k<RENDER_SLOTS;k++)if(render_slots[k].active)renderer_step(&render_slots[k]);
+                            if(!elf_schedule_peers(vm))return true;
                             continue;
                         }
                         r[AX]=(uint64_t)(int64_t)result;
@@ -11532,13 +11636,12 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                            a bounded number of unsuccessful readiness checks. */
                         if (retry) {
                             vm->cpu.ip-=2;
-                            if(++poll_retries>=256){
+                            if(++poll_retries>=32){
                                 poll_retries=0;
                                 if(vm->linux_thread_count>1)(void)elf_thread_schedule(vm);
                                 if(vm->elf_child_process&&vm->pid>=2&&vm->pid<2+RENDER_SLOTS&&
                                    vm==&render_slots[vm->pid-2].task){renderer_yield=true;return true;}
-                                if(!vm->elf_child_process)
-                                    for(unsigned k=0;k<RENDER_SLOTS;k++)if(render_slots[k].active)renderer_step(&render_slots[k]);
+                                if(!vm->elf_child_process&&!elf_schedule_peers(vm))return true;
                                 continue;
                             }
                         } else { thread->poll_deadline=0; r[AX]=ready; }
@@ -11727,7 +11830,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     r[AX]=fd_trace_nr;vm->cpu.ip=vm->instruction_start;
                     if(vm->linux_thread_count>1)(void)elf_thread_schedule(vm);
                     if(vm->elf_child_process){renderer_yield=true;return true;}
-                    for(unsigned k=0;k<RENDER_SLOTS;k++)if(render_slots[k].active)renderer_step(&render_slots[k]);
+                    if(!elf_schedule_peers(vm))return true;
                     continue;
                 }
                 if(vm->elf_path&&(eq(vm->elf_path,"/usr/bin/lxqt-panel")||
@@ -12580,7 +12683,7 @@ static void execute_source(const struct executable *source) {
     if (!file) { print(tr("Program bulunamadi.\n","Program not found.\n")); return; }
     ui_guest_reset();
     scratch_alias_reset();
-    active_wayland_socket=0;wayland_request_trace=0;wayland_prepare_keymap();
+    active_wayland_socket=active_toplevel_socket=active_toplevel_surface=active_layer_pointer_socket=0;wayland_prepare_keymap();
     next_namespace_id=1;pidns_count=0;
     for(unsigned i=0;i<RENDER_SLOTS;i++){nested_cow_clear(i);elf_share_unmap(i);}
     running_elf=source; scheduled_exec_slot=NULL;exec_pending=false; high_remaining=high_capacity; next_guest_tid=1024; memset(render_slots,0,sizeof(render_slots));memset(retired_arena,0,sizeof(retired_arena));

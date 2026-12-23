@@ -15,6 +15,22 @@ static struct exfat_volume {
 } system_volume,external_volume;
 static struct exfat_volume *selected=&system_volume;
 #define volume (*selected)
+/* Set-associative directory-name cache, keyed by volume, parent extent and
+   the exact case-folded UTF-16 name. All writes and remounts invalidate it;
+   never cache an absence after an I/O error. */
+enum { LOOKUP_SETS=1024, LOOKUP_WAYS=4 };
+struct lookup_entry {
+    const struct exfat_volume *owner;
+    uint64_t length,valid;
+    uint32_t epoch,cluster;
+    uint16_t name[64];uint8_t count;
+    bool contiguous,present;
+    struct exfat_node node;
+};
+static struct lookup_entry lookup_cache[LOOKUP_SETS][LOOKUP_WAYS];
+static uint8_t lookup_victim[LOOKUP_SETS];static uint32_t lookup_epoch=1;
+static void lookup_invalidate(void){if(!++lookup_epoch){memset(lookup_cache,0,sizeof(lookup_cache));lookup_epoch=1;}}
+static bool volume_write(uint64_t lba,const uint8_t *data){lookup_invalidate();return volume.write(lba,data);}
 void exfat_external(bool external) {
     selected=external?&external_volume:&system_volume;
 }
@@ -108,12 +124,13 @@ static uint64_t entry_time(uint32_t date,unsigned fraction,unsigned zone) {
     uint64_t seconds=(uint64_t)days*86400+hour*3600+minute*60+sec-offset*900;
     return seconds*10000000+fraction*100000;
 }
-bool exfat_entry(const struct exfat_node *dir,uint64_t *cursor,struct exfat_node *node,char name[64]) {
+static bool exfat_entry_internal(const struct exfat_node *dir,uint64_t *cursor,struct exfat_node *node,char name[64],bool *complete) {
+    if(complete)*complete=false;
     uint8_t raw[32];
     while (exfat_read(dir,*cursor,raw,sizeof(raw))) {
         uint64_t entry=*cursor;
         *cursor+=sizeof(raw);
-        if (!raw[0]) return false;
+        if (!raw[0]){if(complete)*complete=true;return false;}
         if (raw[0]!=0x85) continue;
         unsigned secondaries=raw[1];
         if (secondaries<2||secondaries>18) continue;
@@ -157,7 +174,11 @@ bool exfat_entry(const struct exfat_node *dir,uint64_t *cursor,struct exfat_node
                                  .created=created,.modified=modified,.accessed=accessed};
         return true;
     }
+    if(complete&&*cursor==dir->length)*complete=true;
     return false;
+}
+bool exfat_entry(const struct exfat_node *dir,uint64_t *cursor,struct exfat_node *node,char name[64]){
+    return exfat_entry_internal(dir,cursor,node,name,NULL);
 }
 static uint32_t rotate_add(uint32_t sum,uint8_t byte) { return ((sum>>1)|(sum<<31))+byte; }
 static bool boot_checksum(uint32_t start,exfat_reader read) {
@@ -202,7 +223,7 @@ bool exfat_mount(uint32_t start,uint32_t limit,exfat_reader read,exfat_writer_se
     if (length>limit||heap>=length||!count||count>0xfffffff5u||fat<24||fat>=heap||fat_len>heap-fat||
         (uint64_t)fat_len*128<(uint64_t)count+2||(uint64_t)count*stride>length-heap||root<2||root-2>=count)
         return false;
-    memset(&volume,0,sizeof(volume));
+    lookup_invalidate();memset(&volume,0,sizeof(volume));
     volume.fat=(uint64_t)start+fat;
     volume.heap=(uint64_t)start+heap;
     volume.serial=le32(sector+100);
@@ -258,18 +279,44 @@ static unsigned utf16(const char *name,uint16_t out[64]) {
     if (*name||!count||out[count-1]=='.'||out[count-1]==' ') return 0;
     return count;
 }
+static unsigned lookup_hash(const struct exfat_node *dir,const uint16_t *name,unsigned n){
+    uint32_t hash=2166136261u^dir->cluster;
+    for(unsigned i=0;i<n;i++)hash=(hash^name[i])*16777619u;
+    return hash&(LOOKUP_SETS-1);
+}
+static struct lookup_entry *lookup_get(const struct exfat_node *dir,const uint16_t *name,unsigned n){
+    struct lookup_entry *set=lookup_cache[lookup_hash(dir,name,n)];
+    for(unsigned i=0;i<LOOKUP_WAYS;i++){
+        struct lookup_entry *e=&set[i];
+        if(e->epoch==lookup_epoch&&e->owner==&volume&&e->cluster==dir->cluster&&e->length==dir->length&&
+           e->valid==dir->valid&&e->contiguous==dir->contiguous&&e->count==n&&!memcmp(e->name,name,n*2))return e;
+    }
+    return NULL;
+}
+static void lookup_store(const struct exfat_node *dir,const uint16_t *name,unsigned n,const struct exfat_node *node){
+    unsigned hash=lookup_hash(dir,name,n);struct lookup_entry *e=lookup_get(dir,name,n);
+    if(!e){for(unsigned i=0;i<LOOKUP_WAYS;i++)if(lookup_cache[hash][i].epoch!=lookup_epoch){e=&lookup_cache[hash][i];break;}}
+    if(!e)e=&lookup_cache[hash][lookup_victim[hash]++&(LOOKUP_WAYS-1)];
+    e->owner=&volume;e->epoch=lookup_epoch;e->cluster=dir->cluster;e->length=dir->length;e->valid=dir->valid;
+    e->contiguous=dir->contiguous;e->count=(uint8_t)n;e->present=node!=NULL;
+    memcpy(e->name,name,n*2);if(node)e->node=*node;
+}
 bool exfat_find(const struct exfat_node *dir,const char *name,struct exfat_node *found) {
     uint16_t wanted[64], candidate[64];
     unsigned length=utf16(name,wanted);
-    if (!length) return false;
-    uint64_t cursor=0;
+    if (!length||!dir->directory) return false;
+    for(unsigned i=0;i<length;i++)wanted[i]=volume.uppercase[wanted[i]];
+    struct lookup_entry *cached=lookup_get(dir,wanted,length);
+    if(cached){if(cached->present)*found=cached->node;return cached->present;}
+    uint64_t cursor=0;bool complete=false;
     char other[64];
-    while (exfat_entry(dir,&cursor,found,other)) {
-        if (utf16(other,candidate)!=length) continue;
-        unsigned i=0;
-        while (i<length&&volume.uppercase[wanted[i]]==volume.uppercase[candidate[i]]) ++i;
-        if (i==length) return true;
+    while (exfat_entry_internal(dir,&cursor,found,other,&complete)) {
+        unsigned n=utf16(other,candidate);if(!n)continue;
+        for(unsigned i=0;i<n;i++)candidate[i]=volume.uppercase[candidate[i]];
+        lookup_store(dir,candidate,n,found);
+        if(n==length&&!memcmp(wanted,candidate,length*2))return true;
     }
+    if(complete)lookup_store(dir,wanted,length,NULL);
     return false;
 }
 static void store(uint8_t *p,uint64_t value,unsigned bytes) {
@@ -298,7 +345,7 @@ static bool file_write(const struct exfat_node *node,uint64_t offset,const uint8
     uint8_t sector[DISK_SECTOR];
     if (!lba||!volume.read(lba,sector)) return false;
     memcpy(sector+(offset&511),bytes,count);
-    return volume.write(lba,sector);
+    return volume_write(lba,sector);
 }
 static bool fat_store(uint32_t cluster,uint32_t value) {
     volume.cached_fat_valid=false;
@@ -306,7 +353,7 @@ static bool fat_store(uint32_t cluster,uint32_t value) {
     uint64_t lba=volume.fat+cluster/128;
     if (!volume.read(lba,sector)) return false;
     store(sector+4*(cluster%128),value,4);
-    return volume.write(lba,sector);
+    return volume_write(lba,sector);
 }
 bool exfat_space(uint32_t *bytes,uint32_t *total,uint32_t *available) {
     if (!volume.read||!cluster_valid(volume.bitmap.cluster)) return false;
@@ -329,7 +376,7 @@ static bool free_cluster(uint32_t cluster) {
     uint8_t sector[DISK_SECTOR];
     if (!lba||!volume.read(lba,sector)) return false;
     sector[(bit>>3)&511]&=(uint8_t)~(1u<<(bit&7));
-    return volume.write(lba,sector);
+    return volume_write(lba,sector);
 }
 static uint32_t allocate(void) {
     uint8_t sector[DISK_SECTOR];
@@ -349,7 +396,7 @@ static uint32_t allocate(void) {
         if (*byte&mask) continue;
         if (!fat_store(cluster,UINT32_MAX)) return 0;
         *byte|=(uint8_t)mask;
-        return volume.write(lba,sector)?cluster:0;
+        return volume_write(lba,sector)?cluster:0;
     }
     return 0;
 }
@@ -377,7 +424,7 @@ static bool append_sector(struct exfat_writer *writer,const uint8_t *bytes) {
         if (!writer->first) writer->first=cluster;
         writer->last=cluster; writer->sectors=0;
     }
-    if (!volume.write(data_sector(writer->last)+writer->sectors,bytes)) return false;
+    if (!volume_write(data_sector(writer->last)+writer->sectors,bytes)) return false;
     ++writer->sectors;
     return true;
 }
@@ -504,7 +551,7 @@ bool exfat_mkdir(const struct exfat_node *dir,const char *name,struct exfat_node
     uint8_t sector[DISK_SECTOR]={0};
     bool okay=true;
     for (unsigned i=0;i<volume.stride;++i) {
-        if (!volume.write(data_sector(node.cluster)+i,sector)) { okay=false; break; }
+        if (!volume_write(data_sector(node.cluster)+i,sector)) { okay=false; break; }
     }
     if (okay&&exfat_publish(dir,name,&node,created)) return true;
     exfat_release(&node);

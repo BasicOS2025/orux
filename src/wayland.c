@@ -183,6 +183,15 @@ bool orux_wl_layer_keyboard(struct orux_wl *w,uint32_t surface){
     struct orux_wl_object *s=find(w,surface),*role=s&&s->parent?find(w,s->parent):NULL;
     return role&&role->type==LAYER_SURFACE&&role->keyboard_interactivity!=0;
 }
+bool orux_wl_toplevel_close(struct orux_wl *w,uint32_t surface,orux_wl_emit emit,void *ctx){
+    struct orux_wl_object *s=find(w,surface),*role=s&&s->parent?find(w,s->parent):NULL;
+    struct orux_wl_object *top=role&&role->type==XDG_SURFACE?find(w,role->parent):NULL;
+    return top&&top->type==TOPLEVEL&&event(emit,ctx,top->id,1,0,0);
+}
+static void toplevel_hide(struct orux_wl *w,struct orux_wl_object *s,orux_wl_frame frame,void *ctx){
+    if(s&&s->mapped){s->mapped=false;w->frame_surface=s->id;w->frame_layer=0;
+        if(frame)frame(ctx,NULL,0,0,0,0,0,0,0,false,false);}
+}
 bool orux_wl_pointer_surface(struct orux_wl *w,uint32_t surface,int x,int y,bool inside,unsigned buttons,uint32_t time,orux_wl_emit emit,void *ctx){
     uint32_t desired=inside?surface:0;
     if(w->buttons&&w->pointer_focus)desired=w->pointer_focus; /* implicit grab */
@@ -274,7 +283,7 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
         if(op==2&&argc==4) return id==o->capacity;
     } else if(o->type==BUFFER&&op==0&&!argc) return destroy(o,emit,ctx);
     else if(o->type==SURFACE) {
-        if(op==0&&!argc){if(w->focused==o->id&&!orux_wl_focus(w,0,emit,ctx))return false;return destroy(o,emit,ctx);}
+        if(op==0&&!argc){toplevel_hide(w,o,frame,ctx);if(w->focused==o->id&&!orux_wl_focus(w,0,emit,ctx))return false;return destroy(o,emit,ctx);}
         if(op==1&&argc==12) {struct orux_wl_object *b=find(w,id); if(id&&(!b||b->type!=BUFFER)) return false;o->attached=id;o->pending_attach=true;return true;}
         if(op==2&&argc==16) return true;
         if(op==3&&argc==4) {if(o->callback||!create(w,id,CALLBACK)) return false;o->callback=id;return true;}
@@ -285,6 +294,7 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
             struct orux_wl_object *xdg_child=role&&role->type==XDG_SURFACE?find(w,role->parent):NULL;
             bool popup=xdg_child&&xdg_child->type==XDG_POPUP;
             if(popup&&o->pending_attach&&!o->attached){popup_hide(w,xdg_child,frame,ctx);o->pending_attach=false;return true;}
+            if(xdg_child&&xdg_child->type==TOPLEVEL&&o->pending_attach&&!o->attached){toplevel_hide(w,o,frame,ctx);o->pending_attach=false;return true;}
             if(o->parent&&!o->configured) {
                 if(!role)return false;
                 uint8_t cfg[12]={0};
@@ -326,7 +336,10 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
                         struct orux_wl_object *top=find(w,role->parent);
                         if(top)bytes((uint8_t *)w->frame_title,(const uint8_t *)top->title,sizeof(w->frame_title));
                     }
-                    if(!layer&&!popup&&role&&role->type==XDG_SURFACE&&!orux_wl_focus(w,o->id,emit,ctx))return false;
+                    if(!layer&&!popup&&role&&role->type==XDG_SURFACE&&!o->mapped){
+                        if(!orux_wl_focus(w,o->id,emit,ctx))return false;
+                        o->mapped=true;
+                    }
                     w->frame_surface=o->id;w->frame_layer=popup?3:layer?role->layer:0;
                     if(popup){
                         int64_t px=xdg_child->popup_x,py=xdg_child->popup_y;
@@ -435,7 +448,7 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
             if(!seat||seat->type!=SEAT||!serial||serial>w->serial)return false;
             o->popup_grab=true;return true;}
     } else if(o->type==TOPLEVEL) {
-        if(op==0&&!argc) {struct orux_wl_object *xdg=find(w,o->parent);if(xdg)xdg->parent=0;return destroy(o,emit,ctx);}
+        if(op==0&&!argc) {struct orux_wl_object *xdg=find(w,o->parent);if(xdg){toplevel_hide(w,find(w,xdg->attached),frame,ctx);xdg->parent=0;}return destroy(o,emit,ctx);}
         if((op==2||op==3)&&argc>=8) {
             unsigned sl=id;if(!sl||sl>argc-4||argc!=4+((sl+3)&~3u)||a[4+sl-1])return false;
             if(op==2){unsigned count=sl-1;if(count>=sizeof(o->title))count=sizeof(o->title)-1;

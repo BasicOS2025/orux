@@ -10,9 +10,10 @@ static struct block_device targets[36]; /* IDE, 32 AHCI ports, NVMe, two UHCI po
 static unsigned target_count;
 static uint8_t selected_first[SECTOR],selected_last[SECTOR];
 
-/* Always-on compressed sector cache.  Each slot stores only LZSS data; sectors
- * that do not fit in 128 bytes are read through and never consume cache RAM. */
-enum { COMPRESSED_CACHE_SLOTS=512, COMPRESSED_CACHE_BYTES=128, COMPRESSED_HASH=4096 };
+/* Always-on compressed sector cache.  LZSS-packed sectors use the small
+ * compressed tier; incompressible reads use the separately bounded raw tier. */
+enum { COMPRESSED_CACHE_SLOTS=512, COMPRESSED_CACHE_BYTES=128, COMPRESSED_HASH=4096,
+       CACHE_WAYS=4, RAW_CACHE_SETS=2048 };
 struct compressed_sector {
     uint64_t lba;
     uint32_t age;
@@ -23,6 +24,29 @@ struct compressed_sector {
 static struct compressed_sector compressed_cache[COMPRESSED_CACHE_SLOTS];
 static uint16_t compressed_hash[COMPRESSED_HASH];
 static uint32_t compressed_clock;
+/* A bounded 4 MiB raw tier handles incompressible directory sectors and
+   shared libraries. Keep the existing compressed low-RAM tier for data
+   that actually compresses; neither tier may survive disk writes/switches. */
+struct raw_sector {uint64_t lba;uint32_t age;bool valid;uint8_t data[SECTOR];};
+static struct raw_sector raw_cache[RAW_CACHE_SETS][CACHE_WAYS];
+static unsigned sector_set(uint64_t lba,unsigned sets){return (unsigned)(lba^(lba>>11)^(lba>>22)^(lba>>33))&(sets-1);}
+static bool raw_cache_read(uint64_t lba,uint8_t *out){
+    struct raw_sector *set=raw_cache[sector_set(lba,RAW_CACHE_SETS)];
+    for(unsigned i=0;i<CACHE_WAYS;i++)if(set[i].valid&&set[i].lba==lba){
+        memcpy(out,set[i].data,SECTOR);set[i].age=++compressed_clock;return true;
+    }
+    return false;
+}
+static void raw_cache_store(uint64_t lba,const uint8_t *data){
+    struct raw_sector *set=raw_cache[sector_set(lba,RAW_CACHE_SETS)];
+    unsigned slot=0;uint32_t oldest=0;
+    for(unsigned i=0;i<CACHE_WAYS;i++){
+        if(!set[i].valid){slot=i;break;}
+        uint32_t age=compressed_clock-set[i].age;if(age>=oldest){oldest=age;slot=i;}
+    }
+    set[slot].lba=lba;set[slot].age=++compressed_clock;set[slot].valid=true;
+    memcpy(set[slot].data,data,SECTOR);
+}
 
 static unsigned sector_hash(const uint8_t *p) {
     return ((unsigned)p[0]*251u+(unsigned)p[1]*31u+p[2])&(COMPRESSED_HASH-1);
@@ -92,12 +116,13 @@ static bool sector_unpack(const uint8_t *in,size_t length,uint8_t out[SECTOR]) {
 }
 static void compressed_cache_clear(void) {
     memset(compressed_cache,0,sizeof(compressed_cache));
-    compressed_clock=0;
+    memset(raw_cache,0,sizeof(raw_cache));compressed_clock=0;
 }
 static void compressed_cache_invalidate(uint64_t lba) {
-    for (unsigned i=0;i<COMPRESSED_CACHE_SLOTS;++i)
-        if (compressed_cache[i].valid&&compressed_cache[i].lba==lba)
-            compressed_cache[i].valid=false;
+    unsigned first=sector_set(lba,COMPRESSED_CACHE_SLOTS/CACHE_WAYS)*CACHE_WAYS;
+    for(unsigned i=first;i<first+CACHE_WAYS;i++)if(compressed_cache[i].valid&&compressed_cache[i].lba==lba)compressed_cache[i].valid=false;
+    struct raw_sector *set=raw_cache[sector_set(lba,RAW_CACHE_SETS)];
+    for(unsigned i=0;i<CACHE_WAYS;i++)if(set[i].valid&&set[i].lba==lba)set[i].valid=false;
 }
 void disk_cache_info(unsigned *sectors,unsigned *encoded_bytes) {
     unsigned count=0,encoded=0;
@@ -218,7 +243,9 @@ static bool disk_probe(void) {
 }
 static bool read_sector(uint64_t lba,uint8_t *out) {
     if (lba>=active_disk.sectors) return false;
-    for (unsigned i=0;i<COMPRESSED_CACHE_SLOTS;++i) {
+    if(raw_cache_read(lba,out))return true;
+    unsigned first=sector_set(lba,COMPRESSED_CACHE_SLOTS/CACHE_WAYS)*CACHE_WAYS;
+    for (unsigned i=first;i<first+CACHE_WAYS;++i) {
         struct compressed_sector *entry=&compressed_cache[i];
         if (entry->valid&&entry->lba==lba) {
             if (sector_unpack(entry->data,entry->length,out)) {
@@ -231,10 +258,10 @@ static bool read_sector(uint64_t lba,uint8_t *out) {
     if (!active_disk.transfer(active_disk.unit,lba,out,false)) return false;
     uint8_t packed[COMPRESSED_CACHE_BYTES];
     size_t length=sector_pack(out,packed);
-    if (!length) return true;
-    unsigned slot=COMPRESSED_CACHE_SLOTS;
+    if (!length){raw_cache_store(lba,out);return true;}
+    unsigned slot=first;
     uint32_t oldest=0;
-    for (unsigned i=0;i<COMPRESSED_CACHE_SLOTS;++i) {
+    for (unsigned i=first;i<first+CACHE_WAYS;++i) {
         struct compressed_sector *entry=&compressed_cache[i];
         if (!entry->valid) { slot=i; break; }
         uint32_t age=compressed_clock-entry->age;

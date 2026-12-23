@@ -5,7 +5,7 @@
 static struct orux_wl w;
 static uint8_t pixels[4*4*4],events[4096];
 static size_t event_len;
-static unsigned frames, layers,keymaps,popup_frames,popup_drops;
+static unsigned frames, layers,keymaps,popup_frames,popup_drops,toplevel_drops;
 static bool fd(void *ctx){(void)ctx;++keymaps;return true;}
 static void put(uint8_t *p,uint32_t n){for(unsigned i=0;i<4;i++)p[i]=(uint8_t)(n>>(8*i));}
 static bool emit(void *ctx,const uint8_t *p,size_t n){(void)ctx;if(n>sizeof(events)-event_len)return false;memcpy(events+event_len,p,n);event_len+=n;return true;}
@@ -13,7 +13,7 @@ static void frame(void *ctx,const uint8_t *p,unsigned width,unsigned height,unsi
                   unsigned x,unsigned y,unsigned dw,unsigned dh,bool layer,bool opaque){
     (void)opaque;
     (void)ctx;
-    if(!p){assert(layer&&w.frame_surface==26&&w.frame_layer==3);++popup_drops;return;}
+    if(!p){if(layer){assert(w.frame_surface==26&&w.frame_layer==3);++popup_drops;}else{assert(w.frame_surface==6);++toplevel_drops;}return;}
     assert(p==pixels&&width==4&&height==4&&stride==16&&p[0]==0x20);
     if(layer&&w.frame_layer==3){assert(w.frame_surface==26&&x==30&&y==576&&dw==40&&dh==20);++popup_frames;}
     else if(layer){assert(x==0&&y==596&&dw==800&&dh==4);assert(w.frame_surface==14&&w.frame_layer==2);++layers;}
@@ -98,6 +98,14 @@ int main(void){
     assert(request(26,1,attach_layer,3,0,0));assert(request(26,6,0,0,0,0)&&popup_frames==1);
     assert(request(28,0,0,0,0,0)&&popup_drops==1);
     puts("WAYLAND_LAYER_POPUP_OK");
+    /* Repainting an existing toplevel must not steal panel keyboard focus.
+       The real XDG close event is delivered to its own toplevel object. */
+    assert(orux_wl_focus(&w,14,emit,0));
+    assert(request(6,1,attach,3,0,0));assert(request(6,6,0,0,0,0)&&w.focused==14);
+    size_t before=event_len;assert(orux_wl_toplevel_close(&w,6,emit,0));
+    assert(event_len==before+8&&events[before]==8&&events[before+4]==1&&events[before+6]==8);
+    assert(request(8,0,0,0,0,0)&&toplevel_drops==1);
+    puts("WAYLAND_TOPLEVEL_FOCUS_CLOSE_OK");
     uint32_t invalid[]={16,60,4,4,16,1};assert(!request(9,0,invalid,6,0,0));
     assert(w.failed);puts("WAYLAND_SHM_OK");
 }

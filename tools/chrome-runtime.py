@@ -19,7 +19,7 @@ def main():
     parser.add_argument("chrome_root", type=Path, help="Extracted official Chrome opt/google/chrome directory")
     parser.add_argument("guest_tree", type=Path, help="Existing isolated Orux image tree")
     parser.add_argument("--locale", action="append", default=["en-US", "tr"])
-    parser.add_argument("--lxqt", action="store_true", help="Stage selected real LXQt ELF programs and Qt5/Qt6 Wayland plugins")
+    parser.add_argument("--lxqt", action=argparse.BooleanOptionalAction, default=True, help="Stage real LXQt as the default desktop; --no-lxqt for isolated compatibility diagnostics")
     a = parser.parse_args()
     source = a.deps_root.resolve(strict=True)
     chrome = a.chrome_root.resolve(strict=True)
@@ -193,6 +193,7 @@ def main():
             subprocess.run(["gcc","-nostdlib","-static","-no-pie",str(launcher),"-o",str(binary)],check=True)
             safe_copy(binary,Path("usr/bin/basicos-chrome-launch"))
         safe_copy(assets/"basicos-chrome.desktop",Path("usr/share/applications/basicos-chrome.desktop"))
+        safe_copy(assets/"basicos-files.desktop",Path("usr/share/applications/basicos-files.desktop"))
         default_lxqt=target/"usr/share/lxqt/lxqt.conf"
         if default_lxqt.is_file():
             if default_lxqt.is_symlink() or not default_lxqt.resolve().is_relative_to(target):
