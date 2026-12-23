@@ -7,11 +7,16 @@
 /* A native, bounded Wayland v1 SHM compositor. No Linux server or libraries. */
 enum { ORUX_WL_OBJECTS=128, ORUX_WL_WIRE=4096, ORUX_WL_FDS=16 };
 typedef bool (*orux_wl_emit_fd)(void *);
+struct orux_wl_position { int32_t ax,ay,aw,ah,ox,oy; uint32_t anchor,gravity,constraint; };
 struct orux_wl_object {
     uint32_t id, parent, attached, callback, offset, width, height, stride;
     uint32_t anchor, scale, layer, format;
     int32_t exclusive_zone;
     int32_t margins[4];
+    struct orux_wl_position position;
+    int32_t popup_x,popup_y,geometry_x,geometry_y;
+    unsigned popup_parent;
+    bool pending_attach,mapped,popup_grab;
     uint8_t type, configured, version, entered, keyboard_interactivity,cursor_surface;
     const uint8_t *pixels;
     size_t capacity;

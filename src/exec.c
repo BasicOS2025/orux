@@ -507,6 +507,7 @@ static void elf_wayland_frame(void *context,const uint8_t *pixels,unsigned width
     struct elf_socket *sock=context;
     if(layer){
         struct orux_wl *w=&wayland_connections[sock->wayland-1].state;
+        if(!pixels){ui_guest_wayland_drop_surface((unsigned)(sock-elf_sockets)+1,w->frame_surface);return;}
         ui_guest_wayland_layer(pixels,width,height,stride,x,y,logical_width,logical_height,opaque,
                               (unsigned)(sock-elf_sockets)+1,w->frame_surface,w->frame_layer);
     }

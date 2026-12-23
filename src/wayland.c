@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "wayland.h"
-enum { DISPLAY=1,REGISTRY,COMPOSITOR,SURFACE,REGION,SHM,POOL,BUFFER,CALLBACK,XDG_BASE,XDG_SURFACE,TOPLEVEL,OUTPUT,LAYER_SHELL,LAYER_SURFACE,SEAT,POINTER,KEYBOARD };
+enum { DISPLAY=1,REGISTRY,COMPOSITOR,SURFACE,REGION,SHM,POOL,BUFFER,CALLBACK,XDG_BASE,XDG_SURFACE,TOPLEVEL,OUTPUT,LAYER_SHELL,LAYER_SURFACE,SEAT,POINTER,KEYBOARD,XDG_POSITIONER,XDG_POPUP };
 static void bytes(uint8_t *d,const uint8_t *s,size_t n) {while(n--) *d++=*s++;}
 static void clear(void *p,size_t n) {uint8_t *d=p;while(n--) *d++=0;}
 static uint32_t u32(const uint8_t *p) {return (uint32_t)p[0]|(uint32_t)p[1]<<8|(uint32_t)p[2]<<16|(uint32_t)p[3]<<24;}
@@ -51,6 +51,80 @@ static unsigned placement(int value,unsigned max) {
     return (unsigned)value;
 }
 
+/* xdg-shell v1 positioning: anchor and gravity are directional enums,
+   with flip, then slide, then resize constraints on each output axis. */
+static int edge_axis(unsigned e,bool horizontal){
+    if(horizontal){if(e==3||e==5||e==6)return -1;if(e==4||e==7||e==8)return 1;}
+    else{if(e==1||e==5||e==7)return -1;if(e==2||e==6||e==8)return 1;}
+    return 0;
+}
+static int64_t position_value(int origin,int extent,unsigned size,int anchor,int gravity,int offset){
+    int64_t point=(int64_t)origin+(anchor<0?0:anchor>0?extent:extent/2);
+    return point+(gravity<0?-(int64_t)size:gravity>0?0:-(int64_t)size/2)+offset;
+}
+static bool fit_axis(int64_t pos,unsigned size,unsigned limit){
+    return pos>=0&&pos+(int64_t)size<=limit;
+}
+static bool popup_axis(int origin,int extent,unsigned limit,unsigned flags,int anchor,int gravity,int offset,
+                       unsigned *size,int32_t *result){
+    int64_t pos=position_value(origin,extent,*size,anchor,gravity,offset);
+    if(!fit_axis(pos,*size,limit)&&(flags&4)){
+        int64_t flipped=position_value(origin,extent,*size,-anchor,-gravity,offset);
+        if(fit_axis(flipped,*size,limit))pos=flipped;
+    }
+    if(!fit_axis(pos,*size,limit)&&(flags&1)&&*size<=limit){
+        if(pos<0)pos=0;else if(pos+(int64_t)*size>limit)pos=limit-*size;
+    }
+    if(!fit_axis(pos,*size,limit)&&(flags&16)){
+        int64_t end=pos+*size;
+        if(pos<0)pos=0;
+        if(end>limit)end=limit;
+        if(end<=pos)return false;
+        *size=(unsigned)(end-pos);
+    }
+    if(pos<INT32_MIN||pos>INT32_MAX)return false;
+    *result=(int32_t)pos;return true;
+}
+static void layer_geometry(struct orux_wl_object *role,unsigned *x,unsigned *y,unsigned *width,unsigned *height){
+    *width=bound(role->width,800);*height=bound(role->height,600);
+    int posx=(role->anchor&4)?role->margins[3]:(role->anchor&8)?(int)(800-*width)-role->margins[1]:(int)(800-*width)/2;
+    int posy=(role->anchor&1)?role->margins[0]:(role->anchor&2)?(int)(600-*height)-role->margins[2]:(int)(600-*height)/2;
+    *x=placement(posx,800-*width);*y=placement(posy,600-*height);
+}
+static bool popup_parent_geometry(struct orux_wl *w,unsigned id,int *x,int *y){
+    struct orux_wl_object *surface=find(w,id);
+    struct orux_wl_object *role=surface&&surface->type==SURFACE?find(w,surface->parent):NULL;
+    if(!role||!surface->configured)return false;
+    if(role->type==LAYER_SURFACE){
+        unsigned px,py,pw,ph;layer_geometry(role,&px,&py,&pw,&ph);
+        *x=(int)px;*y=(int)py;return true;
+    }
+    if(role->type==XDG_SURFACE){
+        struct orux_wl_object *top=find(w,role->parent);
+        if(!top)return false;
+        if(top->type==TOPLEVEL){*x=role->geometry_x;*y=role->geometry_y;return true;}
+        if(top->type==XDG_POPUP&&top->mapped){*x=top->popup_x+role->geometry_x;*y=top->popup_y+role->geometry_y;return true;}
+    }
+    return false;
+}
+static bool popup_configure(struct orux_wl *w,struct orux_wl_object *xdg,struct orux_wl_object *popup,
+                            orux_wl_emit emit,void *ctx){
+    int x,y;if(!popup_parent_geometry(w,popup->popup_parent,&x,&y))return false;
+    struct orux_wl_position *p=&popup->position;
+    if(!popup_axis(x+p->ax,p->aw,800,p->constraint,edge_axis(p->anchor,true),edge_axis(p->gravity,true),p->ox,
+                   &popup->width,&popup->popup_x)||
+       !popup_axis(y+p->ay,p->ah,600,p->constraint>>1,edge_axis(p->anchor,false),edge_axis(p->gravity,false),p->oy,
+                   &popup->height,&popup->popup_y))return false;
+    uint8_t cfg[16];put(cfg,(uint32_t)(popup->popup_x-x));put(cfg+4,(uint32_t)(popup->popup_y-y));
+    put(cfg+8,popup->width);put(cfg+12,popup->height);
+    return event(emit,ctx,popup->id,0,cfg,16)&&value(emit,ctx,xdg->id,0,++w->serial);
+}
+static void popup_hide(struct orux_wl *w,struct orux_wl_object *popup,orux_wl_frame frame,void *ctx){
+    struct orux_wl_object *xdg=find(w,popup->parent);
+    if(popup->mapped&&xdg&&frame){w->frame_surface=xdg->attached;w->frame_layer=3;
+        frame(ctx,NULL,0,0,0,0,0,0,0,true,false);}
+    popup->mapped=false;
+}
 static bool registry(struct orux_wl *w,orux_wl_emit emit,void *ctx,uint32_t id) {
     for(unsigned i=0;i<sizeof(types)/sizeof(*types);i++) {
         if(types[i]==SEAT&&!w->keymap_fd)continue;
@@ -201,13 +275,16 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
     } else if(o->type==BUFFER&&op==0&&!argc) return destroy(o,emit,ctx);
     else if(o->type==SURFACE) {
         if(op==0&&!argc){if(w->focused==o->id&&!orux_wl_focus(w,0,emit,ctx))return false;return destroy(o,emit,ctx);}
-        if(op==1&&argc==12) {struct orux_wl_object *b=find(w,id); if(id&&(!b||b->type!=BUFFER)) return false;o->attached=id;return true;}
+        if(op==1&&argc==12) {struct orux_wl_object *b=find(w,id); if(id&&(!b||b->type!=BUFFER)) return false;o->attached=id;o->pending_attach=true;return true;}
         if(op==2&&argc==16) return true;
         if(op==3&&argc==4) {if(o->callback||!create(w,id,CALLBACK)) return false;o->callback=id;return true;}
         if((op==4||op==5)&&argc==4) {struct orux_wl_object *r=find(w,id);return !id||(r&&r->type==REGION);}
         if(op==6&&!argc) {
             struct orux_wl_object *role=o->parent?find(w,o->parent):0;
             bool layer=role&&role->type==LAYER_SURFACE;
+            struct orux_wl_object *xdg_child=role&&role->type==XDG_SURFACE?find(w,role->parent):NULL;
+            bool popup=xdg_child&&xdg_child->type==XDG_POPUP;
+            if(popup&&o->pending_attach&&!o->attached){popup_hide(w,xdg_child,frame,ctx);o->pending_attach=false;return true;}
             if(o->parent&&!o->configured) {
                 if(!role)return false;
                 uint8_t cfg[12]={0};
@@ -215,8 +292,10 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
                     put(cfg,++w->serial);put(cfg+4,bound(role->width,800));put(cfg+8,bound(role->height,600));
                     role->callback=w->serial;
                     if(!event(emit,ctx,role->id,0,cfg,12))return false;
+                } else if(popup){
+                    if(o->attached||!popup_configure(w,role,xdg_child,emit,ctx))return false;
                 } else {
-                    if(role->type!=XDG_SURFACE||!role->parent)return false;
+                    if(role->type!=XDG_SURFACE||!role->parent||!xdg_child||xdg_child->type!=TOPLEVEL)return false;
                     put(cfg,800);put(cfg+4,600);
                     if(!event(emit,ctx,role->parent,0,cfg,12)||!value(emit,ctx,role->id,0,++w->serial)) return false;
                 }
@@ -233,23 +312,40 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
                 if(frame&&!o->cursor_surface) {
                     unsigned width=layer?bound(role->width,800):800,height=layer?bound(role->height,600):600;
                     unsigned x=0,y=0;
-                    if(layer) {
-                        int posx=(role->anchor&4)?role->margins[3]:(role->anchor&8)?(int)(800-width)-role->margins[1]:(int)(800-width)/2;
-                        int posy=(role->anchor&1)?role->margins[0]:(role->anchor&2)?(int)(600-height)-role->margins[2]:(int)(600-height)/2;
-                        x=placement(posx,800-width);y=placement(posy,600-height);
+                    if(layer)layer_geometry(role,&x,&y,&width,&height);
+                    if(popup){
+                        /* The configure geometry is relative to the actual parent,
+                           but the compositor paints in output coordinates. */
+                        x=placement(xdg_child->popup_x,800);y=placement(xdg_child->popup_y,600);
+                        width=xdg_child->width;height=xdg_child->height;
+                        if(xdg_child->popup_grab&&!orux_wl_focus(w,o->id,emit,ctx))return false;
+                        xdg_child->mapped=true;
                     }
                     clear(w->frame_title,sizeof(w->frame_title));
-                    if(!layer&&role&&role->type==XDG_SURFACE){
+                    if(!layer&&!popup&&role&&role->type==XDG_SURFACE){
                         struct orux_wl_object *top=find(w,role->parent);
                         if(top)bytes((uint8_t *)w->frame_title,(const uint8_t *)top->title,sizeof(w->frame_title));
                     }
-                    if(!layer&&role&&role->type==XDG_SURFACE&&!orux_wl_focus(w,o->id,emit,ctx))return false;
-                    w->frame_surface=o->id;w->frame_layer=layer?role->layer:0;
-                    frame(ctx,b->pixels,b->width,b->height,b->stride,x,y,width,height,layer,b->format==1);
+                    if(!layer&&!popup&&role&&role->type==XDG_SURFACE&&!orux_wl_focus(w,o->id,emit,ctx))return false;
+                    w->frame_surface=o->id;w->frame_layer=popup?3:layer?role->layer:0;
+                    if(popup){
+                        int64_t px=xdg_child->popup_x,py=xdg_child->popup_y;
+                        int64_t right=px+width,bottom=py+height;
+                        unsigned vx=placement((int)px,800),vy=placement((int)py,600);
+                        unsigned ex=right>800?800:right<0?0:(unsigned)right;
+                        unsigned ey=bottom>600?600:bottom<0?0:(unsigned)bottom;
+                        if(ex>vx&&ey>vy){
+                            unsigned sx=((unsigned)(vx-px)*b->width/width),sy=((unsigned)(vy-py)*b->height/height);
+                            unsigned sx1=((unsigned)(ex-px)*b->width/width),sy1=((unsigned)(ey-py)*b->height/height);
+                            if(sx1>sx&&sy1>sy)frame(ctx,b->pixels+(size_t)sy*b->stride+sx*4,sx1-sx,sy1-sy,b->stride,
+                                                   vx,vy,ex-vx,ey-vy,true,b->format==1);
+                        }
+                    }else frame(ctx,b->pixels,b->width,b->height,b->stride,x,y,width,height,layer,b->format==1);
                 }
                 if(!event(emit,ctx,b->id,0,0,0)) return false;
                 o->attached=0;
             }
+            o->pending_attach=false;
             if(o->callback) {
                 struct orux_wl_object *c=find(w,o->callback);o->callback=0;
                 if(!c||!value(emit,ctx,c->id,0,++w->serial)||!destroy(c,emit,ctx)) return false;
@@ -283,11 +379,17 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
         /* v4 adds on-demand keyboard policy; it is stored even if no seat
            exists, in which case no keyboard events can be delivered. */
         if(op==4&&argc==4&&id<=(o->version>=4?2u:1u)){o->keyboard_interactivity=(uint8_t)id;return true;}
+        if(op==5&&argc==4){struct orux_wl_object *p=find(w,id);
+            struct orux_wl_object *xdg=p&&p->type==XDG_POPUP?find(w,p->parent):NULL;
+            struct orux_wl_object *child=xdg?find(w,xdg->attached):NULL;
+            if(!p||!child||p->popup_parent||child->configured)return false;
+            p->popup_parent=surface->id;return true;}
         if(op==8&&argc==4&&o->version>=2&&id<=3){o->layer=id;surface->configured=0;return true;}
         if(op==6&&argc==4)return id&&id==o->callback;
         if(op==7&&!argc){surface->parent=0;return destroy(o,emit,ctx);}
     } else if(o->type==XDG_BASE) {
         if(op==0&&!argc) return destroy(o,emit,ctx);
+        if(op==1&&argc==4)return create(w,id,XDG_POSITIONER)!=NULL;
         if(op==2&&argc==8) {
             struct orux_wl_object *surf=find(w,u32(a+4));
             if(!surf||surf->type!=SURFACE||surf->parent) return false;
@@ -295,11 +397,43 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
             xdg->attached=surf->id;surf->parent=id;return true;
         }
         if(op==3&&argc==4) return true;
+    } else if(o->type==XDG_POSITIONER) {
+        if(op==0&&!argc)return destroy(o,emit,ctx);
+        if(op==1&&argc==8&&id>0&&id<=800&&u32(a+4)>0&&u32(a+4)<=600){o->width=id;o->height=u32(a+4);return true;}
+        if(op==2&&argc==16){
+            int32_t ax=(int32_t)id,ay=(int32_t)u32(a+4),aw=(int32_t)u32(a+8),ah=(int32_t)u32(a+12);
+            if(ax< -4096||ax>4096||ay< -4096||ay>4096||aw<=0||aw>4096||ah<=0||ah>4096)return false;
+            o->position.ax=ax;o->position.ay=ay;o->position.aw=aw;o->position.ah=ah;return true;}
+        if(op==3&&argc==4&&id<=8){o->position.anchor=id;return true;}
+        if(op==4&&argc==4&&id<=8){o->position.gravity=id;return true;}
+        if(op==5&&argc==4&&id<=63){o->position.constraint=id;return true;}
+        if(op==6&&argc==8){int32_t ox=(int32_t)id,oy=(int32_t)u32(a+4);
+            if(ox< -4096||ox>4096||oy< -4096||oy>4096)return false;
+            o->position.ox=ox;o->position.oy=oy;return true;}
     } else if(o->type==XDG_SURFACE) {
         if(op==0&&!argc) {struct orux_wl_object *s=find(w,o->attached);if(s)s->parent=0;return destroy(o,emit,ctx);}
         if(op==1&&argc==4&&!o->parent) {struct orux_wl_object *t=create(w,id,TOPLEVEL);if(!t)return false;t->parent=o->id;o->parent=id;return true;}
-        if(op==3&&argc==16) return true;
+        if(op==2&&argc==12&&!o->parent){
+            struct orux_wl_object *parent=find(w,u32(a+4)),*pos=find(w,u32(a+8));
+            if((u32(a+4)&&(!parent||parent->type!=XDG_SURFACE||!parent->parent||parent==o))||
+               !pos||pos->type!=XDG_POSITIONER||!pos->width||!pos->height||!pos->position.aw||!pos->position.ah)return false;
+            struct orux_wl_object *p=create(w,id,XDG_POPUP);if(!p)return false;
+            p->parent=o->id;p->popup_parent=parent?parent->attached:0;p->position=pos->position;
+            p->width=pos->width;p->height=pos->height;o->parent=id;return true;
+        }
+        if(op==3&&argc==16){
+            int32_t x=(int32_t)id,y=(int32_t)u32(a+4),width=(int32_t)u32(a+8),height=(int32_t)u32(a+12);
+            if(x< -4096||x>4096||y< -4096||y>4096||width<=0||height<=0)return false;
+            o->geometry_x=x;o->geometry_y=y;return true;}
         if(op==4&&argc==4) return id&&id<=w->serial;
+    } else if(o->type==XDG_POPUP){
+        struct orux_wl_object *xdg=find(w,o->parent);
+        if(op==0&&!argc){popup_hide(w,o,frame,ctx);if(xdg)xdg->parent=0;
+            if(xdg&&w->focused==xdg->attached&&!orux_wl_focus(w,o->popup_parent,emit,ctx))return false;
+            return destroy(o,emit,ctx);}
+        if(op==1&&argc==8&&xdg&&!o->mapped){struct orux_wl_object *seat=find(w,id);unsigned serial=u32(a+4);
+            if(!seat||seat->type!=SEAT||!serial||serial>w->serial)return false;
+            o->popup_grab=true;return true;}
     } else if(o->type==TOPLEVEL) {
         if(op==0&&!argc) {struct orux_wl_object *xdg=find(w,o->parent);if(xdg)xdg->parent=0;return destroy(o,emit,ctx);}
         if((op==2||op==3)&&argc>=8) {

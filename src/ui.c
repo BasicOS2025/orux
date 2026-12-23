@@ -623,6 +623,11 @@ static void guest_layer_remove(unsigned slot){
 void ui_guest_wayland_drop(unsigned client){
     for(unsigned i=0;i<GUEST_LAYERS;i++)if(guest_layers[i].client==client)guest_layer_remove(i);
 }
+void ui_guest_wayland_drop_surface(unsigned client,unsigned surface){
+    for(unsigned i=0;i<GUEST_LAYERS;i++)if(guest_layers[i].client==client&&guest_layers[i].surface==surface)guest_layer_remove(i);
+    if(layer_grab_client==client&&layer_grab_surface==surface)layer_grab_client=layer_grab_surface=0;
+    ui_draw();
+}
 void ui_guest_wayland_layer(const uint8_t *pixels,unsigned w,unsigned h,unsigned stride,
                             unsigned x,unsigned y,unsigned dw,unsigned dh,bool opaque,
                             unsigned client,unsigned surface,unsigned order) {

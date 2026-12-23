@@ -5,15 +5,18 @@
 static struct orux_wl w;
 static uint8_t pixels[4*4*4],events[4096];
 static size_t event_len;
-static unsigned frames, layers,keymaps;
+static unsigned frames, layers,keymaps,popup_frames,popup_drops;
 static bool fd(void *ctx){(void)ctx;++keymaps;return true;}
 static void put(uint8_t *p,uint32_t n){for(unsigned i=0;i<4;i++)p[i]=(uint8_t)(n>>(8*i));}
 static bool emit(void *ctx,const uint8_t *p,size_t n){(void)ctx;if(n>sizeof(events)-event_len)return false;memcpy(events+event_len,p,n);event_len+=n;return true;}
 static void frame(void *ctx,const uint8_t *p,unsigned width,unsigned height,unsigned stride,
                   unsigned x,unsigned y,unsigned dw,unsigned dh,bool layer,bool opaque){
     (void)opaque;
-    (void)ctx;assert(p==pixels&&width==4&&height==4&&stride==16&&p[0]==0x20);
-    if(layer){assert(x==0&&y==596&&dw==800&&dh==4);assert(w.frame_surface==14&&w.frame_layer==2);++layers;}
+    (void)ctx;
+    if(!p){assert(layer&&w.frame_surface==26&&w.frame_layer==3);++popup_drops;return;}
+    assert(p==pixels&&width==4&&height==4&&stride==16&&p[0]==0x20);
+    if(layer&&w.frame_layer==3){assert(w.frame_surface==26&&x==30&&y==576&&dw==40&&dh==20);++popup_frames;}
+    else if(layer){assert(x==0&&y==596&&dw==800&&dh==4);assert(w.frame_surface==14&&w.frame_layer==2);++layers;}
     else assert(w.frame_surface==6);
     ++frames;
 }
@@ -81,6 +84,20 @@ int main(void){
         if(w.objects[i].id==24)second_pool=w.objects[i].pixels==second&&w.objects[i].capacity==sizeof second;
     }
     assert(first_pool&&second_pool);puts("WAYLAND_FD_BATCH_OK");
+    /* An actual panel popup: parent null at creation, layer assigns parent
+       before initial commit. Positioner may be destroyed once rules copied. */
+    uint32_t pos[]={25},psz[]={40,20},rect[]={10,0,20,4},corner[]={7},adjust[]={3};
+    assert(request(5,1,pos,1,0,0));assert(request(25,1,psz,2,0,0));
+    assert(request(25,2,rect,4,0,0));assert(request(25,3,corner,1,0,0));
+    assert(request(25,4,corner,1,0,0));assert(request(25,5,adjust,1,0,0));
+    uint32_t psurf[]={26},pxdg[]={27,26},pop[]={28,0,25},parent_popup[]={28};
+    assert(request(3,0,psurf,1,0,0));assert(request(5,2,pxdg,2,0,0));
+    assert(request(27,2,pop,3,0,0));assert(request(25,0,0,0,0,0));
+    assert(request(15,5,parent_popup,1,0,0));assert(request(26,6,0,0,0,0));
+    uint32_t popup_ack[]={w.serial};assert(request(27,4,popup_ack,1,0,0));
+    assert(request(26,1,attach_layer,3,0,0));assert(request(26,6,0,0,0,0)&&popup_frames==1);
+    assert(request(28,0,0,0,0,0)&&popup_drops==1);
+    puts("WAYLAND_LAYER_POPUP_OK");
     uint32_t invalid[]={16,60,4,4,16,1};assert(!request(9,0,invalid,6,0,0));
     assert(w.failed);puts("WAYLAND_SHM_OK");
 }
