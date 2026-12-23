@@ -6017,13 +6017,15 @@ static bool proc_fd_target(struct vm *vm,const char *path,struct exfat_node *nod
 }
 static bool sealed_proc_audit(struct vm *vm,uint64_t *r){
     /* Chromium retains a proc root FD while verifying that no other
-       directory handles remain. Grant only self/fd enumeration and actual
-       metadata of its own open descriptors; never a pathname escape. */
+       directory handles remain. Reopening "." duplicates only the already
+       held proc-root capability; absolute /proc and all escapes stay closed.
+       Permit self/fd enumeration and actual own descriptor metadata. */
     uint64_t fd=(uint32_t)r[DI];
     if(fd<3||fd>=ELF_FD_LIMIT||!vm->linux_files[fd-3].open)return false;
     unsigned kind=vm->linux_files[fd-3].proc_dir_kind;
     const char *path=win_string(vm,r[SI],GUEST_PATH_MAX);if(!path)return false;
-    if(r[AX]==257&&kind==PROC_DIR_ROOT&&(eq(path,"self/fd/")||eq(path,"self/fd"))&&
+    if(r[AX]==257&&kind==PROC_DIR_ROOT&&(eq(path,".")||eq(path,"./")||
+       eq(path,"self/fd/")||eq(path,"self/fd"))&&
        (r[DX]&~UINT64_C(0x98000))==0&&(r[DX]&0x10000))return true;
     /* A retained proc-root descriptor can also query the caller's actual
        thread-count metadata, without opening a directory or any file. */
@@ -8127,6 +8129,14 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     if(action==ORUX_SC_LOG){print("ELF seccomp audit syscall ");number((uint32_t)r[AX]);print("\n");}
                 }
                 if(guest_fs_sealed(vm)&&elf_path_syscall(r[AX])&&!sealed_proc_audit(vm,r)){
+                    if(vm->elf_path&&eq(vm->elf_path,"/opt/google/chrome/chrome")&&
+                       (r[AX]==257||r[AX]==262||r[AX]==332)){
+                        print("ELF sealed path denied pid ");number(vm->pid);print(" nr ");number((uint32_t)r[AX]);
+                        print(" fd ");number((uint32_t)r[DI]);print(" path ");
+                        const char *denied=win_string(vm,r[SI],GUEST_PATH_MAX);
+                        if(denied)print(denied);
+                        print("\n");
+                    }
                     if(r[AX]==80){
                         const char *path=win_string(vm,r[DI],GUEST_PATH_MAX);
                         if(path&&(eq(path,"/")||eq(path,"."))){guest_fs_seal(vm);r[AX]=0;}
