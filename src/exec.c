@@ -5419,16 +5419,26 @@ static int arena_find_retired(size_t need,const struct vm *extra){
            !arena_range_pinned(&retired_arena[i],extra))best=(int)i;
     return best;
 }
-static uint8_t *arena_take_retired(int index){
+static uint8_t *arena_take_retired_prefix(int index,size_t size){
     uint8_t *base=retired_arena[index].base;
-    size_t size=retired_arena[index].size;
-    retired_arena[index]=(struct retired_arena_range){0};
-    /* The interpreter's low guest reserve can be read before commitment;
-       zero the entire reclaimed physical range before assigning it. */
+    size_t available=retired_arena[index].size;
+    if(!base||!size||size>available)return NULL;
+    /* The selected range was already checked against all live references.
+       Keep its unused physical suffix in the retired pool; never wipe or
+       transfer it to the new process. */
+    if(size==available)retired_arena[index]=(struct retired_arena_range){0};
+    else{
+        retired_arena[index].base+=size;retired_arena[index].size-=size;
+        print("ELF retired split MiB ");number(size>>20);
+        print(" remainder MiB ");number((available-size)>>20);print("\n");
+    }
     memset(base,0,size);
     print(arena_is_high(base)?"ELF reclaimed high MiB ":"ELF reclaimed low MiB ");
     number(size>>20);print("\n");
     return base;
+}
+static uint8_t *arena_take_retired(int index){
+    return arena_take_retired_prefix(index,retired_arena[index].size);
 }
 static void arena_reclaim_root_tail(const struct vm *extra){
     struct vm *root=elf_process_root;
@@ -5582,7 +5592,16 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
     if(minimum<(448u<<20))minimum=448u<<20;
     int retired=arena_find_retired(minimum,forked);
     bool upper=retired>=0||(high_arena&&high_slice>=minimum);
-    if(upper)capacity=retired>=0?retired_arena[retired].size:high_slice;
+    if(upper){
+        /* A fresh exec needs its own new image, not the huge fork scratch
+           reservation. Apply the same 512MiB starting budget as a fresh
+           high arena, while preserving the minimum real image size. */
+        if(retired>=0){
+            size_t target=minimum>(512u<<20)?minimum:(512u<<20);
+            target=(target+4095)&~(size_t)4095;
+            capacity=retired_arena[retired].size<target?retired_arena[retired].size:target;
+        }else capacity=high_slice;
+    }
     else {
         const size_t reserve=384u<<20;
         if(room<=reserve)return false;
@@ -5597,7 +5616,7 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
     uint8_t *saved_extra=extra_arena,*saved_arena=arena;
     size_t saved_capacity=extra_capacity,saved_size=arena_size,saved_max=arena_capacity;
     if(upper){
-        if(retired>=0)extra_arena=arena_take_retired(retired);
+        if(retired>=0)extra_arena=arena_take_retired_prefix(retired,capacity);
         else{high_remaining-=capacity;extra_arena=high_arena+high_remaining;}
         slot->arena_storage=extra_arena;slot->arena_bytes=capacity;
     }else {
