@@ -5,6 +5,7 @@
 #include "va_range.h"
 #include "x87_env.h"
 #include "x87_float.h"
+#include "x87_arith.h"
 #include "futex_op.h"
 #include "wine_string.h"
 #include "win_security.h"
@@ -7581,6 +7582,83 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
             else r[target]=result;
             continue;
         }
+#ifdef __x86_64__
+        if (op==0xd8||op==0xdc||op==0xde) {
+            uint32_t modrm;
+            if(!fetch(vm,1,&modrm))break;
+            unsigned group=(modrm>>3)&7,reg=modrm&7,operation=group;
+            uint8_t *fx=vm->cpu.fx_legacy,*st=fx+32;
+            unsigned top=(fx[3]>>3)&7,dest=0,source=reg,pops=0;
+            uint8_t converted[10]={0};const uint8_t *rhs;
+            unsigned exceptions=0;
+            if(modrm<192){
+                uint64_t address;
+                if(!operand_address(vm,modrm,rex,&address))break;
+                if(fs_override)address+=vm->linux_fs_base;
+                unsigned width=op==0xd8?4:op==0xdc?8:2;
+                const uint8_t *p=read_memory(vm,address,width);
+                if(!p)break;
+                struct orux_x87_float value;
+                if(op==0xdc)value=orux_x87_from_f64(disk_le64(p),&exceptions);
+                else if(op==0xd8){
+                    uint32_t bits=le32(p),e=(bits>>23)&255,m=bits&0x7fffff;
+                    int exponent=0;
+                    if(e){
+                        exponent=e==255?32767:(int)e+16383-127;
+                        if(e==255&&m&&!(m&0x400000)){exceptions|=ORUX_X87_IE;m|=0x400000;}
+                        m|=1u<<23;
+                    }else if(m){
+                        exceptions|=ORUX_X87_DE;exponent=16383-126;
+                        while(!(m&(1u<<23))){m<<=1;--exponent;}
+                    }
+                    value=(struct orux_x87_float){(uint64_t)m<<40,(uint16_t)(exponent|((bits>>16)&32768))};
+                }else{
+                    int32_t integer=(int16_t)le16(p);
+                    uint32_t m=(uint32_t)(integer<0?-integer:integer);
+                    unsigned exponent=0;
+                    uint64_t mantissa=0;
+                    if(m){unsigned bit=31u-(unsigned)__builtin_clz(m);exponent=16383+bit;mantissa=(uint64_t)m<<(63-bit);}
+                    value=(struct orux_x87_float){mantissa,(uint16_t)(exponent|(integer<0?32768:0))};
+                }
+                put_pointer(converted,value.mantissa,8);put_pointer(converted+8,value.exponent,2);
+                rhs=converted;
+                if(group==3)pops=1;
+            }else{
+                if(!(fx[4]&(1u<<((top+reg)&7))))break;
+                if(op==0xdc||op==0xde){
+                    if(group==2||group==3){
+                        if(op!=0xde||modrm!=0xd9)break;
+                        operation=2;pops=2;
+                    }else{
+                        dest=reg;source=0;
+                        if(group>=4)operation=group^1u;
+                        if(op==0xde)pops=1;
+                    }
+                }else if(group==3)pops=1;
+                rhs=st+16*source;
+            }
+            if(!(fx[4]&(1u<<((top+dest)&7))))break;
+            if(pops==2&&!(fx[4]&(1u<<((top+1)&7))))break;
+            uint8_t result[10];uint16_t result_status;
+            if(!orux_x87_arithmetic(st+16*dest,rhs,operation,le16(fx),result,&result_status))break;
+            exceptions|=result_status&0x3f;
+            fx[2]|=(uint8_t)exceptions;
+            if(exceptions&~le16(fx)&0x3f)break;
+            if(operation==2||operation==3){
+                uint16_t flags=(uint16_t)((le16(fx+2)&~0x4500u)|(result_status&0x4500u));
+                put_pointer(fx+2,flags,2);
+            }else{
+                memcpy(st+16*dest,result,10);
+                fx[3]=(fx[3]&~2u)|((result_status>>8)&2u);
+            }
+            while(pops--){
+                if(!(fx[4]&(1u<<top)))return false;
+                memmove(st,st+16,112);fx[4]&=~(1u<<top);top=(top+1)&7;
+            }
+            fx[3]=(fx[3]&~0x38)|(top<<3);
+            continue;
+        }
+#endif
         if (op==0xd9||op==0xdb||op==0xdd||op==0xdf) {
             uint32_t modrm;
             uint64_t address;
