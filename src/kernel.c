@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "os.h"
 #include "ramzip.h"
+#include "guest_disk.h"
 
 #define COM1 0x3f8
 static struct file boot_files[40];
@@ -91,7 +92,7 @@ const char *arch_name(void) {
 uint32_t available_mib(void) { return ram_mib; }
 uint32_t resident_kib(void) { return ram_kib; }
 
-static bool installing,efi_boot;
+static bool installing,efi_boot,boot_native_desktop,lxqt_autostart_active;
 const char *boot_firmware(void) { return efi_boot?"UEFI":"BIOS"; }
 bool in_installer(void) { return installing; }
 const struct file *boot_file_at(unsigned i) { return i<boot_count?&boot_files[i]:NULL; }
@@ -168,6 +169,7 @@ static struct framebuffer boot_info(uintptr_t addr) {
                 while (*end&&*end!=' ') ++end;
                 if (end-arg==7&&starts(arg,"lang=")) option_from_code(false,arg+5);
                 if (end-arg==7&&starts(arg,"keys=")) option_from_code(true,arg+5);
+                if (end-arg==14&&!memcmp(arg,"desktop=native",14)) boot_native_desktop=true;
                 arg=*end?end+1:end;
             }
         }
@@ -553,7 +555,9 @@ bool guest_cancel_requested(void) {
     for(unsigned i=0;i<16&&(inb(0x64)&1);i++)input_poll();
     usb_poll();
     reading_console=false;
-    return console_key==3||console_key==27;
+    /* Ordinary keyboard Escape/Ctrl+C must not close the default graphical session.
+       Serial Ctrl+C above remains an explicit recovery action. */
+    return !lxqt_autostart_active&&(console_key==3||console_key==27);
 }
 char console_read_key(void) {
     reading_console=true;
@@ -568,6 +572,25 @@ char console_read_key(void) {
     reading_console=false;
     return console_key;
 }
+/* A complete installed LXQt profile is opt-in at image construction,
+   and is the default desktop on that image. Recovery boot and the native
+   installer never launch userland, nor does a locked login screen. */
+static bool default_lxqt_profile(void){
+#ifdef __x86_64__
+    static const char profile[]="lxqt\n";
+    struct exfat_node marker,session,panel,bus,supervisor;
+    char value[sizeof(profile)-1];
+    return !boot_native_desktop&&disk_system_file("/etc/basicos/default-desktop",&marker)&&
+        marker.length==sizeof(value)&&exfat_read(&marker,0,value,sizeof(value))&&
+        !memcmp(value,profile,sizeof(value))&&
+        disk_system_file("/usr/bin/basicos-lxqt-session",&supervisor)&&supervisor.length&&
+        disk_system_file("/usr/bin/lxqt-session",&session)&&session.length&&
+        disk_system_file("/usr/bin/lxqt-panel",&panel)&&panel.length&&
+        disk_system_file("/usr/bin/dbus-daemon",&bus)&&bus.length;
+#else
+    return false;
+#endif
+}
 void kernel_main(uintptr_t mb, uint32_t magic) {
     serial_init();
     if (magic!=0x36d76289) { print("Multiboot2 gerekli.\n"); return; }
@@ -581,16 +604,28 @@ void kernel_main(uintptr_t mb, uint32_t magic) {
     ps2_init();
     ui_init(display);
     if (!installing&&security_required(false)) ui_lock();
+    bool lxqt_pending=!installing&&display.base&&default_lxqt_profile();
+    if(lxqt_pending)ui_lxqt_default(true);
     if (installing) print("BasicOS Installer: 1 Turkce / 2 English / 3 US / 4 Turkish Q, Enter to continue.\n");
     else {
         print("BasicOS 0.1 / "); print(arch_name());
         if (ui_locked()) print("\nBasicOS locked.\n");
-        else print(tr("\nKomutlar icin help yazin.\norxan$ ","\nType help for commands.\norxan$ "));
+        else if(!lxqt_pending)print(tr("\nKomutlar icin help yazin.\norxan$ ","\nType help for commands.\norxan$ "));
+        else print("\nBasicOS default desktop: LXQt / native Wayland\n");
     }
     ui_draw();
     if (!installing&&!network_disabled()) clock_command("boot");
     bool last_cr=false;
     for (;;) {
+        if(lxqt_pending&&!ui_locked()){
+            lxqt_pending=false;
+            print("LXQt default session starting\n");
+            lxqt_autostart_active=true;
+            (void)execute_system_path("/usr/bin/basicos-lxqt-session");
+            lxqt_autostart_active=false;
+            ui_guest_reset();ui_lxqt_default(false);
+            print("LXQt session ended; BasicOS recovery desktop.\norxan$ ");
+        }
         uint8_t serial_status=inb(COM1+5);
         if (serial_status!=0xff&&(serial_status&1)) {
             char c=inb(COM1);

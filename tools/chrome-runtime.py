@@ -174,6 +174,17 @@ def main():
             desktop.write_text(entry)
         safe_copy(profile,Path("usr/share/lxqt/panel.conf"))
         safe_copy(profile,Path("etc/xdg/lxqt/panel.conf"))
+        # Install the genuine session supervisor as the boot desktop. The
+        # independent native kernel checks this exact installed profile.
+        supervisor=Path(__file__).resolve().parent/"lxqt-session-supervisor.S"
+        with tempfile.TemporaryDirectory() as tmp:
+            binary=Path(tmp)/"basicos-lxqt-session"
+            subprocess.run(["gcc","-nostdlib","-static","-no-pie",str(supervisor),"-o",str(binary)],check=True)
+            safe_copy(binary,Path("usr/bin/basicos-lxqt-session"))
+        for required in ("usr/bin/lxqt-session","usr/bin/lxqt-panel","usr/bin/dbus-daemon"):
+            if not (target/required).is_file():
+                raise ValueError("Incomplete LXQt boot profile: "+required)
+        safe_copy(assets/"basicos-default-desktop",Path("etc/basicos/default-desktop"))
         # Launch the real official ELF with the Qt5 paths and the genuine
         # native LXQt session bus, rather than inheriting Qt6 plugins.
         launcher=Path(__file__).resolve().parent/"lxqt-chrome-launch.S"

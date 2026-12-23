@@ -588,6 +588,8 @@ enum { GUEST_LAYERS=24, GUEST_LAYER_PIXELS=800*600*3 };
 static uint32_t guest_layer_pool[GUEST_LAYER_PIXELS];
 static struct guest_layer_state {unsigned client,surface,order,x,y,w,h,offset;} guest_layers[GUEST_LAYERS];
 static unsigned guest_layer_used,layer_grab_client,layer_grab_surface;
+static bool lxqt_default_mode;
+void ui_lxqt_default(bool enabled){lxqt_default_mode=enabled;dirty=true;}
 static char guest_title[96]="Guest application";
 void ui_guest_title(const char *title){strcopy(guest_title,title&&*title?title:tr("Uygulama","Application"),sizeof(guest_title));}
 void ui_guest_reset(void){guest_visible=false;guest_layer_used=layer_grab_client=layer_grab_surface=0;memset(guest_layers,0,sizeof(guest_layers));dirty=true;}
@@ -2468,7 +2470,7 @@ void ui_draw(void) {
     else {
         bool external_desktop=guest_desktop_visible(),external_panel=guest_panel_visible();
         draw_guest_layers(0,1);
-        if (current==DESKTOP&&!external_desktop) { widgets(); desktop_files(); }
+        if (current==DESKTOP&&!external_desktop&&!lxqt_default_mode) { widgets(); desktop_files(); }
         if (guest_visible) {
             chrome((struct area){111,40,802,650});
             for (unsigned y=0;y<600;y++)
@@ -2486,8 +2488,12 @@ void ui_draw(void) {
             if (current==SETTINGS) settings_view(window);
             if (current==COMPAT) compat_view(window);
         }
-        if(!external_desktop||!external_panel){menu_bar();dock();start_surface();}
+        if(!lxqt_default_mode&&(!external_desktop||!external_panel)){menu_bar();dock();start_surface();}
         draw_guest_layers(2,3);
+        if(lxqt_default_mode&&!external_panel&&!guest_visible){
+            box(WIDTH/2-150,HEIGHT-88,300,48,0x17191c,235);
+            paint_text(WIDTH/2-110,HEIGHT-73,tr("LXQt başlatılıyor...","Starting LXQt..."),mono,0xf5f5f5);
+        }
         if (open_menu) dropdown();
         if (context_open) context_draw();
     }
@@ -2937,7 +2943,7 @@ void ui_mouse(int dx,int dy,unsigned buttons) {
     bool left=buttons&1,right=buttons&2;
     if (!fb.base||compatibility_capture) return;
     bool guest_input=guest_visible&&wayland_guest_active();
-    if(console_waiting()&&!guest_input&&!guest_layer_used)return;
+    if((console_waiting()||lxqt_default_mode)&&!guest_input&&!guest_layer_used)return;
     mouse_x+=dx; mouse_y-=dy;
     if (mouse_x<0) mouse_x=0;
     if (mouse_y<0) mouse_y=0;
