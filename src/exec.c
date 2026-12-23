@@ -601,7 +601,16 @@ static bool elf_tmp_reserve(struct vm *vm,struct elf_tmp_file *file,uint64_t len
         return false;
     size_t size=(length+4095)&~UINT64_C(4095);
     if (size<file->capacity) size=file->capacity;
-    if (size>vm->elf_map_limit-vm->elf_map_next) return false;
+    size_t room=vm->elf_map_limit-vm->elf_map_next;
+    if (size>room) return false;
+    /* Small appended writes must not allocate and copy the entire file on
+     * every page boundary. The low arena is monotonic, so geometrically
+     * reserve capacity for unmapped files; retain exact growth for mapped
+     * storage and fall back to the exact size near memory pressure. */
+    if(!map&&!file->mapped&&file->capacity<=SIZE_MAX/2){
+        size_t grow=file->capacity*2;
+        if(grow>size&&grow<=room)size=grow;
+    }
     vm->elf_map_limit-=size;
     uint8_t *data=elf_low_physical(vm->elf_space,(size_t)(vm->elf_map_limit-vm->base));
     memcpy(data,file->data,file->length);
