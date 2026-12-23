@@ -349,6 +349,7 @@ struct elf_address_space {
        private low pages until either process writes. Pin both extents. */
     uint8_t *borrowed_tail;
     size_t shared_first;
+    uint32_t cow_watch_mask;
     size_t immutable_prefix,frozen_prefix,shared_size;
     size_t size;
     struct orux_va_range reservations[2048];
@@ -6164,7 +6165,7 @@ static bool elf_share_active[RENDER_SLOTS];
 struct nested_cow_state {
     bool active,suspended;
     uint8_t *origin,*origin_tail,*origin_prefix,*pool;
-    size_t borrowed,mapped,used;
+    size_t borrowed,mapped,used,pool_capacity;
     uint32_t page[NESTED_COW_POOL/4096u];
 };
 static struct nested_cow_state nested_cow[RENDER_SLOTS];
@@ -6195,8 +6196,11 @@ static bool nested_cow_applies(const struct vm *vm,unsigned slot,size_t offset){
 }
 static bool nested_cow_prepare(struct vm *vm,size_t offset,size_t length){
     if(!length||!vm->elf_space||!nested_cow_mask)return true;
+    uint32_t watched=nested_cow_mask&vm->elf_space->cow_watch_mask;
+    /* Most browser threads are not a fork source or a snapshot owner. */
+    if(!watched)return true;
     /* Check every affected snapshot's capacity before allowing any write. */
-    for(uint32_t mask=nested_cow_mask;mask;mask&=mask-1){
+    for(uint32_t mask=watched;mask;mask&=mask-1){
         unsigned slot=(unsigned)__builtin_ctz(mask);
         if(!nested_cow_applies(vm,slot,offset))continue;
         struct nested_cow_state *cow=&nested_cow[slot];
@@ -6204,9 +6208,9 @@ static bool nested_cow_prepare(struct vm *vm,size_t offset,size_t length){
         size_t end=length>cow->borrowed-offset?cow->borrowed:offset+length;
         size_t first=offset>>12,last=(end-1)>>12,count=0;
         for(size_t i=first;i<=last;i++)if(!(elf_share_pt[slot][i>>9][i&511]&2u))++count;
-        if(count>(NESTED_COW_POOL-cow->used)/4096u)return false;
+        if(count>(cow->pool_capacity-cow->used)/4096u)return false;
     }
-    for(uint32_t mask=nested_cow_mask;mask;mask&=mask-1){
+    for(uint32_t mask=watched;mask;mask&=mask-1){
         unsigned slot=(unsigned)__builtin_ctz(mask);
         if(!nested_cow_applies(vm,slot,offset))continue;
         struct nested_cow_state *cow=&nested_cow[slot];
@@ -6792,15 +6796,21 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
     if(ordinary_parent&&(pressure||(isolated_child&&private_used>=(128u<<20)))&&
        used>=(64u<<20)&&!(used&4095u)&&used<ELF_SHARE_BYTES&&
        high<=ELF_SHARE_BYTES-used&&high<=SIZE_MAX-(96u<<20)-NESTED_COW_POOL-4095u){
+        /* Actual zygote children used ~21 MiB new low growth and less
+           than 1 MiB COW pages. Retain considerable measured headroom
+           without reserving 160 MiB per Chromium renderer. Generic
+           pressure forks keep the original full 64 MiB COW allowance. */
+        bool compact_snapshot=isolated_child&&old->shared_size&&private_used>=(128u<<20);
+        size_t wanted_pool=compact_snapshot?(16u<<20):NESTED_COW_POOL;
         for(unsigned pass=0;pass<2&&!cow_pool;pass++){
-            size_t growth=pass?(32u<<20):(96u<<20);
+            size_t growth=pass?(32u<<20):compact_snapshot?(64u<<20):(96u<<20);
             size_t mapped=(high+growth+4095u)&~(size_t)4095;
-            size_t target=mapped+NESTED_COW_POOL;
+            size_t target=mapped+wanted_pool;
             int small=arena_find_retired(target,parent);
             size_t low_reserve=96u<<20;
             if(mapped<=ELF_SHARE_BYTES-used&&(small>=0||(high_arena&&target<=high_remaining)||
                                              (room>low_reserve&&target<=room-low_reserve))){
-                cow_pool=NESTED_COW_POOL;shared=used;private_used=0;
+                cow_pool=wanted_pool;shared=used;private_used=0;
                 need=minimum=preferred=target;retired=small;reserve=low_reserve;isolated_child=false;
                 print("ELF nested COW borrowed MiB ");number(used>>20);
                 print(" private pool MiB ");number(target>>20);print("\n");
@@ -6877,7 +6887,7 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
     memset(space->threads,0,sizeof(space->threads));
     child->linux_clear_tid=(flags&0x200000u)?child_tid:0;
     space->storage=storage;space->physical_tail=NULL;space->shared_prefix=NULL;space->shared_size=0;space->frozen_prefix=0;
-    space->borrowed_tail=NULL;space->shared_first=0;
+    space->borrowed_tail=NULL;space->shared_first=0;space->cow_watch_mask=0;
     size_t low=capacity-high-cow_pool;
     if(shared){
 #ifdef __x86_64__
@@ -6895,9 +6905,12 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
         space->shared_size=shared;space->frozen_prefix=immutable;old->frozen_prefix=immutable;
         if(cow_pool){
             struct nested_cow_state *cow=&nested_cow[index];
-            cow->active=true;cow->suspended=false;nested_cow_mask|=UINT32_C(1)<<index;
+            cow->active=true;cow->suspended=false;
+            uint32_t watch=UINT32_C(1)<<index;
+            nested_cow_mask|=watch;old->cow_watch_mask|=watch;space->cow_watch_mask=watch;
             cow->origin=old->storage;cow->origin_tail=old->physical_tail;cow->origin_prefix=old->shared_prefix;
             cow->borrowed=shared;cow->mapped=capacity-cow_pool;cow->pool=storage+cow->mapped;cow->used=0;
+            cow->pool_capacity=cow_pool;
         }
         size_t pages=immutable>>12;
         memset(old->write_blocked,255,pages>>3);memset(space->write_blocked,255,pages>>3);
