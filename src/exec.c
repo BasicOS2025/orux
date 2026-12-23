@@ -3849,6 +3849,73 @@ static void print_guest_address(uint64_t value) {
     print(out);
 }
 
+/* An x86 memory operand can straddle adjoining virtual pages backed by
+   unrelated host addresses. Preflight permissions and COW for all pieces
+   before modifying bytes; keep the usual contiguous operand path direct. */
+struct guest_memory_operand {
+    uint8_t *parts[16];
+    uint8_t sizes[16], data[16];
+    unsigned count;
+};
+static uint8_t *guest_operand_begin(struct vm *vm,uint64_t address,size_t length,bool writing,
+                                    struct guest_memory_operand *operand){
+    operand->count=0;
+    if(!length||length>16||address>UINT64_MAX-length)return NULL;
+    uint8_t *direct=memory_access(vm,address,length,writing,NULL);
+    if(direct)return direct;
+    size_t done=0;
+    while(done<length){
+        uint64_t cursor=address+done;size_t available=0;
+        uint8_t *at=memory_access(vm,cursor,1,writing,&available);
+        size_t n=length-done,page_left=4096u-(size_t)(cursor&4095u);
+        if(n>page_left)n=page_left;
+        if(n>available)n=available;
+        if(!at||!n)goto invalid;
+        at=memory_access(vm,cursor,n,writing,NULL);
+        if(!at)goto invalid;
+        operand->parts[operand->count]=at;
+        operand->sizes[operand->count++]=(uint8_t)n;
+        done+=n;
+    }
+    done=0;
+    for(unsigned i=0;i<operand->count;i++){
+        memcpy(operand->data+done,operand->parts[i],operand->sizes[i]);
+        done+=operand->sizes[i];
+    }
+    return operand->data;
+invalid:
+    if(vm->elf_dynamic){
+        print("ELF fragmented operand failed pid ");number(vm->pid);print(" IP ");print_guest_address(vm->instruction_start);
+        print(" address ");print_guest_address(address);print(" write ");number(writing);
+        print(" bytes ");number(length);print(" completed preflight ");number(done);
+        print(" local free ");print_guest_address(vm->elf_map_limit-vm->elf_map_next);print("\n");
+        if(vm->elf_space)for(unsigned i=0;i<vm->elf_space->backing_count;i++){
+            const struct elf_backing *b=&vm->elf_space->backing[i];
+            if(address+done>=b->start&&address+done<b->end){
+                print("ELF operand span ");print_guest_address(b->start);print(" end ");print_guest_address(b->end);
+                print(" prot ");number(b->protection);print(" physical ");print_guest_address((uintptr_t)b->bytes);print("\n");break;
+            }
+        }
+    }
+    operand->count=0;
+    return NULL;
+}
+static void guest_operand_commit(const struct guest_memory_operand *operand){
+    size_t done=0;
+    for(unsigned i=0;i<operand->count;i++){
+        memcpy(operand->parts[i],operand->data+done,operand->sizes[i]);
+        done+=operand->sizes[i];
+    }
+}
+static bool guest_vector_transfer(struct vm *vm,uint64_t address,void *vector,size_t length,bool writing){
+    struct guest_memory_operand operand;
+    uint8_t *ptr=guest_operand_begin(vm,address,length,writing,&operand);
+    if(!ptr)return false;
+    if(writing){memcpy(ptr,vector,length);guest_operand_commit(&operand);}
+    else memcpy(vector,ptr,length);
+    return true;
+}
+
 static bool interpret_loop(struct vm *vm,uint64_t entry_stack);
 static bool run_worker(struct vm *vm,struct guest_worker *worker);
 
@@ -7910,10 +7977,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         uint64_t address;
                         if (!operand_address(vm,modrm,rep_rex,&address)) break;
                         if (fs_override) address+=vm->linux_fs_base;
-                        uint8_t *operand=memory_access(vm,address,16,store,NULL);
-                        if (!operand) break;
-                        if (store) memcpy(operand,vm->cpu.xmm[reg],16);
-                        else memcpy(vm->cpu.xmm[reg],operand,16);
+                        if(!guest_vector_transfer(vm,address,vm->cpu.xmm[reg],16,store))break;
                     }
                     continue;
                 }
@@ -8503,6 +8567,10 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                 unsigned width=(next==0xc4||next==0xbc||next==0xbd)?2:(next==0x7e||next==0x6e)?((prefix&8)?8:4):
                     (next==0x2e||next==0x2f||next==0x12||next==0x13||next==0x16||next==0x17||next==0xd6)?8:16;
                 if (fs_override) address+=vm->linux_fs_base;
+                if(width==16&&(next==0x10||next==0x11||next==0x6f||next==0x7f)){
+                    if(!guest_vector_transfer(vm,address,vm->cpu.xmm[dest],16,store))break;
+                    continue;
+                }
                 operand=memory_access(vm,address,width,store,NULL);
                 if (!operand) break;
             }
@@ -8990,6 +9058,24 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
             unsigned group=(modrm>>3)&7;
             uint8_t *fx=vm->cpu.fx_legacy,*st=fx+32;
             unsigned top=(fx[3]>>3)&7;
+            if(op==0xdf&&modrm==0xe0){ /* FNSTSW AX: preserve upper RAX bits */
+                r[AX]=(r[AX]&~UINT64_C(0xffff))|le16(fx+2);
+                continue;
+            }
+#ifdef __x86_64__
+            if(op==0xd9&&(modrm==0xf8||modrm==0xf5)){ /* FPREM / FPREM1 */
+                if(!(fx[4]&(1u<<top))||!(fx[4]&(1u<<((top+1)&7))))break;
+                uint8_t result[10];uint16_t sw;
+                if(!orux_x87_arithmetic(st,st+16,modrm==0xf8?8:9,le16(fx),result,&sw))break;
+                fx[2]|=(uint8_t)(sw&0x3f);
+                if((sw&0x3f)&~le16(fx))break;
+                /* C2 reports a partial reduction; C0/C3/C1 carry quotient bits
+                 * on completion. Keep the guest's own TOP and sticky flags. */
+                memcpy(st,result,10);
+                put_pointer(fx+2,(le16(fx+2)&~0x4700u)|(sw&0x4700u),2);
+                continue;
+            }
+#endif
             bool load=op==0xd9&&(modrm==0xe8||modrm==0xee||(modrm&0xf8)==0xc0);
             bool pop=op==0xdd&&(modrm&0xf8)==0xd8;
             uint8_t *ext=NULL;
@@ -12359,7 +12445,8 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                 }
                 uint32_t index;
                 if (!fetch(vm,1,&index)) break;
-                uint8_t *target=indirect?memory_access(vm,address,width,group!=4,NULL):NULL;
+                struct guest_memory_operand fragmented;
+                uint8_t *target=indirect?guest_operand_begin(vm,address,width,group!=4,&fragmented):NULL;
                 if (indirect&&!target) break;
                 unsigned reg=(modrm&7)+((rex&1)?8:0);
                 uint64_t original=target?read_pointer(target,width):r[reg];
@@ -12367,7 +12454,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                 vm->cpu.carry=(original&bit)!=0;
                 if (group!=4) {
                     uint64_t result=group==5?original|bit:group==6?original&~bit:original^bit;
-                    if (target) put_pointer(target,result,width);
+                    if (target) {put_pointer(target,result,width);guest_operand_commit(&fragmented);}
                     else r[reg]=width==8?result:(uint32_t)result;
                 }
             } else if (next==0xa3||next==0xab||next==0xb3||next==0xbb) {
@@ -12377,13 +12464,14 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                 uint64_t mask=UINT64_C(1)<<(r[index]&((rex&8)?63:31));
                 unsigned width=(rex&8)?8:4;
                 uint8_t *target=NULL;
+                struct guest_memory_operand fragmented;
                 if (modrm<192) {
                     uint64_t address;
                     if (!operand_address(vm,modrm,rex,&address)) break;
                     if (fs_override) address+=vm->linux_fs_base;
                     int64_t bit=width==8?(int64_t)r[index]:(int32_t)r[index];
                     address+=(bit>>(width==8?6:5))*width;
-                    target=memory_access(vm,address,width,next!=0xa3,NULL);
+                    target=guest_operand_begin(vm,address,width,next!=0xa3,&fragmented);
                     if (!target) break;
                 }
                 uint64_t value=target?read_pointer(target,width):r[base];
@@ -12392,7 +12480,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     if (next==0xab) value|=mask;
                     else if (next==0xb3) value&=~mask;
                     else value^=mask;
-                    if (target) put_pointer(target,value,width);
+                    if (target) {put_pointer(target,value,width);guest_operand_commit(&fragmented);}
                     else r[base]=(rex&8)?value:(uint32_t)value;
                 }
             } else if (next==0xbc||next==0xbd) {
@@ -12617,9 +12705,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     if (!operand_address(vm,modrm,rex,&address)) break;
                     if (fs_override) address+=vm->linux_fs_base;
                     if (next==0x28&&(address&15)) break;
-                    const uint8_t *source=read_memory(vm,address,16);
-                    if (!source) break;
-                    memcpy(vm->cpu.xmm[dest],source,16);
+                    if(!guest_vector_transfer(vm,address,vm->cpu.xmm[dest],16,false))break;
                 }
             } else if (next==0x13||next==0x17) {
                 if (!fetch(vm,1,&modrm)||(modrm>>6)==3) break;
@@ -12631,12 +12717,18 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                 unsigned src=((modrm>>3)&7)+((rex&4)?8:0);
                 put_pointer(destination,vm->cpu.xmm[src][next==0x17],8);
             } else if (next==0x29||next==0x11) {
-                if (!fetch(vm,1,&modrm)||(modrm>>6)==3) break;
-                uint64_t address;
-                if (!operand_address(vm,modrm,rex,&address)||(next==0x29&&(address&15))) break;
-                uint8_t *destination=memory(vm,address,16);
-                if (!destination) break;
-                memcpy(destination,vm->cpu.xmm[((modrm>>3)&7)+((rex&4)?8:0)],16);
+                if(!fetch(vm,1,&modrm))break;
+                unsigned src=((modrm>>3)&7)+((rex&4)?8:0);
+                if((modrm>>6)==3){
+                    unsigned dest=(modrm&7)+((rex&1)?8:0);
+                    if(src!=dest)memcpy(vm->cpu.xmm[dest],vm->cpu.xmm[src],16);
+                }else{
+                    uint64_t address;
+                    if(!operand_address(vm,modrm,rex,&address))break;
+                    if(fs_override)address+=vm->linux_fs_base;
+                    if(next==0x29&&(address&15))break;
+                    if(!guest_vector_transfer(vm,address,vm->cpu.xmm[src],16,true))break;
+                }
             } else break;
             continue;
         }
@@ -12671,6 +12763,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
             unsigned rm=(arg&7)+((rex&1)?8:0), reg=((arg>>3)&7)+((rex&4)?8:0);
             unsigned width=rex&8?8:4;
             uint8_t *operand=NULL;
+            struct guest_memory_operand fragmented;
             uint64_t value_rm=r[rm];
             if (arg<0xc0) {
                 uint64_t address;
@@ -12681,7 +12774,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     continue;
                 }
                 bool writes=op==0x01||op==0x09||op==0x11||op==0x19||op==0x21||op==0x29||op==0x31||op==0x89;
-                const uint8_t *source=memory_access(vm,address,width,writes,NULL);
+                const uint8_t *source=guest_operand_begin(vm,address,width,writes,&fragmented);
                 if (!source) {
                     if (vm->elf_dynamic) {
                         print("ELF operand "); print_guest_address(address); print(" at "); print_guest_address(vm->instruction_start); print("\n");
@@ -12723,7 +12816,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                 uint64_t original_reg=r[reg];
                 if (op==0x8b||op==0x03||op==0x0b||op==0x13||op==0x1b||op==0x23||op==0x2b||op==0x33) r[reg]=value;
                 else if (op!=0x85) {
-                    if (operand) put_pointer(operand,value,width);
+                    if (operand) {put_pointer(operand,value,width);guest_operand_commit(&fragmented);}
                     else r[rm]=value;
                 }
                 if (op!=0x89&&op!=0x8b) {
@@ -12940,7 +13033,8 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
             unsigned immediate_size=op==0x83?1:4;
             if (indirect&&vm->long_mode&&(arg>>6)==0&&(arg&7)==5) address+=immediate_size;
             if (indirect&&fs_override) address+=vm->linux_fs_base;
-            uint8_t *target=indirect?memory_access(vm,address,width,action!=7,NULL):NULL;
+            struct guest_memory_operand fragmented;
+            uint8_t *target=indirect?guest_operand_begin(vm,address,width,action!=7,&fragmented):NULL;
             if (indirect&&!target) break;
             uint64_t original=indirect?read_pointer(target,width):r[reg];
             if (width==4) original=(uint32_t)original;
@@ -12953,7 +13047,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
             uint64_t value=addition?original+offset+incoming:action==1?original|offset:action==4?original&offset:action==6?original^offset:original-offset-incoming;
             if (width==4) value=(uint32_t)value;
             if (action!=7) {
-                if (target) put_pointer(target,value,width);
+                if (target) {put_pointer(target,value,width);guest_operand_commit(&fragmented);}
                 else r[reg]=value;
             }
             uint64_t signbit=width==8?UINT64_C(1)<<63:UINT64_C(1)<<31;

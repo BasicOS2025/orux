@@ -27,6 +27,8 @@ static inline bool orux_x87_arithmetic(const uint8_t *lhs,const uint8_t *rhs,
     case 5:__asm__ volatile("fsubr %%st(1),%%st":::"memory");break;
     case 6:__asm__ volatile("fdiv %%st(1),%%st":::"memory");break;
     case 7:__asm__ volatile("fdivr %%st(1),%%st":::"memory");break;
+    case 8:__asm__ volatile("fprem":::"memory");break;
+    case 9:__asm__ volatile("fprem1":::"memory");break;
     default:okay=false;break;
     }
     __asm__ volatile("fnstsw %0\n\tfstpt %1\n\tfxrstor %2"

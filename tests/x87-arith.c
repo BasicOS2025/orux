@@ -24,6 +24,20 @@ int main(void){
     lhs=rhs;memcpy(a.bytes,&lhs,10);
     assert(orux_x87_arithmetic(a.bytes,b.bytes,2,0x037f,r.bytes,&status));
     assert((status&0x4500)==0x4000);
+    lhs=17;rhs=5;memcpy(a.bytes,&lhs,10);memcpy(b.bytes,&rhs,10);
+    assert(orux_x87_arithmetic(a.bytes,b.bytes,8,0x037f,r.bytes,&status));
+    memcpy(&out,r.bytes,10);assert(out==2 && (status&0x4700)==0x4200);
+    lhs=18;memcpy(a.bytes,&lhs,10);
+    assert(orux_x87_arithmetic(a.bytes,b.bytes,9,0x037f,r.bytes,&status));
+    memcpy(&out,r.bytes,10);assert(out==-2 && (status&0x4700)==0x0100);
+    lhs=0x1p300L;rhs=3;memcpy(a.bytes,&lhs,10);memcpy(b.bytes,&rhs,10);
+    unsigned passes=0;
+    do{
+        assert(orux_x87_arithmetic(a.bytes,b.bytes,8,0x037f,r.bytes,&status));
+        memcpy(a.bytes,r.bytes,10);
+        assert(++passes<20);
+    }while(status&0x0400);
+    memcpy(&out,r.bytes,10);assert(passes>1 && out==1);
     lhs=1;rhs=0;memcpy(a.bytes,&lhs,10);memcpy(b.bytes,&rhs,10);
     assert(orux_x87_arithmetic(a.bytes,b.bytes,6,0x037f,r.bytes,&status));
     assert(status&4);
