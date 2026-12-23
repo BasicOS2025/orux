@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Google Chrome
+GenericName=Web Browser
+Name[tr]=Google Chrome
+GenericName[tr]=Web Tarayıcısı
+Exec=/usr/bin/basicos-chrome-launch
+Icon=/opt/google/chrome/product_logo_48.png
+Terminal=false
+Categories=Network;WebBrowser;
+StartupNotify=false

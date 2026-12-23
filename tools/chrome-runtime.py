@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 def main():
@@ -173,6 +174,14 @@ def main():
             desktop.write_text(entry)
         safe_copy(profile,Path("usr/share/lxqt/panel.conf"))
         safe_copy(profile,Path("etc/xdg/lxqt/panel.conf"))
+        # Launch the real official ELF with the Qt5 paths and the genuine
+        # native LXQt session bus, rather than inheriting Qt6 plugins.
+        launcher=Path(__file__).resolve().parent/"lxqt-chrome-launch.S"
+        with tempfile.TemporaryDirectory() as tmp:
+            binary=Path(tmp)/"basicos-chrome-launch"
+            subprocess.run(["gcc","-nostdlib","-static","-no-pie",str(launcher),"-o",str(binary)],check=True)
+            safe_copy(binary,Path("usr/bin/basicos-chrome-launch"))
+        safe_copy(assets/"basicos-chrome.desktop",Path("usr/share/applications/basicos-chrome.desktop"))
         default_lxqt=target/"usr/share/lxqt/lxqt.conf"
         if default_lxqt.is_file():
             if default_lxqt.is_symlink() or not default_lxqt.resolve().is_relative_to(target):

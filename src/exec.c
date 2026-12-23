@@ -202,6 +202,8 @@ struct vm {
     uint64_t linux_altstack_sp,linux_altstack_size;
     uint32_t linux_altstack_flags;
     const char *elf_path;
+    struct exfat_node elf_image_node;
+    bool elf_image_node_valid;
     char elf_arguments[512];
     char elf_cwd[GUEST_PATH_MAX];
     char *elf_shared_cwd;
@@ -386,7 +388,7 @@ enum { STATIC_MEMFD_SLOTS=4, STATIC_MEMFD_BYTES=64*1024 };
 static uint8_t static_memfd[STATIC_MEMFD_SLOTS][STATIC_MEMFD_BYTES];
 static unsigned static_memfd_count;
 #ifdef __x86_64__
-enum { RENDER_SLOTS=12 };
+enum { RENDER_SLOTS=20 };
 #else
 enum { RENDER_SLOTS=8 };
 #endif
@@ -412,7 +414,7 @@ static struct elf_socket {
     uint64_t counter;
     uint8_t data[4096];
 } elf_sockets[ELF_FD_SLOTS];
-enum { ORUX_WL_CONNECTIONS=12 };
+enum { ORUX_WL_CONNECTIONS=20 };
 static struct { bool used; struct orux_wl state; } wayland_connections[ORUX_WL_CONNECTIONS];
 static unsigned active_wayland_socket,wayland_keymap_size,active_layer_pointer_socket;
 static void elf_socket_creator(struct elf_socket *s,const struct vm *vm){
@@ -6086,39 +6088,59 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
     struct elf_address_space *space=&render_spaces[slot-render_slots];
     size_t room=parent->elf_map_limit-parent->elf_map_next;
     size_t shared=0;
-    uint64_t image_end=parent->elf_interp_base?parent->elf_interp_base:parent->elf_brk_base;
-    if(image_end<parent->base)return false;
-    if(!exec_same_image){
-        /* New image is independently validated by elf_load. A small image
-           need not reserve Chrome's huge immutable executable prefix. */
+    bool same_current=forked->elf_path&&eq(exec_target,forked->elf_path);
+    bool large_target=!exec_same_image&&exec_target_node.length>=(128u<<20);
+    bool large_fresh=large_target&&!same_current;
+    /* An exec of the same verified on-disk child executable can reuse the
+       already loaded immutable prefix even when the root is LXQt. Never
+       infer image identity from the path alone. */
+    const struct exfat_node *old_node=&forked->elf_image_node;
+    bool same_node=!exec_same_image&&same_current&&forked->elf_image_node_valid&&
+        old_node->cluster==exec_target_node.cluster&&old_node->entry==exec_target_node.entry&&
+        old_node->length==exec_target_node.length&&old_node->modified==exec_target_node.modified&&
+        old_node->valid==exec_target_node.valid&&old_node->contiguous==exec_target_node.contiguous;
+    struct vm *provider=exec_same_image?parent:same_node?forked:NULL;
+    uint64_t image_bytes;
+    if(provider){
+        uint64_t end=provider->elf_interp_base?provider->elf_interp_base:provider->elf_brk_base;
+        if(end<provider->base)return false;
+        image_bytes=end-provider->base;
+    }else{
         if(exec_target_node.length>UINT32_MAX)return false;
-        image_end=parent->base+exec_target_node.length;
+        image_bytes=exec_target_node.length;
     }
 #ifdef __x86_64__
-    /* launch_renderer always loads running_elf, the exact same original
-       executable as the root. Share only its validated immutable prefix. */
-    if(exec_same_image&&parent==elf_process_root&&parent->elf_interp_base&&parent->elf_space&&parent->elf_space->immutable_prefix>=(16u<<20)&&
-       parent->elf_space->immutable_prefix<=(384u<<20)&&
-       parent->elf_space->immutable_prefix<=parent->elf_interp_base-parent->base)
-        shared=parent->elf_space->immutable_prefix;
+    if(provider&&provider->elf_interp_base&&provider->elf_space&&
+       provider->elf_space->immutable_prefix>=(16u<<20)&&provider->elf_space->immutable_prefix<=(384u<<20)&&
+       provider->elf_space->immutable_prefix<=image_bytes&&
+       (!provider->elf_space->shared_size||provider->elf_space->shared_size>=provider->elf_space->immutable_prefix))
+        shared=provider->elf_space->immutable_prefix;
 #endif
+    bool same_layout=exec_same_image||shared!=0;
     unsigned active=0;
     for (unsigned i=0;i<RENDER_SLOTS;i++) active+=render_slots[i].pid!=0;
     /* Reserve enough for the ELF image, resources and initial heap when
        the equal split would leave the first renderer unable to map its data. */
     size_t capacity=room/(1+RENDER_SLOTS-active);
-    size_t physical_floor=exec_same_image?((448u<<20)>shared?(448u<<20)-shared:64u<<20):(128u<<20);
+    /* A large fresh interactive executable needs a genuine contiguous
+       runtime/heap arena, not the small generic service exec allocation.
+       Re-exec of the same large image uses the smaller child budget. */
+    size_t physical_floor=same_layout?((448u<<20)>shared?(448u<<20)-shared:64u<<20):
+        large_fresh?(512u<<20):large_target?(448u<<20):(128u<<20);
     if(capacity<physical_floor&&room>=physical_floor*2)capacity=physical_floor;
     if(shared&&capacity>(512u<<20)-shared)capacity=(512u<<20)-shared;
     capacity&=~(size_t)4095;
     /* Allocate from actual >4GiB usable RAM when available. Each arena is
        disjoint, and remains reserved until the entire root execution ends. */
-    size_t target_physical=exec_same_image?((512u<<20)-shared):(192u<<20);
+    size_t target_physical=same_layout?((512u<<20)-shared):
+        large_fresh?(1536u<<20):large_target?(512u<<20):(192u<<20);
     size_t high_slice=(high_remaining<target_physical?high_remaining:target_physical)&~(size_t)4095;
-    size_t minimum=ELF_STACK_BYTES+image_end-parent->base-shared;
+    size_t minimum=ELF_STACK_BYTES+image_bytes-shared;
     if(minimum<physical_floor)minimum=physical_floor;
-    int retired=arena_find_retired(minimum,forked);
+    int retired=arena_find_retired(large_fresh?target_physical:minimum,forked);
     bool upper=retired>=0||(high_arena&&high_slice>=minimum);
+    if(large_fresh&&retired<0&&room>(384u<<20)&&room-(384u<<20)>=minimum&&
+       room-(384u<<20)>high_slice&&high_slice<target_physical)upper=false;
     if(upper){
         /* A fresh exec needs its own new image, not the huge fork scratch
            reservation. Apply the same 512MiB starting budget as a fresh
@@ -6132,13 +6154,16 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
     else {
         const size_t reserve=384u<<20;
         if(room<=reserve)return false;
+        if(large_target)capacity=target_physical;
         if(capacity>room-reserve)capacity=(room-reserve)&~(size_t)4095;
     }
+    if(capacity<minimum)return false;
+    if(large_fresh){print("ELF large application exec target MiB ");number(target_physical>>20);print("\n");}
     print("ELF child ");number(forked->pid);print(" capacity MiB ");number((capacity+shared)>>20);
     if(shared){print(" immutable shared MiB ");number(shared>>20);print(" private physical MiB ");number(capacity>>20);}
     if(upper)print(retired>=0&&!arena_is_high(retired_arena[retired].base)?" (reclaimed low physical RAM)":" (high physical RAM)");
     print("\n");
-    if(capacity<ELF_STACK_BYTES+image_end-parent->base-shared)return false;
+    if(capacity<ELF_STACK_BYTES+image_bytes-shared)return false;
     uint64_t previous_limit=parent->elf_map_limit;
     size_t previous_high=high_remaining;
     uint8_t *saved_extra=extra_arena,*saved_arena=arena;
@@ -6155,7 +6180,8 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
 #ifdef __x86_64__
     if(shared){
         uint8_t *physical=extra_arena;
-        uint8_t *prefix=parent->elf_space->storage;
+        struct elf_address_space *source_space=provider->elf_space;
+        uint8_t *prefix=source_space->shared_size?source_space->shared_prefix:source_space->storage;
         uint8_t *view=elf_share_map((unsigned)(slot-render_slots),prefix,shared,physical,capacity);
         if(!view){
             if(retired>=0)arena_retire(physical,capacity);
@@ -6164,7 +6190,9 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
             extra_arena=saved_extra;extra_capacity=saved_capacity;
             return false;
         }
-        parent->elf_space->frozen_prefix=shared;
+        source_space->frozen_prefix=shared;
+        size_t pages=shared>>12;memset(source_space->write_blocked,255,pages>>3);
+        if(pages&7)source_space->write_blocked[pages>>3]|=(uint8_t)((1u<<(pages&7))-1);
         elf_load_shared=shared;elf_load_prefix=prefix;elf_load_private=physical;
         extra_arena=view;extra_capacity=capacity+shared;
     }
@@ -6188,6 +6216,8 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
     bool ok=elf_load(exec_same_image?running_elf:&target_source,task)&&task->elf_dynamic;
     elf_load_shared=0;elf_load_prefix=elf_load_private=NULL;
     if (ok) {
+        if(!exec_same_image){task->elf_image_node=exec_target_node;task->elf_image_node_valid=true;}
+        else if(running_elf&&running_elf->node){task->elf_image_node=*running_elf->node;task->elf_image_node_valid=true;}
         task->null_stdio=forked->null_stdio;
         task->elf_closed_stdio=forked->elf_closed_stdio;
         for (unsigned i=0;i<ELF_FD_SLOTS;i++) {
@@ -6293,8 +6323,8 @@ static void renderer_step(struct render_slot *slot) {
         /* An already scheduled fork child may replace its own executable.
            Keep the old mappings alive until the new load succeeds, and
            restore the old process if allocation or executable loading fails.
-           Shared immutable Chrome aliases are still handled by the existing
-           synchronous exec path, not overwritten here. */
+           Shared immutable old aliases are remapped on a failed exec;
+           obsolete physical backing is retired only after success. */
         static struct vm previous_task;
         static struct elf_address_space previous_space;
         uint8_t *old_arena=slot->arena_storage;
@@ -6302,6 +6332,9 @@ static void renderer_step(struct render_slot *slot) {
         uint64_t old_stack=slot->stack;
         char old_path[GUEST_PATH_MAX];strcopy(old_path,slot->exec_path,sizeof(old_path));
         previous_task=*task;previous_space=*space;previous_task.elf_space=&previous_space;
+        unsigned index=(unsigned)(slot-render_slots);
+        bool old_shared=previous_space.shared_size!=0;
+        if(old_shared)elf_share_unmap(index);
         scheduled_exec_slot=NULL;exec_pending=false;
         bool loaded=launch_renderer(elf_process_root,&previous_task,slot);
         if(loaded){
@@ -6309,6 +6342,17 @@ static void renderer_step(struct render_slot *slot) {
             arena_retire(old_arena,old_bytes);
             arena_reclaim_root_tail(NULL);
         }else{
+#ifdef __x86_64__
+            if(old_shared&&!elf_share_map(index,previous_space.shared_prefix,previous_space.shared_size,
+                                          previous_space.physical_tail,old_bytes)){
+                /* A failed rollback must never execute using a missing alias. */
+                for(unsigned i=0;i<ELF_FD_SLOTS;i++)drop_file(&previous_task.linux_files[i]);
+                slot->active=false;slot->status=4;
+                elf_adopt_orphans(previous_task.pid);elf_reap_orphan_slot(slot);
+                arena_retire(old_arena,old_bytes);arena_reclaim_root_tail(NULL);
+                return;
+            }
+#endif
             *space=previous_space;*task=previous_task;task->elf_space=space;
             strcopy(slot->exec_path,old_path,sizeof(slot->exec_path));
             slot->arena_storage=old_arena;slot->arena_bytes=old_bytes;slot->stack=old_stack;
@@ -11174,7 +11218,6 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     const char *path=win_string(vm,r[DI],4096);
                     if (path&&vm->pid>=2&&vm->pid-2<RENDER_SLOTS) {
                         bool scheduled=vm==&render_slots[vm->pid-2].task;
-                        if(scheduled&&vm->elf_space->shared_size){r[AX]=(uint64_t)(int64_t)-38;continue;}
                         const char *target=eq(path,"/proc/self/exe")?vm->elf_path:path;
                         if(!target||target[0]!='/'||strlen(target)>=sizeof(exec_target)){
                             r[AX]=(uint64_t)(int64_t)-2;
