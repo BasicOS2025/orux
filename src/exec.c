@@ -5321,6 +5321,20 @@ static void arena_retire(uint8_t *base,size_t bytes){
     }
     /* A saturated bounded registry leaks only this reservation, fail closed. */
 }
+/* A zombie retains PID, wait status and proc metadata, not its
+   address space. On allocation pressure, retire exited process memory
+   before waitpid; outstanding FD/SHM/socket references still pin actual
+   ranges through the existing reference-checked allocator. */
+static void arena_retire_exited(void){
+    for(unsigned i=0;i<RENDER_SLOTS;i++){
+        struct render_slot *slot=&render_slots[i];
+        if(slot->pid&&!slot->active&&slot->arena_storage&&slot->arena_bytes){
+            print("ELF zombie RAM retired MiB ");number(slot->arena_bytes>>20);print("\n");
+            arena_retire(slot->arena_storage,slot->arena_bytes);
+            slot->arena_storage=NULL;slot->arena_bytes=0;
+        }
+    }
+}
 static int arena_find_retired(size_t need,const struct vm *extra){
     int best=-1;
     for(unsigned i=0;i<sizeof(retired_arena)/sizeof(*retired_arena);i++)
@@ -5649,6 +5663,13 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
     print(" high free MiB ");number(high_remaining>>20);
     print(" slots ");number(available);print("\n");
     int retired=arena_find_retired(minimum,parent);
+    if(retired<0&&(!high_arena||minimum>high_remaining)&&
+       (room<=reserve||minimum>room-reserve)){
+        arena_retire_exited();
+        arena_reclaim_root_tail(parent);
+        room=(size_t)(root->elf_map_limit-root->elf_map_next);
+        retired=arena_find_retired(minimum,parent);
+    }
     bool upper=retired>=0||(high_arena&&minimum<=high_remaining);
     size_t capacity;
     if(upper){
