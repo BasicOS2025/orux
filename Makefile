@@ -159,6 +159,8 @@ verify-native:
 	build/check/va-range-test
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/x87-env.c -o build/check/x87-env-test
 	build/check/x87-env-test
+	$(CC) -std=c11 -Wall -Wextra -Werror tests/x87-float.c -o build/check/x87-float-test
+	build/check/x87-float-test
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/futex-op.c -o build/check/futex-op-test
 	build/check/futex-op-test
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/seccomp-bpf.c -o build/check/seccomp-bpf-test

@@ -4,6 +4,7 @@
 #include "wayland.h"
 #include "va_range.h"
 #include "x87_env.h"
+#include "x87_float.h"
 #include "futex_op.h"
 #include "wine_string.h"
 #include "win_security.h"
@@ -6724,6 +6725,22 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
             if (integer_opcode==0x0f&&!(integer_rex&8)) {
                 uint32_t ext;
                 if (!fetch(vm,1,&ext)) break;
+                if (ext>=0x40&&ext<=0x4f&&!word_locked) { /* CMOVcc r16,r/m16 */
+                    if(!fetch(vm,1,&modrm))break;
+                    unsigned dest=((modrm>>3)&7)+((integer_rex&4)?8:0);
+                    uint16_t value=(uint16_t)r[(modrm&7)+((integer_rex&1)?8:0)];
+                    if(modrm<192){
+                        uint64_t address;
+                        if(!operand_address(vm,modrm,integer_rex,&address))break;
+                        if(fs_override)address+=vm->linux_fs_base;
+                        const uint8_t *source=read_memory(vm,address,2);
+                        if(!source)break;
+                        value=le16(source);
+                    }
+                    if(guest_condition(vm,ext-0x40))
+                        r[dest]=(r[dest]&~UINT64_C(65535))|value;
+                    continue;
+                }
                 if ((ext==0xb6||ext==0xbe)&&!word_locked) { /* MOVZX/MOVSX r16,r/m8 */
                     if(!fetch(vm,1,&modrm))break;
                     unsigned dest=((modrm>>3)&7)+((integer_rex&4)?8:0);
@@ -7583,6 +7600,31 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                 pop=group==7;
             }
             uint8_t converted[10]={0};
+            if (op==0xdd&&modrm<192&&(group==0||group==2||group==3)) {
+                if(!operand_address(vm,modrm,rex,&address))break;
+                if(fs_override)address+=vm->linux_fs_base;
+                unsigned exceptions=0;
+                if(!group){ /* FLD m64fp */
+                    const uint8_t *source=read_memory(vm,address,8);
+                    if(!source)break;
+                    struct orux_x87_float value=orux_x87_from_f64(disk_le64(source),&exceptions);
+                    fx[2]|=(uint8_t)exceptions;
+                    if(exceptions&~le16(fx)&0x3f)break;
+                    put_pointer(converted,value.mantissa,8);put_pointer(converted+8,value.exponent,2);
+                    ext=converted;load=true;
+                }else{ /* FST / FSTP m64fp with guest rounding control */
+                    if(!(fx[4]&(1u<<top)))break;
+                    uint8_t *out=memory(vm,address,8);
+                    if(!out)break;
+                    struct orux_x87_float value={disk_le64(st),le16(st+8)};
+                    uint64_t result=orux_x87_to_f64(value,(le16(fx)>>10)&3,&exceptions);
+                    fx[2]|=(uint8_t)exceptions;
+                    if(exceptions&~le16(fx)&0x3f)break;
+                    put_pointer(out,result,8);
+                    if(group==2)continue;
+                    pop=true;
+                }
+            }
             if (op==0xd9&&modrm<192&&!group) {
                 if (!operand_address(vm,modrm,rex,&address)) break;
                 const uint8_t *p=read_memory(vm,address+(fs_override?vm->linux_fs_base:0),4);
@@ -7646,7 +7688,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
             } else if (pop) {
                 if (!(fx[4]&(1u<<top))) break;
                 if (ext) memcpy(ext,st,10);
-                else if (op==0xdd&&(modrm&7)) memcpy(st+16*(modrm&7),st,10);
+                else if (op==0xdd&&modrm>=192&&(modrm&7)) memcpy(st+16*(modrm&7),st,10);
                 memmove(st,st+16,112);
                 fx[4]&=~(1u<<top);
                 top=(top+1)&7;
