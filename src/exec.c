@@ -324,6 +324,7 @@ struct elf_address_space {
     uint8_t write_blocked[1u<<17];
     struct linux_thread_state threads[ELF_THREADS];
     bool epoll[ELF_FD_SLOTS];
+    uint16_t watch_limit[ELF_FD_SLOTS]; /* upper bound of registered descriptors */
     struct elf_watch watches[ELF_FD_SLOTS][ELF_FD_LIMIT];
     uint8_t *storage, *stack;
     size_t size;
@@ -364,7 +365,7 @@ static struct elf_address_space elf_initial_space;
 enum { STATIC_MEMFD_SLOTS=4, STATIC_MEMFD_BYTES=64*1024 };
 static uint8_t static_memfd[STATIC_MEMFD_SLOTS][STATIC_MEMFD_BYTES];
 static unsigned static_memfd_count;
-enum { RENDER_SLOTS=6 };
+enum { RENDER_SLOTS=8 };
 static struct elf_address_space render_spaces[RENDER_SLOTS];
 static struct elf_socket {
     unsigned rights_count;
@@ -951,6 +952,7 @@ static int elf_dup(struct vm *vm,uint64_t fd,uint64_t minimum,bool cloexec) {
     if (vm->elf_space) {
         bool epoll=valid_file&&vm->elf_space->epoll[fd-3];
         vm->elf_space->epoll[slot]=epoll;
+        vm->elf_space->watch_limit[slot]=epoll?vm->elf_space->watch_limit[fd-3]:0;
         if (epoll) memcpy(vm->elf_space->watches[slot],vm->elf_space->watches[fd-3],
                           sizeof(vm->elf_space->watches[slot]));
         else memset(vm->elf_space->watches[slot],0,sizeof(vm->elf_space->watches[slot]));
@@ -5655,6 +5657,7 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
             task->userns=forked->userns;
             task->elf_space->seccomp=forked->elf_space->seccomp;
             memset(task->elf_space->epoll,0,sizeof(task->elf_space->epoll));
+            memset(task->elf_space->watch_limit,0,sizeof(task->elf_space->watch_limit));
             memset(task->elf_space->watches,0,sizeof(task->elf_space->watches));
             for (unsigned i=0;i<ELF_FD_SLOTS;i++) {
                 /* Descriptor ownership was already transferred to task.
@@ -5663,6 +5666,7 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
                 const struct elf_file *f=&task->linux_files[i];
                 if (!f->open||!forked->elf_space->epoll[i]) continue;
                 task->elf_space->epoll[i]=true;
+                task->elf_space->watch_limit[i]=forked->elf_space->watch_limit[i];
                 memcpy(task->elf_space->watches[i],forked->elf_space->watches[i],
                        sizeof(task->elf_space->watches[i]));
                 for(unsigned fd=3;fd<ELF_FD_LIMIT;fd++)
@@ -6199,6 +6203,9 @@ static bool elf_resolve_at_path(const struct vm *vm,uint64_t dirfd,const char *p
 static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
     uint64_t *r=vm->cpu.r;
     unsigned word=vm->long_mode?8:4;
+#ifdef __x86_64__
+    unsigned poll_retries=0;
+#endif
     for (uint64_t fuel=0;vm->elf_dynamic||fuel<UINT64_C(10000000);++fuel) {
         if(vm->elf_dynamic&&vm->elf_space&&vm->linux_thread_count>1&&
            vm->linux_current_thread<vm->linux_thread_count&&
@@ -8489,6 +8496,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         *dest=copy;
                         if (vm->elf_space) {
                             vm->elf_space->epoll[to-3]=source_epoll;
+                            vm->elf_space->watch_limit[to-3]=source_epoll?vm->elf_space->watch_limit[from-3]:0;
                             if (source_epoll) memcpy(vm->elf_space->watches[to-3],
                                 vm->elf_space->watches[from-3],sizeof(vm->elf_space->watches[to-3]));
                             else memset(vm->elf_space->watches[to-3],0,
@@ -9030,6 +9038,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         vm->linux_files[fd-3].open=false;
                         if (vm->elf_space) {
                             vm->elf_space->epoll[fd-3]=false;
+                            vm->elf_space->watch_limit[fd-3]=0;
                             for (unsigned i=0;i<ELF_FD_SLOTS;i++) vm->elf_space->watches[i][fd].active=false;
                         }
                         r[AX]=0;
@@ -10036,6 +10045,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         vm->linux_files[slot].open=true;
                         vm->linux_files[slot].descriptor_flags=!!r[DI];
                         vm->elf_space->epoll[slot]=true;
+                        vm->elf_space->watch_limit[slot]=0;
                         memset(vm->elf_space->watches[slot],0,sizeof(vm->elf_space->watches[slot]));
                         r[AX]=slot+3;
                     }
@@ -10051,8 +10061,14 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         else if (op==1&&w->active) r[AX]=(uint64_t)(int64_t)-17;
                         else if (op!=1&&!w->active) r[AX]=(uint64_t)(int64_t)-2;
                         else {
-                            if (op==2) w->active=false;
-                            else *w=(struct elf_watch){.active=true,.events=le32(event),.data=read_pointer(event+4,8)};
+                            if (op==2) {
+                                w->active=false;
+                                uint16_t *bound=&vm->elf_space->watch_limit[ep-3];
+                                while(*bound&&!vm->elf_space->watches[ep-3][*bound-1].active)--*bound;
+                            } else {
+                                *w=(struct elf_watch){.active=true,.events=le32(event),.data=read_pointer(event+4,8)};
+                                if(fd>=vm->elf_space->watch_limit[ep-3])vm->elf_space->watch_limit[ep-3]=(uint16_t)(fd+1);
+                            }
                             r[AX]=0;
                         }
                     }
@@ -10081,7 +10097,10 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     else if (n&&!fds) r[AX]=(uint64_t)(int64_t)-14;
                     else {
                         unsigned ready=0;
-                        for (unsigned i=0;i<n&&ready<limit;i++) {
+                        /* Real descriptor registrations bound this scan. Empty
+                           slots above the last registration cannot be ready. */
+                        unsigned scan=epoll?vm->elf_space->watch_limit[r[DI]-3]:(unsigned)n;
+                        for (unsigned i=0;i<scan&&ready<limit;i++) {
                             struct elf_watch *w=epoll?&vm->elf_space->watches[r[DI]-3][i]:NULL;
                             if (w&&(!w->active||w->disabled)) continue;
                             uint8_t *entry=fds+(epoll?ready*12:i*8);
@@ -10136,9 +10155,22 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                                 retry=now<thread->poll_deadline;
                             }
                         }
-                        /* Retry after the scheduler gives socket peers a turn. */
-                        if (retry) vm->cpu.ip-=2;
-                        else { thread->poll_deadline=0; r[AX]=ready; }
+                        /* Polling workers must not spend a whole guest quantum
+                           rescanning idle descriptors before their peer runs.
+                           Preserve the actual syscall/deadline and yield after
+                           a bounded number of unsuccessful readiness checks. */
+                        if (retry) {
+                            vm->cpu.ip-=2;
+                            if(++poll_retries>=256){
+                                poll_retries=0;
+                                if(vm->linux_thread_count>1)(void)elf_thread_schedule(vm);
+                                if(vm->elf_child_process&&vm->pid>=2&&vm->pid<2+RENDER_SLOTS&&
+                                   vm==&render_slots[vm->pid-2].task){renderer_yield=true;return true;}
+                                if(!vm->elf_child_process)
+                                    for(unsigned k=0;k<RENDER_SLOTS;k++)if(render_slots[k].active)renderer_step(&render_slots[k]);
+                                continue;
+                            }
+                        } else { thread->poll_deadline=0; r[AX]=ready; }
                     }
 #endif
                 } else if (r[AX]==24) {
