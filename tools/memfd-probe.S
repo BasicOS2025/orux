@@ -3,6 +3,16 @@
 .section .text
 .global _start
 _start:
+    /* Actual aligned non-temporal SSE2 store, preserving both lanes. */
+    movdqa nt_source(%rip),%xmm0
+    movntdq %xmm0,nt_output(%rip)
+    sfence
+    mov nt_output(%rip),%rax
+    cmp nt_source(%rip),%rax
+    jne fail
+    mov nt_output+8(%rip),%rax
+    cmp nt_source+8(%rip),%rax
+    jne fail
     /* Actual x86-64 flag stack round-trip and DF control. */
     pushq $0x246
     popfq
@@ -879,3 +889,10 @@ ns_child_stack_end:
 futex1:.skip 4
 futex2:.skip 4
 .section .note.GNU-stack,"",@progbits
+
+.section .rodata
+.balign 16
+nt_source:.quad 0x0123456789abcdef,0xfedcba9876543210
+.section .bss
+.balign 16
+nt_output:.skip 16
