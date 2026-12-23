@@ -17,6 +17,9 @@ struct orux_wl_object {
     int32_t popup_x,popup_y,geometry_x,geometry_y;
     unsigned popup_parent;
     bool pending_attach,mapped,popup_grab;
+    int32_t sub_x,sub_y,sub_next_x,sub_next_y;
+    uint32_t sub_buffer;
+    bool sub_sync,sub_cached,sub_position_pending,sub_below,sub_next_below,sub_stack_pending;
     uint8_t type, configured, version, entered, keyboard_interactivity,cursor_surface;
     const uint8_t *pixels;
     size_t capacity;

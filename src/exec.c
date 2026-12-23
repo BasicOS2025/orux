@@ -549,7 +549,7 @@ static void elf_wayland_frame(void *context,const uint8_t *pixels,unsigned width
             wayland_guest_focus(id,w->frame_surface);
         }
         ui_guest_title(w->frame_title[0]?w->frame_title:sock->client_title);
-        ui_guest_wayland_frame(pixels,width,height,stride);
+        ui_guest_wayland_frame(pixels,width,height,stride,opaque,id);
     }
     /* Log an actual first layer/toplevel, not every identical repaint. */
     bool *seen=layer?&wayland_connections[sock->wayland-1].layer_seen:&wayland_connections[sock->wayland-1].toplevel_seen;

@@ -5,7 +5,7 @@
 static struct orux_wl w;
 static uint8_t pixels[4*4*4],events[4096];
 static size_t event_len;
-static unsigned frames, layers,keymaps,popup_frames,popup_drops,toplevel_drops;
+static unsigned frames, layers,keymaps,popup_frames,popup_drops,toplevel_drops,sub_frames,sub_drops;
 static bool fd(void *ctx){(void)ctx;++keymaps;return true;}
 static void put(uint8_t *p,uint32_t n){for(unsigned i=0;i<4;i++)p[i]=(uint8_t)(n>>(8*i));}
 static bool emit(void *ctx,const uint8_t *p,size_t n){(void)ctx;if(n>sizeof(events)-event_len)return false;memcpy(events+event_len,p,n);event_len+=n;return true;}
@@ -13,7 +13,14 @@ static void frame(void *ctx,const uint8_t *p,unsigned width,unsigned height,unsi
                   unsigned x,unsigned y,unsigned dw,unsigned dh,bool layer,bool opaque){
     (void)opaque;
     (void)ctx;
-    if(!p){if(layer){assert(w.frame_surface==26&&w.frame_layer==3);++popup_drops;}else{assert(w.frame_surface==6);++toplevel_drops;}return;}
+    if(!p){if(layer&&w.frame_layer>=4){assert(w.frame_surface==31);++sub_drops;}
+        else if(layer){assert(w.frame_surface==26&&w.frame_layer==3);++popup_drops;}
+        else{assert(w.frame_surface==6);++toplevel_drops;}return;}
+    if(layer&&w.frame_layer>=4){assert(w.frame_surface==31&&p==pixels&&width==4&&height==4&&stride==16&&dw==4&&dh==4);
+        if(sub_frames==0){assert(x==12&&y==20&&w.frame_layer==5);}
+        if(sub_frames==1){assert(x==24&&y==30&&w.frame_layer==4);}
+        if(sub_frames==2){assert(x==24&&y==30&&w.frame_layer==4);}
+        ++sub_frames;return;}
     assert(p==pixels&&width==4&&height==4&&stride==16&&p[0]==0x20);
     if(layer&&w.frame_layer==3){assert(w.frame_surface==26&&x==30&&y==576&&dw==40&&dh==20);++popup_frames;}
     else if(layer){assert(x==0&&y==596&&dw==800&&dh==4);assert(w.frame_surface==14&&w.frame_layer==2);++layers;}
@@ -102,6 +109,19 @@ int main(void){
        The real XDG close event is delivered to its own toplevel object. */
     assert(orux_wl_focus(&w,14,emit,0));
     assert(request(6,1,attach,3,0,0));assert(request(6,6,0,0,0,0)&&w.focused==14);
+    /* Real synchronized and desynchronized child content, not a fake global. */
+    bind(7,"wl_subcompositor",30);
+    uint32_t sub_child[]={31},sub_role[]={32,31,6},sub_pos[]={12,20},sub_pos2[]={24,30},below[]={6};
+    assert(request(3,0,sub_child,1,0,0));assert(request(30,1,sub_role,3,0,0));
+    assert(request(32,1,sub_pos,2,0,0));assert(request(31,1,attach,3,0,0));
+    assert(request(31,6,0,0,0,0)&&sub_frames==0);
+    assert(request(6,6,0,0,0,0)&&sub_frames==1);
+    assert(request(32,1,sub_pos2,2,0,0));assert(request(32,3,below,1,0,0));
+    assert(request(6,6,0,0,0,0)&&sub_frames==2);
+    assert(request(32,5,0,0,0,0));assert(request(31,1,attach,3,0,0));
+    assert(request(31,6,0,0,0,0)&&sub_frames==3);
+    assert(request(32,0,0,0,0,0)&&sub_drops==1);
+    puts("WAYLAND_SUBSURFACE_SHM_OK");
     size_t before=event_len;assert(orux_wl_toplevel_close(&w,6,emit,0));
     assert(event_len==before+8&&events[before]==8&&events[before+4]==1&&events[before+6]==8);
     assert(request(8,0,0,0,0,0)&&toplevel_drops==1);

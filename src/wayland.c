@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "wayland.h"
-enum { DISPLAY=1,REGISTRY,COMPOSITOR,SURFACE,REGION,SHM,POOL,BUFFER,CALLBACK,XDG_BASE,XDG_SURFACE,TOPLEVEL,OUTPUT,LAYER_SHELL,LAYER_SURFACE,SEAT,POINTER,KEYBOARD,XDG_POSITIONER,XDG_POPUP };
+enum { DISPLAY=1,REGISTRY,COMPOSITOR,SURFACE,REGION,SHM,POOL,BUFFER,CALLBACK,XDG_BASE,XDG_SURFACE,TOPLEVEL,OUTPUT,LAYER_SHELL,LAYER_SURFACE,SEAT,POINTER,KEYBOARD,XDG_POSITIONER,XDG_POPUP,SUBCOMPOSITOR,SUBSURFACE };
 static void bytes(uint8_t *d,const uint8_t *s,size_t n) {while(n--) *d++=*s++;}
 static void clear(void *p,size_t n) {uint8_t *d=p;while(n--) *d++=0;}
 static uint32_t u32(const uint8_t *p) {return (uint32_t)p[0]|(uint32_t)p[1]<<8|(uint32_t)p[2]<<16|(uint32_t)p[3]<<24;}
@@ -33,9 +33,9 @@ static bool destroy(struct orux_wl_object *obj,orux_wl_emit emit,void *ctx) {
     uint32_t id=obj->id; clear(obj,sizeof(*obj)); return value(emit,ctx,1,1,id);
 }
 /* Core Wayland XML and wlr-layer-shell-unstable-v1.xml, versioned to implemented requests. */
-static const char *const globals[]={"wl_compositor","wl_shm","xdg_wm_base","wl_output","zwlr_layer_shell_v1","wl_seat"};
-static const unsigned types[]={COMPOSITOR,SHM,XDG_BASE,OUTPUT,LAYER_SHELL,SEAT};
-static const unsigned versions[]={4,1,1,2,4,4};
+static const char *const globals[]={"wl_compositor","wl_shm","xdg_wm_base","wl_output","zwlr_layer_shell_v1","wl_seat","wl_subcompositor"};
+static const unsigned types[]={COMPOSITOR,SHM,XDG_BASE,OUTPUT,LAYER_SHELL,SEAT,SUBCOMPOSITOR};
+static const unsigned versions[]={4,1,1,2,4,4,1};
 static bool output_info(struct orux_wl_object *o,orux_wl_emit emit,void *ctx) {
     uint8_t g[48]={0},mode[16]={0};
     put(g+8,280);put(g+12,210);put(g+20,5);bytes(g+24,(const uint8_t *)"Orux",5);
@@ -188,7 +188,98 @@ bool orux_wl_toplevel_close(struct orux_wl *w,uint32_t surface,orux_wl_emit emit
     struct orux_wl_object *top=role&&role->type==XDG_SURFACE?find(w,role->parent):NULL;
     return top&&top->type==TOPLEVEL&&event(emit,ctx,top->id,1,0,0);
 }
+/* Native SHM subsurfaces occupy the parent toplevel's coordinate space.
+   Keep a committed buffer until replaced, so repositioning never reads a
+   released client buffer. Synchronized commits latch at the parent commit. */
+static void subsurface_hide(struct orux_wl *w,struct orux_wl_object *role,orux_wl_frame frame,void *ctx){
+    if(role->mapped&&frame){w->frame_surface=role->attached;w->frame_layer=role->sub_below?4:5;
+        frame(ctx,NULL,0,0,0,0,0,0,0,true,false);}
+    role->mapped=false;
+}
+static bool subsurface_release(struct orux_wl *w,struct orux_wl_object *role,orux_wl_emit emit,void *ctx){
+    struct orux_wl_object *b=find(w,role->sub_buffer);
+    role->sub_buffer=0;role->pixels=NULL;role->capacity=0;
+    return !b||b->type!=BUFFER||event(emit,ctx,b->id,0,0,0);
+}
+static bool subsurface_origin(struct orux_wl *w,struct orux_wl_object *role,int64_t *x,int64_t *y){
+    *x=*y=0;
+    for(unsigned n=0;n<ORUX_WL_OBJECTS&&role&&role->type==SUBSURFACE;n++){
+        *x+=role->sub_x;*y+=role->sub_y;
+        struct orux_wl_object *parent=find(w,role->parent);
+        if(!parent||parent->type!=SURFACE)return false;
+        role=find(w,parent->parent);
+        if(!role||role->type!=SUBSURFACE)return parent->mapped;
+        if(!role->mapped)return false;
+    }
+    return false;
+}
+static bool subsurface_synced(struct orux_wl *w,struct orux_wl_object *role){
+    for(unsigned n=0;n<ORUX_WL_OBJECTS&&role&&role->type==SUBSURFACE;n++){
+        if(role->sub_sync)return true;
+        struct orux_wl_object *parent=find(w,role->parent);
+        role=parent?find(w,parent->parent):NULL;
+    }
+    return false;
+}
+static bool subsurface_draw(struct orux_wl *w,struct orux_wl_object *role,orux_wl_frame frame,void *ctx){
+    int64_t x,y;
+    struct orux_wl_object *child=find(w,role->attached);
+    if(!child||!role->pixels||!subsurface_origin(w,role,&x,&y)){subsurface_hide(w,role,frame,ctx);return true;}
+    unsigned scale=child->scale?child->scale:1;
+    unsigned dw=role->width/scale,dh=role->height/scale;
+    int64_t right=x+dw,bottom=y+dh;
+    unsigned vx=x<0?0:x>800?800:(unsigned)x,vy=y<0?0:y>600?600:(unsigned)y;
+    unsigned ex=right<0?0:right>800?800:(unsigned)right,ey=bottom<0?0:bottom>600?600:(unsigned)bottom;
+    if(!dw||!dh||ex<=vx||ey<=vy){subsurface_hide(w,role,frame,ctx);return true;}
+    unsigned sx=(unsigned)(vx-x)*scale,sy=(unsigned)(vy-y)*scale;
+    w->frame_surface=child->id;w->frame_layer=role->sub_below?4:5;
+    if(frame)frame(ctx,role->pixels+(size_t)sy*role->stride+sx*4,(ex-vx)*scale,(ey-vy)*scale,
+                   role->stride,vx,vy,ex-vx,ey-vy,true,role->format==1);
+    role->mapped=true;return true;
+}
+static bool subsurface_apply(struct orux_wl *w,struct orux_wl_object *role,orux_wl_emit emit,orux_wl_frame frame,void *ctx){
+    struct orux_wl_object *child=find(w,role->attached);
+    if(!child||child->type!=SURFACE)return false;
+    if(role->sub_cached&&child->pending_attach){
+        struct orux_wl_object *b=find(w,child->attached);
+        if(child->attached&&(!b||b->type!=BUFFER))return false;
+        if(role->sub_buffer!=child->attached&&!subsurface_release(w,role,emit,ctx))return false;
+        if(b){
+            role->sub_buffer=b->id;role->pixels=b->pixels;role->capacity=b->capacity;
+            role->width=b->width;role->height=b->height;role->stride=b->stride;role->format=b->format;
+        }
+        child->attached=0;child->pending_attach=false;
+    }
+    if(!subsurface_draw(w,role,frame,ctx))return false;
+    if(role->sub_cached&&child->callback){
+        struct orux_wl_object *cb=find(w,child->callback);child->callback=0;
+        if(!cb||!value(emit,ctx,cb->id,0,++w->serial)||!destroy(cb,emit,ctx))return false;
+    }
+    role->sub_cached=false;return true;
+}
+static bool subsurface_children(struct orux_wl *w,uint32_t parent,orux_wl_emit emit,orux_wl_frame frame,void *ctx,unsigned depth){
+    if(depth>=ORUX_WL_OBJECTS)return false;
+    for(unsigned i=0;i<ORUX_WL_OBJECTS;i++){
+        struct orux_wl_object *role=&w->objects[i];
+        if(!role->id||role->type!=SUBSURFACE||role->parent!=parent||!role->attached)continue;
+        if(role->sub_position_pending){role->sub_x=role->sub_next_x;role->sub_y=role->sub_next_y;role->sub_position_pending=false;}
+        if(role->sub_stack_pending){role->sub_below=role->sub_next_below;role->sub_stack_pending=false;}
+        if(!subsurface_apply(w,role,emit,frame,ctx)||
+           !subsurface_children(w,role->attached,emit,frame,ctx,depth+1))return false;
+    }
+    return true;
+}
+static void subsurface_hide_children(struct orux_wl *w,uint32_t parent,orux_wl_frame frame,void *ctx,unsigned depth){
+    if(depth>=ORUX_WL_OBJECTS)return;
+    for(unsigned i=0;i<ORUX_WL_OBJECTS;i++){
+        struct orux_wl_object *role=&w->objects[i];
+        if(role->id&&role->type==SUBSURFACE&&role->parent==parent){
+            subsurface_hide(w,role,frame,ctx);subsurface_hide_children(w,role->attached,frame,ctx,depth+1);
+        }
+    }
+}
 static void toplevel_hide(struct orux_wl *w,struct orux_wl_object *s,orux_wl_frame frame,void *ctx){
+    if(s)subsurface_hide_children(w,s->id,frame,ctx,0);
     if(s&&s->mapped){s->mapped=false;w->frame_surface=s->id;w->frame_layer=0;
         if(frame)frame(ctx,NULL,0,0,0,0,0,0,0,false,false);}
 }
@@ -256,6 +347,42 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
         }
     }else if(o->type==KEYBOARD){
         if(op==0&&!argc&&o->version>=3)return destroy(o,emit,ctx);
+    } else if(o->type==SUBCOMPOSITOR){
+        if(op==0&&!argc)return destroy(o,emit,ctx);
+        if(op==1&&argc==12){
+            struct orux_wl_object *child=find(w,u32(a+4)),*parent=find(w,u32(a+8));
+            if(!child||!parent||child==parent||child->type!=SURFACE||parent->type!=SURFACE||child->parent)return false;
+            struct orux_wl_object *at=parent;
+            for(unsigned n=0;n<ORUX_WL_OBJECTS&&at;n++){
+                if(at==child)return false;
+                struct orux_wl_object *r=find(w,at->parent);
+                at=r&&r->type==SUBSURFACE?find(w,r->parent):NULL;
+            }
+            struct orux_wl_object *role=create(w,id,SUBSURFACE);if(!role)return false;
+            role->attached=child->id;role->parent=parent->id;role->sub_sync=true;child->parent=id;
+            return true;
+        }
+    } else if(o->type==SUBSURFACE){
+        struct orux_wl_object *child=find(w,o->attached);
+        if(op==0&&!argc){
+            subsurface_hide(w,o,frame,ctx);
+            if(child){subsurface_hide_children(w,child->id,frame,ctx,0);child->parent=0;}
+            if(!subsurface_release(w,o,emit,ctx))return false;
+            return destroy(o,emit,ctx);
+        }
+        if(!child||child->type!=SURFACE)return false;
+        if(op==1&&argc==8){o->sub_next_x=(int32_t)id;o->sub_next_y=(int32_t)u32(a+4);o->sub_position_pending=true;return true;}
+        if((op==2||op==3)&&argc==4){
+            struct orux_wl_object *sibling=find(w,id);
+            if(!sibling||sibling==child||sibling->type!=SURFACE)return false;
+            struct orux_wl_object *r=find(w,sibling->parent);
+            if(id!=o->parent&&(!r||r->type!=SUBSURFACE||r->parent!=o->parent))return false;
+            o->sub_next_below=id==o->parent?op==3:r->sub_below;o->sub_stack_pending=true;return true;
+        }
+        if((op==4||op==5)&&!argc){
+            o->sub_sync=op==4;
+            return op==4||subsurface_synced(w,o)||!o->sub_cached||subsurface_apply(w,o,emit,frame,ctx);
+        }
     } else if(o->type==COMPOSITOR&&argc==4&&op<=1) {
         struct orux_wl_object *created=create(w,id,op==0?SURFACE:REGION);
         if(!created)return false;
@@ -283,13 +410,25 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
         if(op==2&&argc==4) return id==o->capacity;
     } else if(o->type==BUFFER&&op==0&&!argc) return destroy(o,emit,ctx);
     else if(o->type==SURFACE) {
-        if(op==0&&!argc){toplevel_hide(w,o,frame,ctx);if(w->focused==o->id&&!orux_wl_focus(w,0,emit,ctx))return false;return destroy(o,emit,ctx);}
+        if(op==0&&!argc){
+            struct orux_wl_object *role=find(w,o->parent);
+            if(role&&role->type==SUBSURFACE){subsurface_hide(w,role,frame,ctx);if(!subsurface_release(w,role,emit,ctx))return false;role->attached=0;}
+            else toplevel_hide(w,o,frame,ctx);
+            subsurface_hide_children(w,o->id,frame,ctx,0);
+            if(w->focused==o->id&&!orux_wl_focus(w,0,emit,ctx))return false;
+            return destroy(o,emit,ctx);
+        }
         if(op==1&&argc==12) {struct orux_wl_object *b=find(w,id); if(id&&(!b||b->type!=BUFFER)) return false;o->attached=id;o->pending_attach=true;return true;}
         if(op==2&&argc==16) return true;
         if(op==3&&argc==4) {if(o->callback||!create(w,id,CALLBACK)) return false;o->callback=id;return true;}
         if((op==4||op==5)&&argc==4) {struct orux_wl_object *r=find(w,id);return !id||(r&&r->type==REGION);}
         if(op==6&&!argc) {
             struct orux_wl_object *role=o->parent?find(w,o->parent):0;
+            if(role&&role->type==SUBSURFACE){
+                role->sub_cached=true;
+                if(subsurface_synced(w,role))return true;
+                return subsurface_apply(w,role,emit,frame,ctx)&&subsurface_children(w,o->id,emit,frame,ctx,0);
+            }
             bool layer=role&&role->type==LAYER_SURFACE;
             struct orux_wl_object *xdg_child=role&&role->type==XDG_SURFACE?find(w,role->parent):NULL;
             bool popup=xdg_child&&xdg_child->type==XDG_POPUP;
@@ -363,7 +502,7 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
                 struct orux_wl_object *c=find(w,o->callback);o->callback=0;
                 if(!c||!value(emit,ctx,c->id,0,++w->serial)||!destroy(c,emit,ctx)) return false;
             }
-            return true;
+            return subsurface_children(w,o->id,emit,frame,ctx,0);
         }
         if(op==7&&argc==4&&o->version>=2)return id==0; /* normal transform */
         if(op==8&&argc==4&&o->version>=3&&id>=1&&id<=4){o->scale=id;return true;}

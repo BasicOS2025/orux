@@ -194,7 +194,7 @@ uint32_t resident_kib(void);
 bool rtc_epoch(uint64_t *epoch);
 bool png_present(const uint8_t *,size_t);
 void ui_guest_frame(const uint8_t *,unsigned,unsigned,unsigned,unsigned);
-void ui_guest_wayland_frame(const uint8_t *,unsigned,unsigned,unsigned);
+void ui_guest_wayland_frame(const uint8_t *,unsigned,unsigned,unsigned,bool,unsigned);
 bool wayland_guest_active(void);
 bool wayland_guest_window_active(void);
 void wayland_guest_close(void);

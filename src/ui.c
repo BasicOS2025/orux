@@ -584,6 +584,7 @@ static void dock(void) {
 }
 static uint32_t guest_pixels[800*600];
 static bool guest_visible,guest_window_grab;
+static unsigned guest_frame_client;
 enum { GUEST_LAYERS=24, GUEST_LAYER_PIXELS=800*600*3 };
 static uint32_t guest_layer_pool[GUEST_LAYER_PIXELS];
 static struct guest_layer_state {unsigned client,surface,order,x,y,w,h,offset;} guest_layers[GUEST_LAYERS];
@@ -599,18 +600,19 @@ void ui_guest_frame(const uint8_t *pixels,unsigned w,unsigned h,unsigned channel
     for (unsigned y=0;y<600;y++)
         for (unsigned x=0;x<800;x++) {
             const uint8_t *rgb=pixels+(y*h/600)*stride+(x*w/800)*channels;
-            guest_pixels[y*800+x]=(rgb[0]<<16)|(rgb[1]<<8)|rgb[2];
+            guest_pixels[y*800+x]=0xff000000u|(rgb[0]<<16)|(rgb[1]<<8)|rgb[2];
         }
     dirty=guest_visible=true;
     ui_draw();
 }
-void ui_guest_wayland_frame(const uint8_t *pixels,unsigned w,unsigned h,unsigned stride) {
+void ui_guest_wayland_frame(const uint8_t *pixels,unsigned w,unsigned h,unsigned stride,bool opaque,unsigned client) {
     if (!pixels||!w||!h||w>4096||h>4096||stride<w*4u) return;
-    bool changed=!guest_visible;
+    bool changed=!guest_visible||guest_frame_client!=client;
+    guest_frame_client=client;
     for (unsigned y=0;y<600;y++)
         for (unsigned x=0;x<800;x++) {
             const uint8_t *bgra=pixels+(y*h/600)*stride+(x*w/800)*4;
-            uint32_t value=((uint32_t)bgra[2]<<16)|((uint32_t)bgra[1]<<8)|bgra[0];
+            uint32_t value=((uint32_t)(opaque?255:bgra[3])<<24)|((uint32_t)bgra[2]<<16)|((uint32_t)bgra[1]<<8)|bgra[0];
             if(guest_pixels[y*800+x]!=value){guest_pixels[y*800+x]=value;changed=true;}
         }
     guest_visible=true;if(changed)dirty=true;
@@ -637,7 +639,7 @@ void ui_guest_wayland_layer(const uint8_t *pixels,unsigned w,unsigned h,unsigned
                             unsigned x,unsigned y,unsigned dw,unsigned dh,bool opaque,
                             unsigned client,unsigned surface,unsigned order) {
     if(!pixels||!w||!h||w>4096||h>4096||stride<w*4u||!dw||!dh||
-       x>800||y>600||dw>800-x||dh>600-y||!client||!surface||order>3)return;
+       x>800||y>600||dw>800-x||dh>600-y||!client||!surface||order>5)return;
     unsigned slot=GUEST_LAYERS,free_slot=GUEST_LAYERS;
     for(unsigned i=0;i<GUEST_LAYERS;i++){
         if(guest_layers[i].client==client&&guest_layers[i].surface==surface){slot=i;break;}
@@ -673,7 +675,7 @@ static bool guest_desktop_visible(void){
 static bool guest_panel_visible(void){
     for(unsigned i=0;i<GUEST_LAYERS;i++){
         const struct guest_layer_state *l=&guest_layers[i];
-        if(l->client&&((l->w>=400&&l->h<=100)||(l->h>=300&&l->w<=100)))return true;
+        if(l->client&&l->order<=3&&((l->w>=400&&l->h<=100)||(l->h>=300&&l->w<=100)))return true;
     }
     return false;
 }
@@ -693,6 +695,25 @@ static void draw_guest_layers(unsigned min_order,unsigned max_order){
                 canvas[y*WIDTH+x]=out[0]|(out[1]<<8)|(out[2]<<16);
             }
         }
+}
+static uint32_t guest_over(uint32_t p,uint32_t behind){
+    unsigned a=p>>24;if(!a)return behind;if(a==255)return p&0xffffffu;
+    uint32_t out=0;
+    for(unsigned c=0;c<3;c++){
+        unsigned v=((p>>(8*c))&255)+(((behind>>(8*c))&255)*(255-a)+127)/255;
+        out|=(v>255?255:v)<<(8*c);
+    }
+    return out;
+}
+static void draw_guest_subsurfaces(unsigned order){
+    for(unsigned i=0;i<GUEST_LAYERS;i++){
+        const struct guest_layer_state *l=&guest_layers[i];
+        if(l->client!=guest_frame_client||!l->client||l->order!=order)continue;
+        for(unsigned y=0;y<l->h;y++)for(unsigned x=0;x<l->w;x++){
+            uint32_t *dst=canvas+(89+l->y+y)*WIDTH+112+l->x+x;
+            *dst=guest_over(guest_layer_pool[l->offset+y*l->w+x],*dst);
+        }
+    }
 }
 static void chrome(struct area window) {
     const struct window_colors *colors=theme();
@@ -2479,8 +2500,12 @@ void ui_draw(void) {
         if (current==DESKTOP&&!external_desktop&&!lxqt_default_mode) { widgets(); desktop_files(); }
         if (guest_visible) {
             chrome((struct area){111,40,802,650});
-            for (unsigned y=0;y<600;y++)
-                memcpy(canvas+(89+y)*WIDTH+112,guest_pixels+y*800,800*4);
+            draw_guest_subsurfaces(4);
+            for(unsigned y=0;y<600;y++)for(unsigned x=0;x<800;x++){
+                uint32_t *dst=canvas+(89+y)*WIDTH+112+x;
+                *dst=guest_over(guest_pixels[y*800+x],*dst);
+            }
+            draw_guest_subsurfaces(5);
         } else if (current!=DESKTOP) {
             struct area window=window_area();
             chrome(window);
@@ -2934,7 +2959,7 @@ static bool guest_layer_mouse(unsigned buttons){
     bool normal_window=guest_visible&&mouse_x>=111&&mouse_x<913&&mouse_y>=40&&mouse_y<690;
     for(unsigned i=0;i<GUEST_LAYERS;i++){
         const struct guest_layer_state *l=&guest_layers[i];
-        if(!l->client)continue;
+        if(!l->client||l->order>=4)continue; /* subsurfaces are in window-local coordinates */
         if(layer_grab_client&&l->client==layer_grab_client&&l->surface==layer_grab_surface){hit=l;break;}
         if(layer_grab_client|| (normal_window&&l->order<2))continue;
         if(x>=l->x&&y>=l->y&&x<l->x+l->w&&y<l->y+l->h&&(!hit||l->order>=hit->order))hit=l;
