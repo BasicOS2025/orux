@@ -10,6 +10,14 @@ static uint8_t rx[RING_SIZE+16+1536] __attribute__((aligned(16)));
 static uint8_t tx[4][1536] __attribute__((aligned(16)));
 static uint8_t mac[6], peer[6], frame[1536];
 static uint16_t nic, rx_pos, next_id, local_port=49151;
+static bool port_used(bool udp,uint16_t port);
+static uint16_t native_source_port(bool udp){
+    for(unsigned i=0;i<16384;i++){
+        if(local_port<49151||local_port==65535)local_port=49151;
+        if(!port_used(udp,++local_port))return local_port;
+    }
+    return 0;
+}
 static unsigned tx_pos;
 enum ethernet_driver { NET_NONE, NET_RTL8139, NET_E1000 };
 static enum ethernet_driver adapter;
@@ -298,6 +306,9 @@ static void arp_reply(size_t len) {
         transmit(p,sizeof(p));
     }
 }
+/* Transport packets can arrive while ARP is resolving another socket.
+   Keep them for their real recipient rather than discarding them. */
+static void queue_inbound_frame(size_t got);
 static bool arp(uint32_t addr) {
     uint8_t p[42], broadcast[6]={255,255,255,255,255,255};
     arp_packet(p,broadcast,1,addr);
@@ -310,6 +321,7 @@ static bool arp(uint32_t addr) {
                 memcpy(peer,frame+22,6);
                 return true;
             }
+            queue_inbound_frame(len);
             arp_reply(len);
         }
     }
@@ -324,16 +336,78 @@ static void ip_header(uint8_t *p,uint32_t dest,uint8_t proto,uint16_t len) {
     put32(ip+12,guest); put32(ip+16,dest);
     put16(ip+10,checksum(ip,20,0));
 }
-static const uint8_t *ip_receive(uint32_t source,uint8_t proto,size_t *length) {
-    size_t got=receive();
-    arp_reply(got);
-    if (got<34||be16(frame+12)!=0x0800) return NULL;
+/* A bounded FIFO demultiplexes real received IPv4 transport packets.
+   A readiness probe for one socket must never consume another's reply. */
+enum { INET_BACKLOG=64, INET_PACKET_MAX=1500 };
+struct pending_ip {
+    uint64_t order;
+    uint32_t source;
+    uint16_t source_port,dest_port,size;
+    uint8_t protocol,data[INET_PACKET_MAX];
+};
+static struct pending_ip inbound[INET_BACKLOG];
+static uint64_t inbound_serial;
+static uint8_t inbound_result[INET_PACKET_MAX];
+static const uint8_t *parse_ip_frame(size_t got,uint32_t *source,uint8_t *proto,size_t *length){
+    if(got<34||be16(frame+12)!=0x0800)return NULL;
     const uint8_t *ip=frame+14;
-    unsigned ihl=(ip[0]&15)*4u, total=be16(ip+2);
-    if ((ip[0]>>4)!=4||ihl<20||ihl>total||total>got-14||
-        (be16(ip+6)&0x3fff)||ip[9]!=proto||be32(ip+12)!=source||be32(ip+16)!=guest) return NULL;
-    *length=total-ihl;
+    unsigned ihl=(ip[0]&15)*4u,total=be16(ip+2);
+    if((ip[0]>>4)!=4||ihl<20||ihl>total||total>got-14||
+       (be16(ip+6)&0x3fff)||be32(ip+16)!=guest)return NULL;
+    *source=be32(ip+12);*proto=ip[9];*length=total-ihl;
     return ip+ihl;
+}
+static void queue_transport(uint32_t source,uint8_t proto,const uint8_t *data,size_t size){
+    if((proto!=6&&proto!=17)||size<4||size>INET_PACKET_MAX||
+       !port_used(proto==17,be16(data+2)))return;
+    unsigned slot=0;
+    for(unsigned i=0;i<INET_BACKLOG;i++){
+        if(!inbound[i].order){slot=i;break;}
+        if(inbound[i].order<inbound[slot].order)slot=i;
+    }
+    struct pending_ip *p=&inbound[slot];
+    p->order=++inbound_serial;p->source=source;p->protocol=proto;
+    p->source_port=be16(data);p->dest_port=be16(data+2);p->size=(uint16_t)size;
+    memcpy(p->data,data,size);
+}
+static void queue_inbound_frame(size_t got){
+    uint32_t source;uint8_t proto;size_t length;
+    const uint8_t *data=parse_ip_frame(got,&source,&proto,&length);
+    if(data)queue_transport(source,proto,data,length);
+}
+static void purge_transport(uint8_t proto,uint16_t local){
+    if(local)for(unsigned i=0;i<INET_BACKLOG;i++)
+        if(inbound[i].order&&inbound[i].protocol==proto&&inbound[i].dest_port==local)inbound[i].order=0;
+}
+static const uint8_t *ip_receive_port(uint32_t source,uint8_t proto,uint16_t sport,uint16_t dport,
+                                     size_t *length,uint32_t *actual_source){
+    unsigned chosen=INET_BACKLOG;
+    for(unsigned i=0;i<INET_BACKLOG;i++){
+        struct pending_ip *p=&inbound[i];
+        if(!p->order||p->protocol!=proto||(source&&p->source!=source)||
+           (sport&&p->source_port!=sport)||(dport&&p->dest_port!=dport))continue;
+        if(chosen==INET_BACKLOG||p->order<inbound[chosen].order)chosen=i;
+    }
+    if(chosen<INET_BACKLOG){
+        struct pending_ip *p=&inbound[chosen];
+        *length=p->size;if(actual_source)*actual_source=p->source;
+        memcpy(inbound_result,p->data,p->size);p->order=0;
+        return inbound_result;
+    }
+    size_t got=receive();arp_reply(got);
+    uint32_t from;uint8_t protocol;size_t size;
+    const uint8_t *data=parse_ip_frame(got,&from,&protocol,&size);
+    if(!data)return NULL;
+    if(protocol==proto&&(!source||source==from)&&
+       ((!sport&&!dport)||(size>=4&&(!sport||sport==be16(data))&&(!dport||dport==be16(data+2))))){
+        *length=size;if(actual_source)*actual_source=from;
+        return data;
+    }
+    queue_transport(from,protocol,data,size);
+    return NULL;
+}
+static const uint8_t *ip_receive(uint32_t source,uint8_t proto,size_t *length){
+    return ip_receive_port(source,proto,0,0,length,NULL);
 }
 static uint32_t dotted(const char *host) {
     uint32_t ip=0;
@@ -363,7 +437,7 @@ static uint32_t resolve(const char *host) {
     uint8_t request[512]={0};
     uint8_t *udp=request+34, *query=udp+8;
     const uint16_t id=++next_id;
-    uint16_t source=++local_port;
+    uint16_t source=native_source_port(true);if(!source)return 0;
     put16(query,id); put16(query+2,0x0100); put16(query+4,1);
     size_t n=12;
     const char *start=host;
@@ -382,7 +456,7 @@ static uint32_t resolve(const char *host) {
         transmit(request,42+n);
         for (unsigned i=0;i<POLLS;++i) {
             size_t received;
-            const uint8_t *reply=ip_receive(dns,17,&received);
+            const uint8_t *reply=ip_receive_port(dns,17,53,source,&received,NULL);
             if (!reply||received<20||be16(reply)!=53||be16(reply+2)!=source) continue;
             size_t payload=be16(reply+4);
             if (payload<20||payload>received) continue;
@@ -465,7 +539,7 @@ static void tcp_send(struct tcp *c,uint8_t flags,const char *payload,size_t len)
     transmit(p,34+header+len);
 }
 static const uint8_t *tcp_receive(struct tcp *c,size_t *total,unsigned *header) {
-    const uint8_t *p=ip_receive(c->dest,6,total);
+    const uint8_t *p=ip_receive_port(c->dest,6,c->dst_port,c->src_port,total,NULL);
     if (!p||*total<20||be16(p)!=c->dst_port||be16(p+2)!=c->src_port) return NULL;
     *header=(p[12]>>4)*4u;
     if (*header<20||*header>*total) return NULL;
@@ -553,7 +627,9 @@ static const char *http_connect(const char *url,struct tcp *connection,const cha
     if (!ip) return tr("DNS sunucu adını çözümleyemedi.","DNS could not resolve the hostname.");
     uint32_t hop=(ip&netmask)==(guest&netmask)?ip:gateway;
     if (!hop||!arp(hop)) return tr("Ağ geçidine veya hedefe ulaşılamadı.","Unable to reach the destination or gateway.");
-    *connection=(struct tcp){ip,0x4f525800u+(uint32_t)next_id*2048u,0,++local_port,peer_port};
+    uint16_t port_source=native_source_port(false);
+    if(!port_source)return "No available TCP source port.";
+    *connection=(struct tcp){ip,0x4f525800u+(uint32_t)next_id*2048u,0,port_source,peer_port};
     if (!connect_tcp(connection))
         return tr("HTTP sunucusuna bağlanılamadı.","Unable to connect to the HTTP server.");
     size_t size=build_request(request,proxy?absolute:path,host,port);
@@ -770,40 +846,85 @@ const char *http_download(const char *url) {
 
 /* Outbound IPv4 endpoints for the ELF ABI. Keep each next-hop MAC with
  * its connection since native DNS and ARP share the global packet buffer. */
+/* Source port ownership is shared by all live endpoints in this kernel.
+   TCP and UDP have separate port spaces; reject conflicting binds. */
+static uint8_t udp_ports[8192],tcp_ports[8192];
+static uint8_t *port_map(bool udp){return udp?udp_ports:tcp_ports;}
+static bool port_used(bool udp,uint16_t port){return (port_map(udp)[port>>3]&(1u<<(port&7)))!=0;}
+static void port_set(bool udp,uint16_t port,bool used){
+    uint8_t *p=&port_map(udp)[port>>3],bit=(uint8_t)(1u<<(port&7));
+    if(used)*p|=bit;else *p&=(uint8_t)~bit;
+}
+static uint16_t reserve_port(bool udp,uint16_t requested){
+    if(requested){if(port_used(udp,requested))return 0;port_set(udp,requested,true);return requested;}
+    uint16_t seed;
+    if(!rng_read((uint8_t *)&seed,sizeof(seed)))seed=++local_port;
+    for(unsigned i=0;i<16384;i++){
+        uint16_t port=(uint16_t)(49152+((seed+i)&16383));
+        if(!port_used(udp,port)){port_set(udp,port,true);return port;}
+    }
+    return 0;
+}
+int inet_bind(struct inet_endpoint *e,const uint8_t *addr){
+    if(be16(addr)!=512)return -97;
+    if(e->c.src_port)return -22;
+    uint32_t local=be32(addr+4);uint16_t requested=be16(addr+2);
+    if(local){net_configure();if(!net_address(false)||local!=guest)return -99;}
+    if(requested&&requested<1024)return -13; /* no privileged listener admission */
+    uint16_t port=reserve_port(e->udp,requested);
+    if(!port)return -98;
+    e->c.src_port=port;e->local_address=local;
+    print(e->udp?"UDP bind port=":"TCP bind port=");number(port);print("\n");
+    return 0;
+}
+static int inet_autobind(struct inet_endpoint *e){
+    if(e->c.src_port)return 0;
+    uint16_t port=reserve_port(e->udp,0);
+    if(!port)return -98;
+    e->c.src_port=port;
+    return 0;
+}
 int inet_connect(struct inet_endpoint *e,const uint8_t *addr) {
+    if(be16(addr)==0&&e->udp){e->c.dest=0;e->c.dst_port=0;return 0;}
     if (be16(addr)!=512) return -97;
     if (e->c.dest&&!e->udp) return -106;
     net_configure();
     if (!net_address(false)) return -100;
     uint32_t dst=be32(addr+4),hop=(dst&netmask)==(guest&netmask)?dst:gateway;
-    if (!dst||!hop||!arp(hop)) return -113;
-    if (local_port<49151||local_port==65535) local_port=49151;
-    struct tcp c={dst,0x4f525800u+(uint32_t)next_id*2048u,0,++local_port,be16(addr+2)};
+    if (!dst||!hop||!be16(addr+2)||!arp(hop)) return -113;
+    int bound=inet_autobind(e);if(bound)return bound;
+    struct tcp c={dst,0x4f525800u+(uint32_t)next_id*2048u,0,e->c.src_port,be16(addr+2)};
     if (!e->udp&&!connect_tcp(&c)) { print("TCP connect failed dest=");number(dst);print(" port=");number(c.dst_port);print("\n");return -111; }
     e->c=c;
     memcpy(e->route,peer,6);
-    print("TCP connected dest=");number(dst);print(" port=");number(c.dst_port);print("\n");
+    print(e->udp?"UDP connected dest=":"TCP connected dest=");number(dst);print(" port=");number(c.dst_port);print("\n");
     return 0;
 }
 void inet_name(struct inet_endpoint *e,uint8_t *out,bool remote) {
     memset(out,0,16);
     out[0]=2;
     put16(out+2,remote?e->c.dst_port:e->c.src_port);
-    put32(out+4,remote?e->c.dest:e->c.src_port?guest:0);
+    put32(out+4,remote?e->c.dest:e->c.dest?guest:e->local_address);
+}
+void inet_received_name(struct inet_endpoint *e,uint8_t *out){
+    if(!e->udp){inet_name(e,out,true);return;}
+    memset(out,0,16);out[0]=2;
+    put16(out+2,e->received_port);put32(out+4,e->received_address);
 }
 static void inet_poll(struct inet_endpoint *e) {
     struct tcp *c=&e->c;
-    if (!c->dest||e->eof||network_disabled()) return;
+    if (!c->src_port||e->eof||network_disabled()) return;
     size_t total;
     if (e->udp) {
-        if (e->used) return;
-        const uint8_t *u=ip_receive(c->dest,17,&total);
-        if (!u||total<8||be16(u)!=c->dst_port||be16(u+2)!=c->src_port||
-            be16(u+4)<8||be16(u+4)>total) return;
-        e->used=be16(u+4)-8;
-        memcpy(e->buf,u+8,e->used);
+        if (e->datagram_ready) return;
+        uint32_t from;
+        const uint8_t *u=ip_receive_port(c->dest,17,c->dst_port,c->src_port,&total,&from);
+        if (!u||total<8||be16(u+4)<8||be16(u+4)>total) return;
+        e->used=be16(u+4)-8;e->received_address=from;e->received_port=be16(u);
+        e->datagram_ready=true;memcpy(e->buf,u+8,e->used);
         return;
     }
+    if(!c->dest)return;
     unsigned h;
     const uint8_t *t=tcp_receive(c,&total,&h);
     if (!t) return;
@@ -821,7 +942,7 @@ static void inet_poll(struct inet_endpoint *e) {
 }
 unsigned inet_ready(struct inet_endpoint *e) {
     inet_poll(e);
-    return (e->used||e->eof?1:0)|(e->reset?8:4);
+    return (e->used||e->datagram_ready||e->eof?1:0)|(e->reset?8:4);
 }
 int inet_send(struct inet_endpoint *e,const uint8_t *data,size_t n) {
     if (network_disabled()) return -100;
@@ -843,15 +964,24 @@ int inet_send(struct inet_endpoint *e,const uint8_t *data,size_t n) {
     }
     return n;
 }
+int inet_sendto(struct inet_endpoint *e,const uint8_t *addr,const uint8_t *data,size_t n){
+    if(!e->udp)return -95;
+    uint32_t old_dest=e->c.dest;uint16_t old_port=e->c.dst_port;
+    uint8_t old_route[6];memcpy(old_route,e->route,6);
+    int rc=inet_connect(e,addr);
+    if(!rc)rc=inet_send(e,data,n);
+    e->c.dest=old_dest;e->c.dst_port=old_port;memcpy(e->route,old_route,6);
+    return rc;
+}
 int inet_recv(struct inet_endpoint *e,uint8_t *data,size_t n,bool peek) {
-    if (!n) return 0;
-    if (!e->used) inet_poll(e);
-    if (!e->used) return e->reset?-104:e->eof?0:-11;
+    if (!n&&!e->udp) return 0;
+    if (!e->used&&!e->datagram_ready) inet_poll(e);
+    if (!e->used&&!e->datagram_ready) return e->reset?-104:e->eof?0:-11;
     if (n>e->used) n=e->used;
-    memcpy(data,e->buf,n);
+    if(n)memcpy(data,e->buf,n);
     if (!peek) {
-        e->used=e->udp?0:e->used-n;
-        memmove(e->buf,e->buf+n,e->used);
+        if(e->udp){e->used=0;e->datagram_ready=false;}
+        else{e->used-=n;memmove(e->buf,e->buf+n,e->used);}
     }
     return n;
 }
@@ -859,6 +989,10 @@ void inet_close(struct inet_endpoint *e) {
     if (e->c.dest&&!e->udp&&!e->reset&&!network_disabled()) {
         memcpy(peer,e->route,6);
         tcp_send(&e->c,17,NULL,0);
+    }
+    if(e->c.src_port){
+        purge_transport(e->udp?17:6,e->c.src_port);
+        port_set(e->udp,e->c.src_port,false);e->c.src_port=0;
     }
 }
 
@@ -897,7 +1031,7 @@ bool network_time(uint32_t *seconds) {
     uint8_t frame[90]={0},nonce[16];
     uint8_t *udp=frame+34;
     security_nonce(nonce);
-    uint16_t port=++local_port;
+    uint16_t port=native_source_port(true);if(!port)return false;
     put16(udp,port); put16(udp+2,123); put16(udp+4,56);
     udp[8]=0x23;
     memcpy(udp+48,nonce,8);
@@ -905,7 +1039,7 @@ bool network_time(uint32_t *seconds) {
     transmit(frame,sizeof(frame));
     for (unsigned i=0;i<POLLS;++i) {
         size_t n;
-        const uint8_t *p=ip_receive(dest,17,&n);
+        const uint8_t *p=ip_receive_port(dest,17,123,port,&n,NULL);
         if (!p||n<56||be16(p)!=123||be16(p+2)!=port||
             be16(p+4)<56||be16(p+4)>n||memcmp(p+32,nonce,8)) continue;
         if ((p[8]&7)!=4||(p[8]>>6)==3||!p[9]||p[9]>15||!be32(p+48)) continue;

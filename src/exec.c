@@ -2807,6 +2807,11 @@ static int elf_message(struct vm *vm,uint64_t fd,uint64_t ptr,unsigned flags,boo
 
 static int inet_call(struct vm *vm,struct inet_endpoint *e,uint64_t *r) {
     unsigned op=r[AX];
+    if(op==49){
+        if(r[DX]<16)return -22;
+        const uint8_t *a=read_memory(vm,r[SI],16);
+        return a?inet_bind(e,a):-14;
+    }
     if (op==42) {
         if (r[DX]<16) return -22;
         const uint8_t *a=read_memory(vm,r[SI],16);
@@ -2869,33 +2874,33 @@ static int inet_call(struct vm *vm,struct inet_endpoint *e,uint64_t *r) {
     }
     if (send) {
         uint64_t to=msg?disk_le64(msg):op==44?r[8]:0;
+        const uint8_t *destination=NULL;
         if (to) {
             if (!e->udp||(msg?le32(msg+8):r[9])<16) return -22;
-            const uint8_t *a=read_memory(vm,to,16);
-            if (!a) return -14;
-            int result=inet_connect(e,a);
-            if (result) { print("inet sendto connect failed ");number((uint32_t)-result);print("\n");return result; }
+            destination=read_memory(vm,to,16);
+            if (!destination) return -14;
         }
         if (size>1472&&e->udp) return -90;
-        if (size>512) size=512;
-        const uint8_t *p=read_memory(vm,addr,size);
-        return p?inet_send(e,p,size):-14;
+        if (size>512&&!e->udp) size=512; /* UDP datagrams are atomic */
+        const uint8_t *p=size?read_memory(vm,addr,size):NULL;
+        if(size&&!p)return -14;
+        return destination?inet_sendto(e,destination,p,size):inet_send(e,p,size);
     }
     if (size>sizeof(e->buf)) size=sizeof(e->buf);
     uint8_t *p=memory(vm,addr,size);
     if (!p) return -14;
     uint64_t from=msg?disk_le64(msg):op==45?r[8]:0;
+    uint8_t *len=NULL,*out=NULL;unsigned address_size=0;
     if (from) {
-        uint8_t *len=msg?msg+8:memory(vm,r[9],4);
+        len=msg?msg+8:memory(vm,r[9],4);
         if (!len) return -14;
-        unsigned n=le32(len)>16?16:le32(len);
-        uint8_t *out=memory(vm,from,n),name[16];
-        if (!out) return -14;
-        inet_name(e,name,true);
-        memcpy(out,name,n); put_u32(len,16);
+        address_size=le32(len)>16?16:le32(len);
+        if(address_size){out=memory(vm,from,address_size);if(!out)return -14;}
     }
-    if (msg) { put_pointer(msg+40,0,8); put_u32(msg+48,0); }
-    return inet_recv(e,p,size,flags&2);
+    int received=inet_recv(e,p,size,flags&2);
+    if(received>=0&&from){uint8_t name[16];inet_received_name(e,name);if(address_size)memcpy(out,name,address_size);put_u32(len,16);}
+    if (msg&&received>=0) { put_pointer(msg+40,0,8); put_u32(msg+48,0); }
+    return received;
 }
 /* readv/writev on a TCP stream return the bytes transferred so far. */
 static int inet_vector(struct vm *vm,struct inet_endpoint *e,const uint64_t *r) {
@@ -5776,12 +5781,18 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
     }
     /* Keep the normal 384MiB browser growth cushion whenever possible.
        On real allocation pressure, allow a smaller bounded cushion only
-       if the complete private image and at least 128MiB of root headroom
-       physically fit. Never lend already committed or pinned root memory. */
+       if the complete private image and bounded root headroom physically
+       fit. Never lend already committed or pinned root memory. */
     if(retired<0&&(!high_arena||minimum>high_remaining)&&
-       (room<=reserve||minimum>room-reserve)&&room>(128u<<20)&&minimum<=room-(128u<<20)){
-        reserve=128u<<20;
-        print("ELF root pressure reserve MiB ");number(reserve>>20);print("\n");
+       (room<=reserve||minimum>room-reserve)){
+        /* First preserve the established 128 MiB pressure floor. The final
+           96 MiB floor is permitted only when the full private copy cannot
+           otherwise fit and that root headroom physically remains. */
+        if(room>(128u<<20)&&minimum<=room-(128u<<20))reserve=128u<<20;
+        else if(room>(96u<<20)&&minimum<=room-(96u<<20))reserve=96u<<20;
+        if(reserve!=(384u<<20)){
+            print("ELF root pressure reserve MiB ");number(reserve>>20);print("\n");
+        }
     }
     bool upper=retired>=0||(high_arena&&minimum<=high_remaining);
     size_t capacity;
@@ -8362,7 +8373,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                 } else if (sid&&elf_sockets[sid-1].network&&(r[AX]==299||r[AX]==307)) {
                     r[AX]=(uint64_t)(int64_t)inet_mmsg_call(vm,&elf_sockets[sid-1].endpoint,r,r[AX]==307);
                 } else if (sid&&elf_sockets[sid-1].network&&(r[AX]<=1||r[AX]==42||
-                    (r[AX]>=44&&r[AX]<=47)||r[AX]==51||r[AX]==52||r[AX]==54||r[AX]==55)) {
+                    (r[AX]>=44&&r[AX]<=47)||r[AX]==49||r[AX]==51||r[AX]==52||r[AX]==54||r[AX]==55)) {
                     r[AX]=(int64_t)inet_call(vm,&elf_sockets[sid-1].endpoint,r);
                 } else if ((r[AX]>=253&&r[AX]<=255)||r[AX]==294) {
                     r[AX]=(uint64_t)(int64_t)elf_inotify(vm,r);

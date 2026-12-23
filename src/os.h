@@ -204,9 +204,14 @@ struct inet_endpoint {
     struct tcp c;
     uint8_t route[6],buf[8192];
     unsigned used;
-    bool udp,eof,reset;
+    uint32_t local_address,received_address;
+    uint16_t received_port;
+    bool udp,eof,reset,datagram_ready;
 };
+int inet_bind(struct inet_endpoint *,const uint8_t *);
 int inet_connect(struct inet_endpoint *,const uint8_t *);
+int inet_sendto(struct inet_endpoint *,const uint8_t *,const uint8_t *,size_t);
+void inet_received_name(struct inet_endpoint *,uint8_t *);
 int inet_send(struct inet_endpoint *,const uint8_t *,size_t);
 int inet_recv(struct inet_endpoint *,uint8_t *,size_t,bool);
 unsigned inet_ready(struct inet_endpoint *);
