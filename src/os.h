@@ -214,6 +214,7 @@ struct inet_endpoint {
     struct tcp c;
     uint8_t route[6],buf[8192];
     unsigned used;
+    uint16_t read_epoch; /* Incoming packet/FIN readiness generation. */
     uint32_t local_address,received_address;
     uint16_t received_port;
     bool udp,eof,reset,datagram_ready;

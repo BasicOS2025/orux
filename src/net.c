@@ -921,14 +921,14 @@ static void inet_poll(struct inet_endpoint *e) {
         const uint8_t *u=ip_receive_port(c->dest,17,c->dst_port,c->src_port,&total,&from);
         if (!u||total<8||be16(u+4)<8||be16(u+4)>total) return;
         e->used=be16(u+4)-8;e->received_address=from;e->received_port=be16(u);
-        e->datagram_ready=true;memcpy(e->buf,u+8,e->used);
+        e->datagram_ready=true;memcpy(e->buf,u+8,e->used);++e->read_epoch;
         return;
     }
     if(!c->dest)return;
     unsigned h;
     const uint8_t *t=tcp_receive(c,&total,&h);
     if (!t) return;
-    if (t[13]&4) { e->reset=e->eof=true; return; }
+    if (t[13]&4) { e->reset=e->eof=true; ++e->read_epoch; return; }
     size_t n=total-h;
     if (!n&&!(t[13]&1)) return;
     if (be32(t+4)==c->ack&&n<=sizeof(e->buf)-e->used) {
@@ -936,6 +936,7 @@ static void inet_poll(struct inet_endpoint *e) {
         e->used+=n;
         c->ack+=n;
         if (t[13]&1) { ++c->ack; e->eof=true; }
+        ++e->read_epoch;
     }
     memcpy(peer,e->route,6);
     tcp_send(c,16,NULL,0);

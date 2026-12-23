@@ -213,6 +213,8 @@ struct vm {
     unsigned linux_thread_count, linux_current_thread;
     bool elf_child_process;
     uint64_t process_retired,elf_start_ticks;
+    /* Bounded I/O response credits; never alter wall-clock time. */
+    unsigned net_io_credit,net_thread_credit,net_preferred_tid;
     unsigned elf_session_id,elf_process_group;
     bool data_limit_set;
     uint64_t data_soft_limit,data_hard_limit;
@@ -1407,6 +1409,13 @@ static bool elf_thread_schedule(struct vm *vm) {
     running->altstack_sp=vm->linux_altstack_sp;
     running->altstack_size=vm->linux_altstack_size;
     running->altstack_flags=vm->linux_altstack_flags;
+    /* A thread that just received real network bytes may process its
+       protocol record before rotating. Blocking and exit still yield. */
+    if(running->active&&!running->waiting&&vm->net_thread_credit&&
+       vm->net_preferred_tid==vm->cpu.tid){
+        --vm->net_thread_credit;
+        return true;
+    }
 #ifdef __x86_64__
     uint64_t seconds,nanos;
     uint64_t now=elf_monotonic_time(&seconds,&nanos)?seconds*1000000000+nanos:0;
@@ -3173,6 +3182,10 @@ static int elf_message(struct vm *vm,uint64_t fd,uint64_t ptr,unsigned flags,boo
     return n;
 }
 
+static void elf_net_progress(struct vm *vm,bool received) {
+    vm->net_io_credit=256;
+    if(received){vm->net_preferred_tid=vm->cpu.tid;vm->net_thread_credit=8;}
+}
 static int inet_call(struct vm *vm,struct inet_endpoint *e,uint64_t *r) {
     unsigned op=r[AX];
     if(op==49){
@@ -3184,6 +3197,7 @@ static int inet_call(struct vm *vm,struct inet_endpoint *e,uint64_t *r) {
         if (r[DX]<16) return -22;
         const uint8_t *a=read_memory(vm,r[SI],16);
         int result=a?inet_connect(e,a):-14;
+        if(!result&&!e->udp)elf_net_progress(vm,false);
         print("inet connect result ");number((uint32_t)(result<0?-result:result));print("\n");
         return result;
     }
@@ -3252,7 +3266,9 @@ static int inet_call(struct vm *vm,struct inet_endpoint *e,uint64_t *r) {
         if (size>512&&!e->udp) size=512; /* UDP datagrams are atomic */
         const uint8_t *p=size?read_memory(vm,addr,size):NULL;
         if(size&&!p)return -14;
-        return destination?inet_sendto(e,destination,p,size):inet_send(e,p,size);
+        int sent=destination?inet_sendto(e,destination,p,size):inet_send(e,p,size);
+        if(sent>0&&!e->udp)elf_net_progress(vm,false);
+        return sent;
     }
     if (size>sizeof(e->buf)) size=sizeof(e->buf);
     uint8_t *p=memory(vm,addr,size);
@@ -3266,6 +3282,7 @@ static int inet_call(struct vm *vm,struct inet_endpoint *e,uint64_t *r) {
         if(address_size){out=memory(vm,from,address_size);if(!out)return -14;}
     }
     int received=inet_recv(e,p,size,flags&2);
+    if(received>0&&!e->udp&&!(flags&2))elf_net_progress(vm,true);
     if(received>=0&&from){uint8_t name[16];inet_received_name(e,name);if(address_size)memcpy(out,name,address_size);put_u32(len,16);}
     if (msg&&received>=0) { put_pointer(msg+40,0,8); put_u32(msg+48,0); }
     return received;
@@ -3291,6 +3308,7 @@ static int inet_vector(struct vm *vm,struct inet_endpoint *e,const uint64_t *r) 
             moved=data?inet_recv(e,data,chunk,false):-14;
         }
         if (moved<=0) return total?total:moved;
+        elf_net_progress(vm,r[AX]!=20);
         total+=moved;
         if ((uint64_t)moved<length) break;
     }
@@ -5744,6 +5762,17 @@ static const struct vm *elf_find_proc(const struct vm *viewer,unsigned pid,bool 
     }
     return NULL;
 }
+#ifdef __x86_64__
+static bool elf_sched_target(const struct vm *vm,uint64_t id,bool own){
+    if(!id||id==vm->cpu.tid||id==guest_pid(vm))return true;
+    if(id>INT32_MAX)return false;
+    if(vm->elf_space)for(unsigned i=0;i<ELF_THREADS;i++)
+        if(vm->elf_space->threads[i].active&&vm->elf_space->threads[i].cpu.tid==id)return true;
+    if(own)return false;
+    bool zombie=false;
+    return elf_find_proc(vm,(unsigned)id,&zombie)!=NULL&&!zombie;
+}
+#endif
 static unsigned elf_proc_parent(const struct vm *viewer,const struct vm *target){
     if(!target->parent_pid)return 0;
     if(elf_process_root&&elf_process_root->pid==target->parent_pid)return elf_visible_pid(viewer,elf_process_root);
@@ -6583,10 +6612,17 @@ static bool elf_schedule_peers(struct vm *root){
     if(guest_cancel_requested()){root->process_exit=true;return false;}
     unsigned since_input=0;
     for(unsigned k=0;k<RENDER_SLOTS;k++)if(render_slots[k].active){
-        renderer_step(&render_slots[k]);
-        if(++since_input==4){
-            since_input=0;
-            if(guest_cancel_requested()){root->process_exit=true;return false;}
+        struct render_slot *slot=&render_slots[k];
+        /* Closely bounded weighted round robin after genuine socket I/O.
+           Every live process still receives its normal scheduling turn. */
+        unsigned quanta=slot->task.net_io_credit?4:1;
+        if(slot->task.net_io_credit)--slot->task.net_io_credit;
+        for(unsigned q=0;q<quanta&&slot->active;q++){
+            renderer_step(slot);
+            if(++since_input==4){
+                since_input=0;
+                if(guest_cancel_requested()){root->process_exit=true;return false;}
+            }
         }
     }
     return true;
@@ -6607,6 +6643,7 @@ static bool elf_pid_slot_available(unsigned index){
 }
 static void elf_child_identity(struct vm *child,const struct vm *parent,unsigned pid,bool newpid){
     child->pid=pid;render_slots[pid-2].generation=++elf_process_generation;
+    child->net_io_credit=child->net_thread_credit=child->net_preferred_tid=0;
     child->elf_start_ticks=elf_proc_start_ticks();child->parent_pid=parent->pid;child->parent_visible_pid=guest_pid(parent);
     if(newpid){
         child->pid_namespace=++next_namespace_id;child->pid_local=1;child->parent_visible_pid=0;
@@ -6924,6 +6961,45 @@ static int elf_fork(struct vm *parent,uint64_t flags,uint64_t child_tid_address,
     uint8_t *scratch_storage=NULL,*scratch_private=NULL;
     size_t scratch_room=room,scratch_private_room=0,scratch_shared=0;
 #ifdef __x86_64__
+    if(!scratch_storage&&!scratch_alias_size&&(!range(used,private_bytes,room)||used>=(512u<<20))&&
+       used>=(64u<<20)&&!(used&4095u)&&used<=SCRATCH_ALIAS_MAX-(64u<<20)&&
+       private_bytes<=SCRATCH_ALIAS_MAX-used-(64u<<20)&&
+       (used>=(512u<<20)||(used+private_bytes+(64u<<20)>room+high_remaining&&
+       arena_find_retired(used+private_bytes+(64u<<20),parent)<0))){
+        /* For a very large synchronous fork, or when a full copy cannot
+           fit, avoid copying hundreds of MiB before a likely exec.
+           Allocate a bounded actual private
+           pool plus writable growth, stack and nonshared high backings.
+           The child's writes are intercepted before any pointer is
+           returned, including fixed mmap writes. No parent page mutates. */
+        size_t mapped=(private_bytes+(16u<<20)+4095u)&~(size_t)4095;
+        size_t cow_pool=32u<<20;
+        if(mapped<=SCRATCH_ALIAS_MAX-used&&mapped<=SIZE_MAX-cow_pool){
+            size_t capacity=mapped+cow_pool;
+            int retired=arena_find_retired(capacity,parent);
+            uint8_t *physical=NULL;
+            bool upper=false;
+            if(retired>=0)physical=arena_take_retired_prefix(retired,capacity);
+            else if(high_arena&&high_remaining>=capacity){
+                physical=high_arena+high_remaining-capacity;upper=true;
+            }else if(room>(16u<<20)&&capacity<=room-(16u<<20))
+                physical=space->storage+(parent->elf_map_limit-parent->base)-capacity;
+            if(physical){
+                scratch_storage=scratch_alias_map_prefix(space->storage,used,physical,mapped,NULL,0);
+                if(scratch_storage){
+                    if(retired<0){if(upper)high_remaining-=capacity;else parent->elf_map_limit-=capacity;}
+                    scratch_alias_parts[0].size=capacity;
+                    scratch_cow_origin=space->storage;scratch_cow_pool=physical+mapped;
+                    scratch_cow_bytes=used;scratch_cow_capacity=cow_pool;scratch_cow_used=0;
+                    scratch_is_alias=true;scratch_shared=used;scratch_room=used+mapped;
+                    print("ELF root fork COW borrowed MiB ");number(used>>20);
+                    print(" private pool MiB ");number(capacity>>20);print("\n");
+                }else if(retired>=0)arena_retire(physical,capacity);
+            }
+        }
+    }
+#endif
+#ifdef __x86_64__
     /* A synchronous child normally execs immediately. Under real memory
        pressure, map the validated immutable ELF prefix read-only, and
        copy only private pages into one or two physical reservations.
@@ -6960,43 +7036,6 @@ static int elf_fork(struct vm *parent,uint64_t flags,uint64_t child_tid_address,
             scratch_is_alias=true;scratch_shared=shared;space->frozen_prefix=shared;
             print("ELF root fork immutable shared MiB ");number(shared>>20);
             print(" private physical MiB ");number((scratch_room-shared)>>20);print("\n");
-        }
-    }
-#endif
-#ifdef __x86_64__
-    if(!scratch_storage&&!scratch_alias_size&&!range(used,private_bytes,room)&&
-       used>=(64u<<20)&&!(used&4095u)&&used<=SCRATCH_ALIAS_MAX-(64u<<20)&&
-       private_bytes<=SCRATCH_ALIAS_MAX-used-(64u<<20)&&
-       used+private_bytes+(64u<<20)>room+high_remaining&&
-       arena_find_retired(used+private_bytes+(64u<<20),parent)<0){
-        /* No full private copy fits. Allocate a bounded actual private
-           pool plus writable growth, stack and nonshared high backings.
-           The child's writes are intercepted before any pointer is
-           returned, including fixed mmap writes. No parent page mutates. */
-        size_t mapped=(private_bytes+(16u<<20)+4095u)&~(size_t)4095;
-        size_t cow_pool=32u<<20;
-        if(mapped<=SCRATCH_ALIAS_MAX-used&&mapped<=SIZE_MAX-cow_pool){
-            size_t capacity=mapped+cow_pool;
-            int retired=arena_find_retired(capacity,parent);
-            uint8_t *physical=NULL;
-            bool upper=false;
-            if(retired>=0)physical=arena_take_retired_prefix(retired,capacity);
-            else if(high_arena&&high_remaining>=capacity){
-                physical=high_arena+high_remaining-capacity;upper=true;
-            }else if(room>(16u<<20)&&capacity<=room-(16u<<20))
-                physical=space->storage+(parent->elf_map_limit-parent->base)-capacity;
-            if(physical){
-                scratch_storage=scratch_alias_map_prefix(space->storage,used,physical,mapped,NULL,0);
-                if(scratch_storage){
-                    if(retired<0){if(upper)high_remaining-=capacity;else parent->elf_map_limit-=capacity;}
-                    scratch_alias_parts[0].size=capacity;
-                    scratch_cow_origin=space->storage;scratch_cow_pool=physical+mapped;
-                    scratch_cow_bytes=used;scratch_cow_capacity=cow_pool;scratch_cow_used=0;
-                    scratch_is_alias=true;scratch_shared=used;scratch_room=used+mapped;
-                    print("ELF root fork COW borrowed MiB ");number(used>>20);
-                    print(" private pool MiB ");number(capacity>>20);print("\n");
-                }else if(retired>=0)arena_retire(physical,capacity);
-            }
         }
     }
 #endif
@@ -10798,15 +10837,46 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         put_u32(out+104,1);
                         r[AX]=0;
                     }
+                } else if(r[AX]==143||r[AX]==145) {
+                    /* The cooperative scheduler actually uses SCHED_OTHER
+                       and static priority zero, not a host priority. */
+                    if((int32_t)r[DI]<0)r[AX]=(int64_t)-22;
+                    else if(!elf_sched_target(vm,r[DI],false))r[AX]=(int64_t)-3;
+                    else if(r[AX]==145)r[AX]=0;
+                    else {uint8_t *out=memory(vm,r[SI],4);if(!out)r[AX]=(int64_t)-14;
+                          else {put_u32(out,0);r[AX]=0;}}
+                } else if(r[AX]==142||r[AX]==144) {
+                    bool change_policy=r[AX]==144;
+                    const uint8_t *param=read_memory(vm,change_policy?r[DX]:r[SI],4);
+                    uint64_t policy=change_policy?r[SI]:0;
+                    if((int32_t)r[DI]<0)r[AX]=(int64_t)-22;
+                    else if(!elf_sched_target(vm,r[DI],false))r[AX]=(int64_t)-3;
+                    else if(!param)r[AX]=(int64_t)-14;
+                    else if(!elf_sched_target(vm,r[DI],true))r[AX]=(int64_t)-1;
+                    else if(policy||le32(param))r[AX]=(int64_t)-1;
+                    else r[AX]=0;
+                } else if(r[AX]==146||r[AX]==147) {
+                    uint64_t policy=r[DI];
+                    if(policy==0||policy==3||policy==5||policy==6)r[AX]=0;
+                    else if(policy==1||policy==2)r[AX]=r[AX]==146?99:1;
+                    else r[AX]=(int64_t)-22;
                 } else if (r[AX]==204) {
                     /* The cooperative scheduler runs all threads on CPU 0. */
                     uint8_t *mask=memory(vm,r[DX],8);
-                    if (r[SI]<8||(r[SI]&7)) r[AX]=(uint64_t)(int64_t)-22;
+                    if((int32_t)r[DI]<0||r[SI]<8||(r[SI]&7))r[AX]=(int64_t)-22;
+                    else if(!elf_sched_target(vm,r[DI],false))r[AX]=(int64_t)-3;
                     else if (!mask) r[AX]=(uint64_t)(int64_t)-14;
                     else { put_pointer(mask,1,8); r[AX]=8; }
-                } else if (r[AX]==141) {
-                    /* Raw getpriority returns 20 minus the nice value. */
-                    r[AX]=r[DI]<=2?20:(uint64_t)(int64_t)-22;
+                } else if (r[AX]==140||r[AX]==141) {
+                    /* Raw Linux getpriority returns 20 minus nice. The
+                       virtual scheduler has no mutable nice priorities. */
+                    bool set=r[AX]==141;
+                    if(r[DI]>2)r[AX]=(int64_t)-22;
+                    else if(r[DI]==0&&!elf_sched_target(vm,r[SI],false))r[AX]=(int64_t)-3;
+                    else if(r[DI]==1&&r[SI]&&r[SI]!=vm->elf_process_group)r[AX]=(int64_t)-3;
+                    else if(r[DI]==2&&r[SI]&&r[SI]!=guest_uid(vm))r[AX]=(int64_t)-3;
+                    else if(set&&(r[DX]||(r[DI]==0&&!elf_sched_target(vm,r[SI],true))))r[AX]=(int64_t)-1;
+                    else r[AX]=set?0:20;
                 } else if (r[AX]==137) {
                     const char *path=win_string(vm,r[DI],4096);
                     uint8_t *out=memory(vm,r[SI],120);
@@ -11632,8 +11702,14 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             if (fd>=ELF_FD_LIMIT||(fd>=3&&!vm->linux_files[fd-3].open)) result=32;
                             else if (fd>=3&&vm->linux_files[fd-3].socket) {
                                 struct elf_socket *s=&elf_sockets[vm->linux_files[fd-3].socket-1];
-                                if(!s->network&&!s->netlink)edge_socket=s;
-                                if (s->network) result=inet_ready(&s->endpoint)&(events|8);
+                                if(!s->netlink)edge_socket=s;
+                                if(s->network){
+                                    result=inet_ready(&s->endpoint)&(events|8);
+                                    /* A fresh TCP/UDP packet must be a new
+                                       edge even if recv drained the old
+                                       buffer between two epoll scans. */
+                                    s->read_epoch=s->endpoint.read_epoch;
+                                }
                                 else if (s->netlink) {
                                     if (s->length>s->offset) result|=events&1;
                                     else result|=events&4;
