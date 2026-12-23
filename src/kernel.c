@@ -548,7 +548,9 @@ bool guest_cancel_requested(void) {
     if (status!=0xff&&(status&1)&&inb(COM1)==3) return true;
     reading_console=true;
     console_key=0;
-    input_poll();
+    /* A PS/2 mouse packet is three bytes. Drain a bounded pending burst
+       while an ELF session is running instead of one byte per scheduler poll. */
+    for(unsigned i=0;i<16&&(inb(0x64)&1);i++)input_poll();
     usb_poll();
     reading_console=false;
     return console_key==3||console_key==27;

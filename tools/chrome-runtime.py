@@ -67,7 +67,7 @@ def main():
     if a.lxqt:
         for name in ("lxqt-session","lxqt-panel","lxqt-config","lxqt-runner","lxqt-notificationd",
                      "lxqt-globalkeysd","lxqt-policykit-agent","lxqt-leave","pcmanfm-qt","qterminal",
-                     "dbus-daemon","dbus-send"):
+                     "dbus-daemon","dbus-send","dbus-update-activation-environment"):
             path=source/"usr/bin"/name
             if path.is_file():
                 real=resolve_guest(path)
@@ -139,7 +139,7 @@ def main():
     if a.lxqt:
         runtime_assets+=("usr/share/lxqt","etc/xdg/lxqt","usr/share/applications",
                          "usr/share/desktop-directories","usr/share/dbus-1","etc/dbus-1","usr/share/icons","usr/share/themes",
-                         "etc/xdg/autostart")
+                         "etc/xdg/autostart","etc/xdg/menus","usr/share/pcmanfm-qt")
     for rel in runtime_assets:
         path = source/rel
         paths = [path] if path.is_file() else path.rglob("*")
@@ -152,11 +152,31 @@ def main():
                 continue
             safe_copy(resolved, p.relative_to(source))
     if a.lxqt:
-        profile=Path(__file__).resolve().parents[1]/"assets/lxqt-panel.conf"
+        assets=Path(__file__).resolve().parents[1]/"assets"
+        profile=assets/"lxqt-panel.conf"
+        safe_copy(assets/"coast.jpg",Path("usr/share/backgrounds/basicos/coast.jpg"))
+        pcmanfm=target/"usr/share/pcmanfm-qt/lxqt/settings.conf"
+        if pcmanfm.is_file():
+            if pcmanfm.is_symlink() or not pcmanfm.resolve().is_relative_to(target):
+                raise ValueError("unsafe PCManFM configuration destination")
+            content=pcmanfm.read_text()
+            content=re.sub(r"(?m)^Wallpaper=.*$", "Wallpaper=/usr/share/backgrounds/basicos/coast.jpg", content)
+            content=re.sub(r"(?m)^WallpaperMode=.*$", "WallpaperMode=zoom", content)
+            pcmanfm.write_text(content)
+            safe_copy(pcmanfm,Path("etc/xdg/pcmanfm-qt/lxqt/settings.conf"))
+        desktop=target/"etc/xdg/autostart/lxqt-desktop.desktop"
+        if desktop.is_file():
+            if desktop.is_symlink() or not desktop.resolve().is_relative_to(target):
+                raise ValueError("unsafe LXQt desktop entry destination")
+            entry=desktop.read_text()
+            entry=re.sub(r"(?m)^Exec=pcmanfm-qt --desktop --profile=lxqt$", "Exec=pcmanfm-qt --desktop --profile=lxqt --set-wallpaper=/usr/share/backgrounds/basicos/coast.jpg --wallpaper-mode=zoom",entry)
+            desktop.write_text(entry)
         safe_copy(profile,Path("usr/share/lxqt/panel.conf"))
         safe_copy(profile,Path("etc/xdg/lxqt/panel.conf"))
         default_lxqt=target/"usr/share/lxqt/lxqt.conf"
         if default_lxqt.is_file():
+            if default_lxqt.is_symlink() or not default_lxqt.resolve().is_relative_to(target):
+                raise ValueError("unsafe LXQt configuration destination")
             content=default_lxqt.read_text()
             content=re.sub(r"(?m)^theme=.*$","theme=dark",content)
             content=re.sub(r"(?m)^icon_theme=.*$","icon_theme=Adwaita",content)

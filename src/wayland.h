@@ -26,6 +26,7 @@ struct orux_wl {
     unsigned keymap_size;
     orux_wl_emit_fd keymap_fd;
     unsigned error_object,error_type,error_opcode,error_size;
+    uint32_t frame_surface,frame_layer;
     const uint8_t *fd_pixels;
     size_t fd_size;
     bool failed;
@@ -39,6 +40,8 @@ void orux_wl_seat_enable(struct orux_wl *,unsigned,orux_wl_emit_fd);
 bool orux_wl_focus(struct orux_wl *,uint32_t,orux_wl_emit,void *);
 bool orux_wl_key(struct orux_wl *,unsigned,bool,uint32_t,orux_wl_emit,void *);
 bool orux_wl_pointer(struct orux_wl *,int,int,bool,unsigned,uint32_t,orux_wl_emit,void *);
+bool orux_wl_pointer_surface(struct orux_wl *,uint32_t,int,int,bool,unsigned,uint32_t,orux_wl_emit,void *);
+bool orux_wl_layer_keyboard(struct orux_wl *,uint32_t);
 bool orux_wl_feed(struct orux_wl *,const uint8_t *,size_t,
                   const uint8_t *,size_t,orux_wl_emit,orux_wl_frame,void *);
 #endif

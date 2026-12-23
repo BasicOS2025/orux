@@ -194,7 +194,9 @@ void ui_guest_wayland_frame(const uint8_t *,unsigned,unsigned,unsigned);
 bool wayland_guest_active(void);
 bool wayland_guest_scan(uint8_t,bool);
 void wayland_guest_pointer(int,int,bool,unsigned);
-void ui_guest_wayland_layer(const uint8_t *,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,bool);
+void wayland_guest_layer_pointer(unsigned,unsigned,int,int,unsigned);
+void ui_guest_wayland_layer(const uint8_t *,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,bool,unsigned,unsigned,unsigned);
+void ui_guest_wayland_drop(unsigned);
 void ui_guest_title(const char *);
 void ui_guest_reset(void);
 

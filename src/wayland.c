@@ -105,8 +105,12 @@ bool orux_wl_key(struct orux_wl *w,unsigned key,bool down,uint32_t time,orux_wl_
     }
     return true;
 }
-bool orux_wl_pointer(struct orux_wl *w,int x,int y,bool inside,unsigned buttons,uint32_t time,orux_wl_emit emit,void *ctx){
-    uint32_t desired=inside?w->focused:0;
+bool orux_wl_layer_keyboard(struct orux_wl *w,uint32_t surface){
+    struct orux_wl_object *s=find(w,surface),*role=s&&s->parent?find(w,s->parent):NULL;
+    return role&&role->type==LAYER_SURFACE&&role->keyboard_interactivity!=0;
+}
+bool orux_wl_pointer_surface(struct orux_wl *w,uint32_t surface,int x,int y,bool inside,unsigned buttons,uint32_t time,orux_wl_emit emit,void *ctx){
+    uint32_t desired=inside?surface:0;
     if(w->buttons&&w->pointer_focus)desired=w->pointer_focus; /* implicit grab */
     for(unsigned i=0;i<ORUX_WL_OBJECTS;i++)if(w->objects[i].id&&w->objects[i].type==POINTER){
         uint32_t id=w->objects[i].id;uint8_t p[16];
@@ -120,6 +124,9 @@ bool orux_wl_pointer(struct orux_wl *w,int x,int y,bool inside,unsigned buttons,
         }
     }
     w->pointer_focus=desired;w->buttons=desired?buttons:0;return desired!=0;
+}
+bool orux_wl_pointer(struct orux_wl *w,int x,int y,bool inside,unsigned buttons,uint32_t time,orux_wl_emit emit,void *ctx){
+    return orux_wl_pointer_surface(w,w->focused,x,y,inside,buttons,time,emit,ctx);
 }
 static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit emit,orux_wl_frame frame,void *ctx) {
     struct orux_wl_object *o=find(w,u32(p));
@@ -235,6 +242,7 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
                         if(top)bytes((uint8_t *)w->frame_title,(const uint8_t *)top->title,sizeof(w->frame_title));
                     }
                     if(!layer&&role&&role->type==XDG_SURFACE&&!orux_wl_focus(w,o->id,emit,ctx))return false;
+                    w->frame_surface=o->id;w->frame_layer=layer?role->layer:0;
                     frame(ctx,b->pixels,b->width,b->height,b->stride,x,y,width,height,layer,b->format==1);
                 }
                 if(!event(emit,ctx,b->id,0,0,0)) return false;

@@ -583,11 +583,14 @@ static void dock(void) {
     }
 }
 static uint32_t guest_pixels[800*600];
-static bool guest_visible,guest_layer_visible;
-static uint32_t guest_layer[800*600];
+static bool guest_visible;
+enum { GUEST_LAYERS=24, GUEST_LAYER_PIXELS=800*600*3 };
+static uint32_t guest_layer_pool[GUEST_LAYER_PIXELS];
+static struct guest_layer_state {unsigned client,surface,order,x,y,w,h,offset;} guest_layers[GUEST_LAYERS];
+static unsigned guest_layer_used,layer_grab_client,layer_grab_surface;
 static char guest_title[96]="Guest application";
 void ui_guest_title(const char *title){strcopy(guest_title,title&&*title?title:tr("Uygulama","Application"),sizeof(guest_title));}
-void ui_guest_reset(void){guest_visible=guest_layer_visible=false;dirty=true;}
+void ui_guest_reset(void){guest_visible=false;guest_layer_used=layer_grab_client=layer_grab_surface=0;memset(guest_layers,0,sizeof(guest_layers));dirty=true;}
 
 void ui_guest_frame(const uint8_t *pixels,unsigned w,unsigned h,unsigned channels,unsigned stride) {
     for (unsigned y=0;y<600;y++)
@@ -608,28 +611,75 @@ void ui_guest_wayland_frame(const uint8_t *pixels,unsigned w,unsigned h,unsigned
     dirty=guest_visible=true;
     ui_draw();
 }
+static void guest_layer_remove(unsigned slot){
+    struct guest_layer_state *old=&guest_layers[slot];
+    if(!old->client)return;
+    unsigned count=old->w*old->h,end=old->offset+count;
+    memmove(guest_layer_pool+old->offset,guest_layer_pool+end,(guest_layer_used-end)*sizeof(uint32_t));
+    for(unsigned i=0;i<GUEST_LAYERS;i++)
+        if(guest_layers[i].client&&guest_layers[i].offset>=end)guest_layers[i].offset-=count;
+    guest_layer_used-=count;memset(old,0,sizeof(*old));dirty=true;
+}
+void ui_guest_wayland_drop(unsigned client){
+    for(unsigned i=0;i<GUEST_LAYERS;i++)if(guest_layers[i].client==client)guest_layer_remove(i);
+}
 void ui_guest_wayland_layer(const uint8_t *pixels,unsigned w,unsigned h,unsigned stride,
-                            unsigned x,unsigned y,unsigned dw,unsigned dh,bool opaque) {
+                            unsigned x,unsigned y,unsigned dw,unsigned dh,bool opaque,
+                            unsigned client,unsigned surface,unsigned order) {
     if(!pixels||!w||!h||w>4096||h>4096||stride<w*4u||!dw||!dh||
-       x>800||y>600||dw>800-x||dh>600-y)return;
-    memset(guest_layer,0,sizeof(guest_layer));
+       x>800||y>600||dw>800-x||dh>600-y||!client||!surface||order>3)return;
+    unsigned slot=GUEST_LAYERS,free_slot=GUEST_LAYERS;
+    for(unsigned i=0;i<GUEST_LAYERS;i++){
+        if(guest_layers[i].client==client&&guest_layers[i].surface==surface){slot=i;break;}
+        if(!guest_layers[i].client&&free_slot==GUEST_LAYERS)free_slot=i;
+    }
+    if(slot==GUEST_LAYERS)slot=free_slot;
+    if(slot==GUEST_LAYERS)return;
+    struct guest_layer_state *entry=&guest_layers[slot];
+    unsigned count=dw*dh;
+    if(entry->client&&(entry->w!=dw||entry->h!=dh))guest_layer_remove(slot);
+    if(!entry->client){
+        if(count>GUEST_LAYER_PIXELS-guest_layer_used)return;
+        entry->offset=guest_layer_used;guest_layer_used+=count;
+    }
+    entry->client=client;entry->surface=surface;entry->order=order;
+    entry->x=x;entry->y=y;entry->w=dw;entry->h=dh;
     for(unsigned row=0;row<dh;row++)for(unsigned col=0;col<dw;col++){
         const uint8_t *p=pixels+(row*h/dh)*stride+(col*w/dw)*4;
-        guest_layer[(y+row)*800+x+col]=((uint32_t)(opaque?255:p[3])<<24)|((uint32_t)p[2]<<16)|((uint32_t)p[1]<<8)|p[0];
+        guest_layer_pool[entry->offset+row*dw+col]=((uint32_t)(opaque?255:p[3])<<24)|((uint32_t)p[2]<<16)|((uint32_t)p[1]<<8)|p[0];
     }
-    guest_layer_visible=dirty=true;ui_draw();
+    dirty=true;ui_draw();
 }
-static void draw_guest_layer(void){
-    if(!guest_layer_visible)return;
-    for(unsigned y=0;y<HEIGHT;y++)for(unsigned x=0;x<WIDTH;x++){
-        uint32_t p=guest_layer[(y*600/HEIGHT)*800+x*800/WIDTH];
-        unsigned a=p>>24;if(!a)continue;
-        if(a==255){canvas[y*WIDTH+x]=p&0xffffff;continue;}
-        uint32_t behind=canvas[y*WIDTH+x];unsigned out[3];
-        /* wl_shm ARGB color channels are already premultiplied. */
-        for(unsigned i=0;i<3;i++){unsigned v=((p>>(8*i))&255)+(((behind>>(8*i))&255)*(255-a)+127)/255;out[i]=v>255?255:v;}
-        canvas[y*WIDTH+x]=out[0]|(out[1]<<8)|(out[2]<<16);
+static bool guest_desktop_visible(void){
+    for(unsigned i=0;i<GUEST_LAYERS;i++){
+        const struct guest_layer_state *l=&guest_layers[i];
+        if(l->client&&l->order<=1&&l->w==800&&l->h==600)return true;
     }
+    return false;
+}
+static bool guest_panel_visible(void){
+    for(unsigned i=0;i<GUEST_LAYERS;i++){
+        const struct guest_layer_state *l=&guest_layers[i];
+        if(l->client&&((l->w>=400&&l->h<=100)||(l->h>=300&&l->w<=100)))return true;
+    }
+    return false;
+}
+static void draw_guest_layers(unsigned min_order,unsigned max_order){
+    for(unsigned order=min_order;order<=max_order;order++)
+        for(unsigned i=0;i<GUEST_LAYERS;i++){
+            const struct guest_layer_state *l=&guest_layers[i];
+            if(!l->client||l->order!=order)continue;
+            unsigned x0=(l->x*WIDTH+799)/800,x1=((l->x+l->w)*WIDTH+799)/800;
+            unsigned y0=(l->y*HEIGHT+599)/600,y1=((l->y+l->h)*HEIGHT+599)/600;
+            for(unsigned y=y0;y<y1;y++)for(unsigned x=x0;x<x1;x++){
+                uint32_t p=guest_layer_pool[l->offset+(y*600/HEIGHT-l->y)*l->w+(x*800/WIDTH-l->x)];
+                unsigned a=p>>24;if(!a)continue;
+                if(a==255){canvas[y*WIDTH+x]=p&0xffffff;continue;}
+                uint32_t behind=canvas[y*WIDTH+x];unsigned out[3];
+                for(unsigned c=0;c<3;c++){unsigned v=((p>>(8*c))&255)+(((behind>>(8*c))&255)*(255-a)+127)/255;out[c]=v>255?255:v;}
+                canvas[y*WIDTH+x]=out[0]|(out[1]<<8)|(out[2]<<16);
+            }
+        }
 }
 static void chrome(struct area window) {
     const struct window_colors *colors=theme();
@@ -2411,7 +2461,9 @@ void ui_draw(void) {
     if (in_installer()) installer_view();
     else if (locked) lock_view();
     else {
-        if (current==DESKTOP) { widgets(); desktop_files(); }
+        bool external_desktop=guest_desktop_visible(),external_panel=guest_panel_visible();
+        draw_guest_layers(0,1);
+        if (current==DESKTOP&&!external_desktop) { widgets(); desktop_files(); }
         if (guest_visible) {
             chrome((struct area){111,40,802,650});
             for (unsigned y=0;y<600;y++)
@@ -2429,10 +2481,8 @@ void ui_draw(void) {
             if (current==SETTINGS) settings_view(window);
             if (current==COMPAT) compat_view(window);
         }
-        menu_bar();
-        dock();
-        draw_guest_layer();
-        start_surface();
+        if(!external_desktop||!external_panel){menu_bar();dock();start_surface();}
+        draw_guest_layers(2,3);
         if (open_menu) dropdown();
         if (context_open) context_draw();
     }
@@ -2861,21 +2911,42 @@ static void open_file(const struct file *file) {
         dirty=true;
     }
 }
+static bool guest_layer_mouse(unsigned buttons){
+    unsigned x=(unsigned)mouse_x*800/WIDTH,y=(unsigned)mouse_y*600/HEIGHT;
+    const struct guest_layer_state *hit=NULL;
+    bool normal_window=guest_visible&&mouse_x>=112&&mouse_x<912&&mouse_y>=89&&mouse_y<689;
+    for(unsigned i=0;i<GUEST_LAYERS;i++){
+        const struct guest_layer_state *l=&guest_layers[i];
+        if(!l->client)continue;
+        if(layer_grab_client&&l->client==layer_grab_client&&l->surface==layer_grab_surface){hit=l;break;}
+        if(layer_grab_client|| (normal_window&&l->order<2))continue;
+        if(x>=l->x&&y>=l->y&&x<l->x+l->w&&y<l->y+l->h&&(!hit||l->order>=hit->order))hit=l;
+    }
+    if(!hit){layer_grab_client=layer_grab_surface=0;wayland_guest_layer_pointer(0,0,0,0,0);return false;}
+    if(buttons){layer_grab_client=hit->client;layer_grab_surface=hit->surface;}
+    else layer_grab_client=layer_grab_surface=0;
+    wayland_guest_layer_pointer(hit->client,hit->surface,(int)x-(int)hit->x,(int)y-(int)hit->y,buttons);
+    return true;
+}
 void ui_mouse(int dx,int dy,unsigned buttons) {
     bool left=buttons&1,right=buttons&2;
     if (!fb.base||compatibility_capture) return;
     bool guest_input=guest_visible&&wayland_guest_active();
-    if(console_waiting()&&!guest_input)return;
+    if(console_waiting()&&!guest_input&&!guest_layer_used)return;
     mouse_x+=dx; mouse_y-=dy;
     if (mouse_x<0) mouse_x=0;
     if (mouse_y<0) mouse_y=0;
     if (mouse_x>=WIDTH) mouse_x=WIDTH-1;
     if (mouse_y>=HEIGHT) mouse_y=HEIGHT-1;
     pointer_visible=true;
+    if(guest_layer_used&&guest_layer_mouse(buttons)){
+        mouse_down=left;right_down=right;dirty=true;ui_draw();return;
+    }
     if(guest_input){
         wayland_guest_pointer(mouse_x-112,mouse_y-89,mouse_x>=112&&mouse_x<912&&mouse_y>=89&&mouse_y<689,buttons);
         mouse_down=left;right_down=right;dirty=true;ui_draw();return;
     }
+    if(console_waiting())return;
     enum menu heading=in_installer()||locked?MENU_NONE:menu_at_pointer();
     if (!left&&(dx||dy)&&open_menu) {
         menu_keyboard=false;

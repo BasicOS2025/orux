@@ -70,10 +70,11 @@ data: .asciz "XDG_DATA_DIRS=/usr/local/share:/usr/share"
 runtime: .asciz "XDG_RUNTIME_DIR=/tmp/orux-runtime"
 bus_address: .asciz "DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/basicos-session-bus"
 theme: .asciz "QT_QPA_PLATFORMTHEME=lxqt"
+menu_prefix: .asciz "XDG_MENU_PREFIX=lxqt-"
 .section .data
 .balign 8
 bus_argv: .quad dbus,session_flag,nofork,address_arg,nopid,print_address,0
 session_argv: .quad lxqt,0
-envp: .quad path,home,lang,wayland,qpa,plugins,platform,session_type,desktop,config,data,runtime,bus_address,theme,0
+envp: .quad path,home,lang,wayland,qpa,plugins,platform,session_type,desktop,config,data,runtime,bus_address,theme,menu_prefix,0
 delay: .quad 1,0
 status: .long 0

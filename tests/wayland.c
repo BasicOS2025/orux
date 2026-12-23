@@ -13,7 +13,8 @@ static void frame(void *ctx,const uint8_t *p,unsigned width,unsigned height,unsi
                   unsigned x,unsigned y,unsigned dw,unsigned dh,bool layer,bool opaque){
     (void)opaque;
     (void)ctx;assert(p==pixels&&width==4&&height==4&&stride==16&&p[0]==0x20);
-    if(layer){assert(x==0&&y==596&&dw==800&&dh==4);++layers;}
+    if(layer){assert(x==0&&y==596&&dw==800&&dh==4);assert(w.frame_surface==14&&w.frame_layer==2);++layers;}
+    else assert(w.frame_surface==6);
     ++frames;
 }
 static bool request(uint32_t obj,unsigned op,const uint32_t *args,unsigned words,const uint8_t *fd,size_t size) {
@@ -62,6 +63,10 @@ int main(void){
     uint32_t ack_layer[]={w.serial};assert(request(15,6,ack_layer,1,0,0));
     uint32_t attach_layer[]={10,0,0};assert(request(14,1,attach_layer,3,0,0));
     assert(request(14,6,0,0,0,0)&&layers==1);
+    assert(!orux_wl_layer_keyboard(&w,14));
+    assert(orux_wl_pointer_surface(&w,14,20,2,true,1,104,emit,0)&&w.pointer_focus==14&&w.focused==6);
+    assert(orux_wl_pointer_surface(&w,6,25,2,true,0,105,emit,0)&&w.pointer_focus==14&&w.buttons==0);
+    assert(orux_wl_pointer_surface(&w,6,25,2,true,0,106,emit,0)&&w.pointer_focus==6);
     uint32_t invalid[]={16,60,4,4,16,1};assert(!request(9,0,invalid,6,0,0));
     assert(w.failed);puts("WAYLAND_SHM_OK");
 }
