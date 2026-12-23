@@ -1,0 +1,193 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* PIE with a genuine 32 MiB immutable load segment. A scheduled same-image
+ * PID-namespace parent forks two children from its split physical image.
+ * Parent writes between forks and while both snapshots are live; verify
+ * the two distinct inherited values and all private writes. */
+.section .text
+.global _start
+_start:
+    cmpq $2,(%rsp)
+    jae parent_stage
+    mov $0x30000011,%edi
+    call fork
+    test %rax,%rax
+    js fail
+    jnz root_wait
+    lea self(%rip),%rdi
+    lea args(%rip),%rsi
+    mov %rdi,(%rsi)
+    lea mode(%rip),%rax
+    mov %rax,8(%rsi)
+    movq $0,16(%rsi)
+    xor %edx,%edx
+    mov $59,%eax
+    syscall
+    jmp fail
+root_wait:
+    mov %rax,%rdi
+    call wait_one
+    mov $1,%eax
+    mov $1,%edi
+    lea success(%rip),%rsi
+    mov $success_end-success,%edx
+    syscall
+    jmp exit_ok
+parent_stage:
+    mov $39,%eax
+    syscall
+    cmp $1,%eax
+    jne fail
+    mov $9,%eax
+    xor %edi,%edi
+    mov $167772160,%esi
+    mov $3,%edx
+    mov $0x22,%r10d
+    mov $-1,%r8d
+    xor %r9d,%r9d
+    syscall
+    test %rax,%rax
+    js fail
+    mov %rax,%r12
+    movb $0x11,(%r12)
+    movb $0x22,4096(%r12)
+    lea p1(%rip),%rdi
+    call new_pipe
+    lea p2(%rip),%rdi
+    call new_pipe
+    lea result_pipe(%rip),%rdi
+    call new_pipe
+    mov $0x20000011,%edi
+    call fork
+    test %rax,%rax
+    js fail
+    jz child1
+    mov %rax,%r13
+    movb $0x33,(%r12)
+    mov $0x20000011,%edi
+    call fork
+    test %rax,%rax
+    js fail
+    jz child2
+    mov %rax,%r14
+    movb $0x66,(%r12)
+    movb $0x77,4096(%r12)
+    mov p1+4(%rip),%edi
+    call put_token
+    mov result_pipe(%rip),%edi
+    call get_token
+    cmpb $0x66,(%r12)
+    jne fail
+    cmpb $0x77,4096(%r12)
+    jne fail
+    mov p2+4(%rip),%edi
+    call put_token
+    mov result_pipe(%rip),%edi
+    call get_token
+    cmpb $0x66,(%r12)
+    jne fail
+    cmpb $0x77,4096(%r12)
+    jne fail
+    mov %r13,%rdi
+    call wait_one
+    mov %r14,%rdi
+    call wait_one
+    jmp exit_ok
+child1:
+    mov p1(%rip),%edi
+    call get_token
+    cmpb $0x11,(%r12)
+    jne fail
+    cmpb $0x22,4096(%r12)
+    jne fail
+    movb $0x44,(%r12)
+    movb $0x55,4096(%r12)
+    mov result_pipe+4(%rip),%edi
+    call put_token
+    jmp exit_ok
+child2:
+    mov p2(%rip),%edi
+    call get_token
+    cmpb $0x33,(%r12)
+    jne fail
+    cmpb $0x22,4096(%r12)
+    jne fail
+    movb $0x88,(%r12)
+    movb $0x99,4096(%r12)
+    mov result_pipe+4(%rip),%edi
+    call put_token
+    jmp exit_ok
+fork:
+    mov $56,%eax
+    xor %esi,%esi
+    xor %edx,%edx
+    xor %r10d,%r10d
+    xor %r8d,%r8d
+    syscall
+    ret
+new_pipe:
+    mov $293,%eax
+    xor %esi,%esi
+    syscall
+    test %rax,%rax
+    jne fail
+    ret
+put_token:
+    mov $1,%eax
+    lea token(%rip),%rsi
+    mov $1,%edx
+    syscall
+    cmp $1,%rax
+    jne fail
+    ret
+get_token:
+    xor %eax,%eax
+    lea received(%rip),%rsi
+    mov $1,%edx
+    syscall
+    cmp $1,%rax
+    jne fail
+    ret
+wait_one:
+    mov $61,%eax
+    lea status(%rip),%rsi
+    xor %edx,%edx
+    xor %r10d,%r10d
+    syscall
+    test %rax,%rax
+    jle fail
+    cmpl $0,status(%rip)
+    jne fail
+    ret
+fail:
+    mov $1,%eax
+    mov $1,%edi
+    lea failure(%rip),%rsi
+    mov $failure_end-failure,%edx
+    syscall
+    mov $1,%edi
+    jmp exit
+exit_ok:
+    xor %edi,%edi
+exit:
+    mov $231,%eax
+    syscall
+.section .rodata
+self:.asciz "/proc/self/exe"
+mode:.asciz "parent"
+success:.ascii "MULTI_SPLIT_COW_ISOLATION_OK\n"
+success_end:
+failure:.ascii "MULTI_SPLIT_COW_ISOLATION_FAIL\n"
+failure_end:
+token:.byte 1
+.balign 4096
+.space 33554432,0x4e
+.section .bss
+.balign 8
+args:.skip 24
+p1:.skip 8
+p2:.skip 8
+result_pipe:.skip 8
+status:.skip 4
+received:.skip 1
+.section .note.GNU-stack,"",@progbits
+
