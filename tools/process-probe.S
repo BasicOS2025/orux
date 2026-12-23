@@ -121,6 +121,14 @@ renderer:
     syscall
     cmp $1,%rax
     jne fail
+    /* Same genuine sender can queue another packet before the receiver runs. */
+    mov $1,%eax
+    mov pair+4(%rip),%edi
+    lea token2(%rip),%rsi
+    mov $1,%edx
+    syscall
+    cmp $1,%rax
+    jne fail
     jmp success
 inner_wait:
     mov %rax,%r13
@@ -154,6 +162,18 @@ inner_wait:
     jne fail
     cmpl $1000,control+24(%rip)
     jne fail
+    movq $32,msg+40(%rip)
+    mov $47,%eax
+    mov pair(%rip),%edi
+    lea msg(%rip),%rsi
+    xor %edx,%edx
+    syscall
+    cmp $1,%rax
+    jne fail
+    cmpb $0x43,receive_byte(%rip)
+    jne fail
+    cmpl %r13d,control+16(%rip)
+    jne fail
     mov %r13,%rdi
     mov $61,%eax
     lea result(%rip),%rsi
@@ -182,6 +202,7 @@ urandom:.asciz "/dev/urandom"
 self:.asciz "/proc/self/exe"
 one:.long 1
 token:.byte 0x42
+token2:.byte 0x43
 mode:.asciz "--type=renderer"
 success_text:.ascii "NESTED_FORK_OK\n"
 success_end:

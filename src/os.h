@@ -68,6 +68,7 @@ const char *guest_http_proxy(void);
 bool set_web_proxy(const char *value);
 void net_configure(void);
 const char *net_address(bool lease_only);
+const char *net_resolver_address(void);
 bool network_disabled(void);
 const char *net_name(void);
 bool e1000_init(uint8_t mac[6]);

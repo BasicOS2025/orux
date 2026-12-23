@@ -158,7 +158,12 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
         return (device->version<4||event(emit,ctx,id,5,repeat,8))&&keyboard_enter(w,device,emit,ctx);
     }else if(o->type==POINTER){
         if(op==1&&!argc&&o->version>=3)return destroy(o,emit,ctx);
-        if(op==0&&argc==16){struct orux_wl_object *cursor=find(w,u32(a+4));return !u32(a+4)||(cursor&&cursor->type==SURFACE);}
+        if(op==0&&argc==16){
+            struct orux_wl_object *cursor=find(w,u32(a+4));
+            if(!u32(a+4))return true;
+            if(!cursor||cursor->type!=SURFACE||cursor->parent)return false;
+            cursor->cursor_surface=1;return true;
+        }
     }else if(o->type==KEYBOARD){
         if(op==0&&!argc&&o->version>=3)return destroy(o,emit,ctx);
     } else if(o->type==COMPOSITOR&&argc==4&&op<=1) {
@@ -216,7 +221,7 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
                         o->entered=1;break;
                     }
                 }
-                if(frame) {
+                if(frame&&!o->cursor_surface) {
                     unsigned width=layer?bound(role->width,800):800,height=layer?bound(role->height,600):600;
                     unsigned x=0,y=0;
                     if(layer) {

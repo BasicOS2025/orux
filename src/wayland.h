@@ -12,7 +12,7 @@ struct orux_wl_object {
     uint32_t anchor, scale, layer, format;
     int32_t exclusive_zone;
     int32_t margins[4];
-    uint8_t type, configured, version, entered, keyboard_interactivity;
+    uint8_t type, configured, version, entered, keyboard_interactivity,cursor_surface;
     const uint8_t *pixels;
     size_t capacity;
     char title[96];

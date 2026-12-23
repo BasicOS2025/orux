@@ -186,6 +186,19 @@ bool net_dhcp(void) {
 void net_configure(void) {
     if (!network_disabled()&&!has_lease) (void)net_dhcp();
 }
+const char *net_resolver_address(void){
+    static char address[16];
+    if(network_disabled()||adapter==NET_NONE||(!has_lease&&!qemu_fallback)||!dns)return "";
+    char *out=address;
+    for(int bit=24;bit>=0;bit-=8){
+        unsigned value=(dns>>bit)&255;
+        if(value>=100)*out++=(char)('0'+value/100);
+        if(value>=10)*out++=(char)('0'+(value/10)%10);
+        *out++=(char)('0'+value%10);
+        if(bit)*out++='.';
+    }
+    *out=0;return address;
+}
 const char *net_address(bool lease_only) {
     static char address[16];
     if (network_disabled()||adapter==NET_NONE||(!has_lease&&(lease_only||!qemu_fallback))) return NULL;

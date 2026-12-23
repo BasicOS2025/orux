@@ -3,6 +3,40 @@
 .section .text
 .global _start
 _start:
+    /* Actual x86-64 flag stack round-trip and DF control. */
+    pushq $0x246
+    popfq
+    pushfq
+    pop %rax
+    and $0x8c5,%eax
+    cmp $0x44,%eax
+    jne fail
+    std
+    pushfq
+    pop %rax
+    test $0x400,%eax
+    jz fail
+    cld
+    pushfq
+    pop %rax
+    test $0x400,%eax
+    jnz fail
+    /* Segment selector reads used by the Chrome crash-context capture. */
+    pushq $-1
+    mov %cs,0(%rsp)
+    mov %gs,2(%rsp)
+    mov %fs,4(%rsp)
+    pop %rax
+    movabs $0xffff000000000033,%rcx
+    cmp %rcx,%rax
+    jne fail
+    mov $-1,%eax
+    mov %ss,%ax
+    cmp $0xffff002b,%eax
+    jne fail
+    mov %cs,%eax
+    cmp $0x33,%eax
+    jne fail
     mov $2,%eax
     lea null(%rip),%rdi
     xor %esi,%esi
