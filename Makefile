@@ -1,9 +1,9 @@
 CC := gcc
 CXX := g++
 LD := ld
-RUSTC ?= /workspace/.cargo/bin/rustc
-RUSTUP_HOME ?= /workspace/.rustup
-CARGO_HOME ?= /workspace/.cargo
+RUSTC ?= rustc
+RUSTUP_HOME ?= $(HOME)/.rustup
+CARGO_HOME ?= $(HOME)/.cargo
 PYTHON ?= python3
 GRUB_MKRESCUE ?= grub-mkrescue
 GRUB_FILE ?= grub-file

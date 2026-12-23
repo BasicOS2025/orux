@@ -211,6 +211,7 @@ struct vm {
     unsigned linux_thread_count, linux_current_thread;
     bool elf_child_process;
     uint64_t process_retired,elf_start_ticks;
+    unsigned elf_session_id,elf_process_group;
     bool data_limit_set;
     uint64_t data_soft_limit,data_hard_limit;
     uint64_t elf_phdr,elf_entry,elf_interp_base,elf_map_next,elf_map_limit;
@@ -6150,6 +6151,7 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
 #endif
     memset(task,0,sizeof(*task));
     task->pid=forked->pid;task->elf_start_ticks=forked->elf_start_ticks;task->pid_namespace=forked->pid_namespace;
+    task->elf_session_id=forked->elf_session_id;task->elf_process_group=forked->elf_process_group;
     task->pid_local=forked->pid_local;task->parent_pid=forked->parent_pid;
     task->parent_visible_pid=forked->parent_visible_pid;task->cpu.tid=guest_pid(task);
     strcopy(task->elf_cwd,guest_cwd_const(forked),sizeof(task->elf_cwd));
@@ -9346,6 +9348,13 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             r[AX]=0;
                         }
                     }
+                } else if(r[AX]==58&&vm->elf_space){
+                    /* Legacy vfork compatibility uses the isolated fork
+                       path, as allowed by the historical vfork contract.
+                       Detached QProcess children can then double-fork and
+                       exec without corrupting a suspended parent's stack.
+                       CLONE_VM|CLONE_VFORK retains its real shared path. */
+                    r[AX]=(uint64_t)(int64_t)elf_fork(vm,17,0,0);
                 } else if ((r[AX]==56||r[AX]==57)&&vm->elf_space) {
                     uint64_t flags=r[AX]==57?17:r[DI],stack=r[AX]==57?0:r[SI];
                     bool pidfd=(flags&0x1000)!=0;
@@ -11010,8 +11019,21 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             action==ORUX_SC_KILL_PROCESS||action==ORUX_SC_LOG)?0:(uint64_t)(int64_t)-95;}
                     }else r[AX]=(uint64_t)(int64_t)-22;
                 } else if (r[AX]==112) {
-                    /* Crashpad starts a detached helper after fork. */
-                    r[AX]=vm->pid;
+                    if(vm->elf_process_group==vm->pid)r[AX]=(uint64_t)(int64_t)-1;
+                    else {
+                        vm->elf_session_id=vm->pid;vm->elf_process_group=vm->pid;
+                        r[AX]=guest_pid(vm);
+                    }
+                } else if(r[AX]==111||r[AX]==121||r[AX]==124){
+                    bool zombie=false;
+                    const struct vm *target=r[AX]==111||!r[DI]?vm:elf_find_proc(vm,(unsigned)r[DI],&zombie);
+                    if(!target)r[AX]=(uint64_t)(int64_t)-3;
+                    else{
+                        unsigned id=r[AX]==124?target->elf_session_id:target->elf_process_group;
+                        if(id==vm->pid)id=guest_pid(vm);
+                        else if(vm->pid_namespace)id=0; /* no ancestor identifier leakage */
+                        r[AX]=id;
+                    }
                 } else if (r[AX]==131) {
                     uint64_t new_stack=r[DI],old_stack=r[SI];
                     const uint8_t *requested=new_stack?read_memory(vm,new_stack,24):NULL;
@@ -12380,6 +12402,7 @@ static void execute_source(const struct executable *source) {
     }
     struct vm vm={.pid=1,.elf_path=path,.cpu={.tid=1},.installer=same_library(file->name,"setup.exe")};
     elf_process_root=&vm;vm.elf_start_ticks=elf_proc_start_ticks();
+    vm.elf_session_id=vm.pid;vm.elf_process_group=vm.pid;
     if (source->arguments) strcopy(vm.elf_arguments,source->arguments,sizeof(vm.elf_arguments));
     put_pointer(vm.cpu.fx_legacy,0x037f,2);
     put_pointer(vm.cpu.fx_legacy+24,0x1f80,4);
