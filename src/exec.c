@@ -5340,14 +5340,14 @@ static uint8_t *arena_take_retired(int index){
     number(size>>20);print("\n");
     return base;
 }
-static void arena_reclaim_root_tail(void){
+static void arena_reclaim_root_tail(const struct vm *extra){
     struct vm *root=elf_process_root;
     if(!root||!root->elf_space)return;
     for(;;){
         uint8_t *tail=root->elf_space->storage+(root->elf_map_limit-root->base);
         int found=-1;
         for(unsigned i=0;i<sizeof(retired_arena)/sizeof(*retired_arena);i++)
-            if(retired_arena[i].base==tail&&!arena_range_pinned(&retired_arena[i],NULL)){found=(int)i;break;}
+            if(retired_arena[i].base==tail&&!arena_range_pinned(&retired_arena[i],extra)){found=(int)i;break;}
         if(found<0)return;
         size_t bytes=retired_arena[found].size;
         (void)arena_take_retired(found);
@@ -5477,11 +5477,16 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
             memset(task->elf_space->epoll,0,sizeof(task->elf_space->epoll));
             memset(task->elf_space->watches,0,sizeof(task->elf_space->watches));
             for (unsigned i=0;i<ELF_FD_SLOTS;i++) {
-                const struct elf_file *f=&forked->linux_files[i];
-                if (!f->open||f->descriptor_flags||!forked->elf_space->epoll[i]) continue;
+                /* Descriptor ownership was already transferred to task.
+                   Keep only watches of inherited open descriptors; a closed
+                   CLOEXEC entry must never attach to a reused descriptor. */
+                const struct elf_file *f=&task->linux_files[i];
+                if (!f->open||!forked->elf_space->epoll[i]) continue;
                 task->elf_space->epoll[i]=true;
                 memcpy(task->elf_space->watches[i],forked->elf_space->watches[i],
                        sizeof(task->elf_space->watches[i]));
+                for(unsigned fd=3;fd<ELF_FD_LIMIT;fd++)
+                    if(!task->linux_files[fd-3].open)task->elf_space->watches[i][fd].active=false;
             }
         }
         uint64_t *stack=(uint64_t *)(void *)(space->stack+ELF_STACK_BYTES-24576);
@@ -5718,22 +5723,42 @@ static int elf_fork(struct vm *parent,uint64_t flags,uint64_t child_tid_address,
     /* A synchronous pre-exec fork still requires a complete distinct copy.
        If root low RAM cannot hold it, use actual disjoint physical RAM from
        the same reference-checked retired pool or fresh high arena. */
-    uint8_t *scratch_storage=NULL;
-    size_t scratch_room=room;
+    uint8_t *scratch_storage=NULL,*scratch_private=NULL;
+    size_t scratch_room=room,scratch_private_room=0;
     if(!range(used,private_bytes,room)){
         if(used>SIZE_MAX-private_bytes||used+private_bytes>SIZE_MAX-(64u<<20)-4095u)return -12;
         size_t minimum=(used+private_bytes+(64u<<20)+4095u)&~(size_t)4095;
+        size_t low_need=(used+ELF_STACK_BYTES+(64u<<20)+4095u)&~(size_t)4095;
+        size_t private_need=private_bytes-ELF_STACK_BYTES;
         int retired=arena_find_retired(minimum,parent);
         if(retired>=0){scratch_room=retired_arena[retired].size;scratch_storage=arena_take_retired(retired);}
         else if(high_arena&&high_remaining>=minimum){
             scratch_room=minimum;high_remaining-=minimum;scratch_storage=high_arena+high_remaining;
+        }else if(high_arena&&private_need&&high_remaining>=low_need&&room>=private_need){
+            /* Low guest image/stack require one contiguous view, but each
+               private high guest backing already has a distinct pointer.
+               Copy them to a second real physical region instead of forcing
+               both into a single physical allocation. */
+            scratch_room=low_need;high_remaining-=low_need;scratch_storage=high_arena+high_remaining;
+            parent->elf_map_limit-=private_need;
+            scratch_private=space->storage+(parent->elf_map_limit-parent->base);
+            scratch_private_room=private_need;
+        }else if(high_arena&&private_need&&room>=low_need&&high_remaining>=private_need){
+            scratch_room=low_need;parent->elf_map_limit-=low_need;
+            scratch_storage=space->storage+(parent->elf_map_limit-parent->base);
+            high_remaining-=private_need;scratch_private=high_arena+high_remaining;
+            scratch_private_room=private_need;
         }else{
             print("ELF root fork scratch need MiB ");number(minimum>>20);
+            print(" low image MiB ");number(low_need>>20);
+            print(" private backing MiB ");number(private_need>>20);
             print(" low free MiB ");number(room>>20);
             print(" high free MiB ");number(high_remaining>>20);print("\n");
             return -12;
         }
-        print("ELF root fork disjoint scratch MiB ");number(scratch_room>>20);print("\n");
+        print("ELF root fork disjoint scratch MiB ");number(scratch_room>>20);
+        if(scratch_private){print(" + separate private MiB ");number(scratch_private_room>>20);}
+        print("\n");
     }
     child=*parent;
     child.elf_fs_sealed=guest_fs_sealed(parent);child.elf_shared_seal=NULL;child.elf_shared_cwd=NULL;
@@ -5750,12 +5775,12 @@ static int elf_fork(struct vm *parent,uint64_t flags,uint64_t child_tid_address,
     if (child_stack) child.cpu.r[SP]=child_stack;
     child.linux_clear_tid=(flags&clear_tid)?child_tid_address:0;
     child_space.storage=scratch_storage?scratch_storage:space->storage+used;
-    size_t capacity=scratch_room-private_bytes;
+    size_t capacity=scratch_room-(scratch_private?ELF_STACK_BYTES:private_bytes);
     child.elf_map_limit=child.base+capacity;
     child_space.stack=child_space.storage+capacity;
     memcpy(child_space.storage,space->storage,used);
     memcpy(child_space.stack,space->stack,ELF_STACK_BYTES);
-    uint8_t *private_storage=child_space.stack+ELF_STACK_BYTES;
+    uint8_t *private_storage=scratch_private?scratch_private:child_space.stack+ELF_STACK_BYTES;
     for (unsigned i=0;i<child_space.backing_count;++i) {
         struct elf_backing *span=&child_space.backing[i];
         if (span->shared) continue;
@@ -5766,7 +5791,12 @@ static int elf_fork(struct vm *parent,uint64_t flags,uint64_t child_tid_address,
     }
     if (flags&set_tid) {
         uint8_t *target=memory(&child,child_tid_address,4);
-        if (!target){if(scratch_storage)arena_retire(scratch_storage,scratch_room);return -14;}
+        if (!target){
+            if(scratch_storage)arena_retire(scratch_storage,scratch_room);
+            if(scratch_private)arena_retire(scratch_private,scratch_private_room);
+            arena_reclaim_root_tail(NULL);
+            return -14;
+        }
         put_u32(target,child.cpu.tid);
     }
     for (unsigned i=0;i<ELF_FD_SLOTS;++i)
@@ -5777,6 +5807,20 @@ static int elf_fork(struct vm *parent,uint64_t flags,uint64_t child_tid_address,
             ++elf_tmp_files[child.linux_files[i].temp_slot-1].refs;
     exec_pending=false;
     bool exited=interpret_loop(&child,child.cpu.r[SP]);
+    if(exited&&exec_pending&&scratch_storage){
+        /* exec arguments were copied into kernel storage before the old
+           image stopped. Its private pages are no longer live, but inherited
+           descriptors and global references may retain scratch backing.
+           Detach only the obsolete address ranges, keep seccomp/epoll
+           metadata, and let the reference-checked allocator decide reuse. */
+        child_space.storage=NULL;child_space.stack=NULL;child_space.backing_count=0;
+        arena_retire(scratch_storage,scratch_room);
+        if(scratch_private)arena_retire(scratch_private,scratch_private_room);
+        scratch_storage=NULL;scratch_room=0;scratch_private=NULL;scratch_private_room=0;
+        /* The not-yet-transferred exec descriptors are live even though
+           the old address space itself is gone. */
+        arena_reclaim_root_tail(&child);
+    }
     slot->active=exec_pending&&launch_renderer(parent,&child,slot);
     for (unsigned i=0;i<ELF_FD_SLOTS;++i)
         if (child.linux_files[i].open&&child.linux_files[i].temporary)
@@ -5789,6 +5833,8 @@ static int elf_fork(struct vm *parent,uint64_t flags,uint64_t child_tid_address,
     /* A descriptor or compositor reference can outlive the scratch child;
        the retired registry will pin such physical data until safe reuse. */
     if(scratch_storage)arena_retire(scratch_storage,scratch_room);
+    if(scratch_private)arena_retire(scratch_private,scratch_private_room);
+    if(scratch_storage||scratch_private)arena_reclaim_root_tail(NULL);
     if (!exited) {
         print("ELF child stopped at "); print_guest_address(child.instruction_start);
         print(" bp="); print_guest_address(child.cpu.r[BP]);
@@ -8159,7 +8205,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             arena_retire(found->arena_storage,found->arena_bytes);
                             found->arena_storage=NULL;found->arena_bytes=0;
                             found->pid=0;found->parent_pid=0;
-                            arena_reclaim_root_tail();
+                            arena_reclaim_root_tail(NULL);
                         }
                     }
                 } else if ((r[AX]==33||r[AX]==292)&&r[SI]<3&&elf_stdio(vm,r[DI])==4) {
