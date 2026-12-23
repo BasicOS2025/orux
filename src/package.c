@@ -85,7 +85,62 @@ static bool package_path(const char *name) {
     }
     return true;
 }
-static bool package_entries(const uint8_t *tar,size_t size,size_t *count,struct file *entries) {
+/* exFAT does not contain POSIX link records. For package-local links
+   to regular files, materialize the verified target bytes under the link
+   pathname. Reject traversal outside the supported guest filesystem. */
+static bool package_link_path(const char *name,const uint8_t *entry,char out[256]) {
+    const char *link=(const char *)entry+157;
+    if(entry[256]||!*link)return false;
+    size_t used=0;
+    if(entry[156]=='2'&&*link!='/'){
+        for(size_t i=0;name[i];i++)if(name[i]=='/')used=i+1;
+        if(used>=256)return false;
+        memcpy(out,name,used);
+    }else if(*link=='/')++link;
+    while(*link){
+        while(*link=='/')++link;
+        if(!*link)break;
+        const char *part=link;while(*link&&*link!='/')++link;
+        size_t n=(size_t)(link-part);
+        if(n==1&&part[0]=='.')continue;
+        if(n==2&&part[0]=='.'&&part[1]=='.'){
+            if(!used)return false;
+            if(out[used-1]=='/')--used;
+            while(used&&out[used-1]!='/')--used;
+            continue;
+        }
+        if(used&&out[used-1]!='/'){if(used>=255)return false;out[used++]='/';}
+        if(n>255-used)return false;
+        memcpy(out+used,part,n);used+=n;
+    }
+    if(!used)return false;
+    out[used]=0;
+    return package_path(out);
+}
+static const uint8_t *package_find_target(const uint8_t *tar,size_t size,const char *name,
+                                          size_t *length,unsigned depth) {
+    if(depth==8)return NULL;
+    for(size_t pos=0;size-pos>=512;){
+        const uint8_t *entry=tar+pos;
+        size_t bytes;
+        if(!entry[0]||entry[99]||!parse_size(entry+124,12,8,&bytes)||bytes>size-pos-512)return NULL;
+        const char *path=(const char *)entry;
+        if(starts(path,"./"))path+=2;
+        if(!entry[345]&&eq(path,name)){
+            if(!entry[156]||entry[156]=='0'){*length=bytes;return entry+512;}
+            if(entry[156]=='1'||entry[156]=='2'){
+                char target[256];
+                if(package_link_path(path,entry,target))return package_find_target(tar,size,target,length,depth+1);
+            }
+            return NULL;
+        }
+        size_t pad=(-bytes)&511;
+        if(pad>size-pos-512-bytes)return NULL;
+        pos+=512+bytes+pad;
+    }
+    return NULL;
+}
+static bool package_entries(const uint8_t *tar,size_t size,size_t *count,struct file *entries,size_t *unresolved) {
     for (size_t pos=0;size-pos>=512;) {
         const uint8_t *entry=tar+pos;
         if (!entry[0]) return true;
@@ -93,17 +148,27 @@ static bool package_entries(const uint8_t *tar,size_t size,size_t *count,struct 
         if (entry[99]||!parse_size(entry+124,12,8,&length)||length>size-pos-512) return false;
         const char *name=(const char *)entry;
         if (starts(name,"./")) name+=2;
-        if((entry[156]=='0'||!entry[156])&&(starts(name,"usr/")||starts(name,"opt/")||
+        bool regular=entry[156]=='0'||!entry[156],link=entry[156]=='1'||entry[156]=='2';
+        if((regular||link)&&(starts(name,"usr/")||starts(name,"opt/")||
             starts(name,"etc/")||starts(name,"lib/")||starts(name,"lib64/")||
             starts(name,"bin/")||starts(name,"sbin/"))) {
             /* Do not silently truncate ustar prefix or GNU long paths. */
             if(entry[345]||!package_path(name))return false;
-            if (entries) {
-                if (installed_find(name)) return false;
-                for (size_t j=0;j<*count;++j) if (eq(entries[j].name,name)) return false;
-                entries[*count]=(struct file){name,entry+512,length};
+            size_t file_size=length;const uint8_t *file_data=entry+512;
+            if(link){
+                char target[256];
+                file_data=package_link_path(name,entry,target)?
+                    package_find_target(tar,size,target,&file_size,0):NULL;
+                if(!file_data)(*unresolved)++;
             }
-            ++*count;
+            if(file_data){
+                if (entries) {
+                    if (installed_find(name)) return false;
+                    for (size_t j=0;j<*count;++j) if (eq(entries[j].name,name)) return false;
+                    entries[*count]=(struct file){name,file_data,file_size};
+                }
+                ++*count;
+            }
         }
         size_t pad=(-length)&511;
         if (pad>size-pos-512-length) return false;
@@ -145,8 +210,8 @@ static bool load_package(const struct file *deb,bool report) {
         length=unxz(data,length,scratch,room);
         tar=scratch;
     }
-    size_t count=0;
-    if (!length||length>room||!package_entries(tar,length,&count,NULL)) return false;
+    size_t count=0,unresolved=0;
+    if (!length||length>room||!package_entries(tar,length,&count,NULL,&unresolved)) return false;
     if (!count) {
         if (report) print(tr("Arşiv okundu. Debian sistem dizinleri altında kurulabilir normal dosya yok.\n",
                              "Archive read. No installable regular files under supported Debian system directories.\n"));
@@ -160,8 +225,12 @@ static bool load_package(const struct file *deb,bool report) {
     struct package_files *p=(void *)(base+start);
     uint8_t *stored=(uint8_t *)(p->entries+count);
     memmove(stored,tar,length);
-    count=0;
-    if (!package_entries(stored,length,&count,p->entries)) return false;
+    count=0;unresolved=0;
+    if (!package_entries(stored,length,&count,p->entries,&unresolved)) return false;
+    if(report&&unresolved){
+        print(tr("Paket dışı veya desteklenmeyen bağlantı sayısı: ","External or unsupported package links: "));
+        number(unresolved);print("\n");
+    }
     if (report) for (size_t i=0;i<count;++i) {
         const struct file *entry=&p->entries[i];
         if(!disk_install_opt(entry)) {

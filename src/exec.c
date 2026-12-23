@@ -5899,6 +5899,7 @@ static uint8_t *elf_share_map(unsigned slot,uint8_t *prefix,size_t shared,uint8_
 static void elf_share_unmap(unsigned slot){(void)slot;}
 #endif
 static bool exec_pending,renderer_yield;
+static struct render_slot *scheduled_exec_slot;
 static bool exec_same_image;
 static char exec_target[GUEST_PATH_MAX];
 static struct exfat_node exec_target_node;
@@ -6160,6 +6161,33 @@ static void renderer_step(struct render_slot *slot) {
     bool ok=interpret_loop(task,slot->stack);
     arena=saved; arena_size=size; arena_capacity=capacity;
     if (renderer_yield) return;
+    if(scheduled_exec_slot==slot){
+        /* An already scheduled fork child may replace its own executable.
+           Keep the old mappings alive until the new load succeeds, and
+           restore the old process if allocation or executable loading fails.
+           Shared immutable Chrome aliases are still handled by the existing
+           synchronous exec path, not overwritten here. */
+        static struct vm previous_task;
+        static struct elf_address_space previous_space;
+        uint8_t *old_arena=slot->arena_storage;
+        size_t old_bytes=slot->arena_bytes;
+        uint64_t old_stack=slot->stack;
+        char old_path[GUEST_PATH_MAX];strcopy(old_path,slot->exec_path,sizeof(old_path));
+        previous_task=*task;previous_space=*space;previous_task.elf_space=&previous_space;
+        scheduled_exec_slot=NULL;exec_pending=false;
+        bool loaded=launch_renderer(elf_process_root,&previous_task,slot);
+        if(loaded){
+            for(unsigned i=0;i<ELF_FD_SLOTS;i++)drop_file(&previous_task.linux_files[i]);
+            arena_retire(old_arena,old_bytes);
+            arena_reclaim_root_tail(NULL);
+        }else{
+            *space=previous_space;*task=previous_task;task->elf_space=space;
+            strcopy(slot->exec_path,old_path,sizeof(slot->exec_path));
+            slot->arena_storage=old_arena;slot->arena_bytes=old_bytes;slot->stack=old_stack;
+            task->cpu.r[AX]=(uint64_t)(int64_t)-12;
+        }
+        return;
+    }
     print("ELF child ");number(task->pid);print(" free KiB ");number((task->elf_map_limit-task->elf_map_next)>>10);print("\n");
     print("ELF renderer ended at ");print_guest_address(task->instruction_start);
     const uint8_t *op=read_memory(task,task->instruction_start,8);
@@ -6636,6 +6664,7 @@ static int elf_fork(struct vm *parent,uint64_t flags,uint64_t child_tid_address,
         arena_reclaim_root_tail(&child);
     }
     slot->active=exec_pending&&launch_renderer(parent,&child,slot);
+    exec_pending=false;
     if(!slot->active)tmp_unlock_owner(child.pid,0);
     for (unsigned i=0;i<ELF_FD_SLOTS;++i)
         if (child.linux_files[i].open&&child.linux_files[i].temporary){
@@ -10647,6 +10676,48 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         memcpy(name+325,"localdomain",12);
                         r[AX]=0;
                     }
+                } else if (r[AX]==27&&vm->elf_space) {
+                    /* mincore reports the interpreter's actual physical
+                       backing. The eager low image/heap/stack are resident;
+                       high virtual reservations without backing are not. */
+                    uint64_t start=r[DI],length=r[SI];
+                    if((start&4095)||length>UINT64_MAX-4095||
+                       start>UINT64_MAX-((length+4095)&~UINT64_C(4095)))
+                        r[AX]=(uint64_t)(int64_t)-22;
+                    else if(!length)r[AX]=0;
+                    else{
+                        uint64_t size=(length+4095)&~UINT64_C(4095);
+                        uint64_t end=start+size,cursor=start;
+                        uint64_t stack_end=vm->base+vm->elf_space->size,stack_begin=stack_end-ELF_STACK_BYTES;
+                        uint8_t *vec=size/4096<=SIZE_MAX?memory(vm,r[DX],(size_t)(size/4096)):NULL;
+                        if(!vec)r[AX]=(uint64_t)(int64_t)-14;
+                        else{
+                            while(cursor<end){
+                                uint64_t next=cursor;bool resident=false;
+                                if(cursor>=vm->base&&cursor<vm->elf_map_next){
+                                    next=vm->elf_map_next;resident=true;
+                                }else if(cursor>=stack_begin&&cursor<stack_end){
+                                    next=stack_end;resident=true;
+                                }else if(cursor>=UINT64_C(1)<<32){
+                                    for(unsigned i=0;i<vm->elf_space->reservation_count;i++){
+                                        const struct orux_va_range *res=&vm->elf_space->reservations[i];
+                                        if(cursor>=res->start&&cursor<res->end){next=res->end;break;}
+                                    }
+                                    if(next!=cursor)for(unsigned i=0;i<vm->elf_space->backing_count;i++){
+                                        const struct elf_backing *span=&vm->elf_space->backing[i];
+                                        if(cursor>=span->start&&cursor<span->end){next=span->end;resident=span->bytes!=NULL;break;}
+                                        if(span->start>cursor&&span->start<next)next=span->start;
+                                    }
+                                }
+                                if(next==cursor)break;
+                                if(next>end)next=end;
+                                uint64_t pages=(next-cursor+4095)/4096;
+                                memset(vec+(size_t)((cursor-start)/4096),resident?1:0,(size_t)pages);
+                                cursor=next;
+                            }
+                            r[AX]=cursor==end?0:(uint64_t)(int64_t)-12;
+                        }
+                    }
                 } else if (r[AX]==28) {
                     unsigned advice=(uint32_t)r[DX];
                     if ((r[DI]&4095)||r[SI]>UINT64_MAX-4095) r[AX]=(uint64_t)(int64_t)-22;
@@ -10861,8 +10932,9 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     else r[AX]=0; /* Signals are not delivered by the single-process runner. */
                 } else if (r[AX]==59&&vm->elf_child_process) {
                     const char *path=win_string(vm,r[DI],4096);
-                    if (path&&vm->pid>=2&&vm->pid-2<RENDER_SLOTS&&
-                        vm!=&render_slots[vm->pid-2].task) {
+                    if (path&&vm->pid>=2&&vm->pid-2<RENDER_SLOTS) {
+                        bool scheduled=vm==&render_slots[vm->pid-2].task;
+                        if(scheduled&&vm->elf_space->shared_size){r[AX]=(uint64_t)(int64_t)-38;continue;}
                         const char *target=eq(path,"/proc/self/exe")?vm->elf_path:path;
                         if(!target||target[0]!='/'||strlen(target)>=sizeof(exec_target)){
                             r[AX]=(uint64_t)(int64_t)-2;
@@ -10882,6 +10954,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             if(capture_exec(vm,r[SI],r[DX])){
                                 strcopy(exec_target,target,sizeof(exec_target));
                                 exec_pending=true;
+                                if(scheduled)scheduled_exec_slot=&render_slots[vm->pid-2];
                                 return true;
                             }
                             r[AX]=(uint64_t)(int64_t)-7;
@@ -12064,7 +12137,7 @@ static void execute_source(const struct executable *source) {
     active_wayland_socket=0;wayland_request_trace=0;wayland_prepare_keymap();
     next_namespace_id=1;pidns_count=0;
     for(unsigned i=0;i<RENDER_SLOTS;i++)elf_share_unmap(i);
-    running_elf=source; high_remaining=high_capacity; next_guest_tid=1024; memset(render_slots,0,sizeof(render_slots));memset(retired_arena,0,sizeof(retired_arena));
+    running_elf=source; scheduled_exec_slot=NULL;exec_pending=false; high_remaining=high_capacity; next_guest_tid=1024; memset(render_slots,0,sizeof(render_slots));memset(retired_arena,0,sizeof(retired_arena));
     static_memfd_count=0;
     memset(elf_sockets,0,sizeof(elf_sockets));
     memset(wayland_connections,0,sizeof(wayland_connections));
