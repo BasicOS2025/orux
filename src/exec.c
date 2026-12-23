@@ -203,6 +203,8 @@ struct vm {
     unsigned linux_thread_count, linux_current_thread;
     bool elf_child_process;
     uint64_t process_retired;
+    bool data_limit_set;
+    uint64_t data_soft_limit,data_hard_limit;
     uint64_t elf_phdr,elf_entry,elf_interp_base,elf_map_next,elf_map_limit;
     struct elf_file linux_files[ELF_FD_SLOTS];
     unsigned elf_phnum,elf_phsize;
@@ -258,6 +260,11 @@ static bool elf_path_syscall(uint64_t nr){
     }
 }
 static uint32_t next_namespace_id=1;
+/* Process IDs are assigned from bounded renderer slots. Thread IDs occupy
+   a distinct monotonically increasing range for this root execution,
+   including nested namespaces, so a stopped thread cannot alias PID 1 or
+   another live process/thread. */
+static uint32_t next_guest_tid=1024;
 /* PID namespaces have real ancestry. The global task ID is the assigned
    local ID in an ancestor namespace; the namespace init itself is PID 1. */
 static struct {uint32_t id,parent;} pidns_records[256];
@@ -766,6 +773,24 @@ static int elf_discard_high(struct vm *vm,uint64_t start,uint64_t length) {
     return 0;
 }
 
+/* Low anonymous/file mappings are retained by this bounded runner, so
+   count all committed low bytes conservatively plus actual private high
+   backing. Sparse PROT_NONE reservations and shared mappings don't consume
+   additional private data. Lowering a limit below current usage is allowed;
+   subsequent growth is denied. */
+static bool elf_data_growth_allowed(const struct vm *vm,uint64_t extra){
+    if(!extra||!vm->data_limit_set||vm->data_soft_limit==UINT64_MAX)return true;
+    uint64_t used=vm->elf_map_next-vm->base;
+    for(unsigned i=0;i<vm->elf_space->backing_count;i++){
+        const struct elf_backing *b=&vm->elf_space->backing[i];
+        if(!b->shared){
+            uint64_t n=b->end-b->start;
+            if(n>UINT64_MAX-used)return false;
+            used+=n;
+        }
+    }
+    return used<=vm->data_soft_limit&&extra<=vm->data_soft_limit-used;
+}
 static int elf_protect_high(struct vm *vm,uint64_t start,uint64_t length,uint64_t protection) {
     if ((start&4095)||length>UINT64_MAX-4095||(protection&~UINT64_C(7))) return -22;
     if (protection&4) return -95;
@@ -816,7 +841,7 @@ static int elf_protect_high(struct vm *vm,uint64_t start,uint64_t length,uint64_
             }
             cursor=next;
         }
-        if (!pass&&(needed>vm->elf_map_limit-vm->elf_map_next||
+        if (!pass&&(needed>vm->elf_map_limit-vm->elf_map_next||!elf_data_growth_allowed(vm,needed)||
             gaps>sizeof(vm->elf_space->backing)/sizeof(*vm->elf_space->backing)-vm->elf_space->backing_count)) return -12;
     }
     return 0;
@@ -1148,7 +1173,8 @@ static uint64_t elf_clone_thread(struct vm *vm,uint64_t flags,uint64_t stack,
     uint8_t *child=(flags&UINT64_C(0x1000000))?memory(vm,child_address,4):NULL;
     if (((flags&UINT64_C(0x100000))&&!parent)||
         ((flags&UINT64_C(0x1000000))&&!child)) return (uint64_t)(int64_t)-14;
-    uint32_t tid=++vm->linux_thread_serial+1;
+    if(next_guest_tid==UINT32_MAX)return (uint64_t)(int64_t)-11;
+    uint32_t tid=++next_guest_tid;
     if (parent) put_u32(parent,tid);
     if (child) put_u32(child,tid);
     struct linux_thread_state *current=&vm->elf_space->threads[vm->linux_current_thread];
@@ -5306,6 +5332,9 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
         initialize_vm(task);
         if (task->elf_space&&forked->elf_space) {
             task->elf_no_new_privs=forked->elf_no_new_privs;
+            task->data_limit_set=forked->data_limit_set;
+            task->data_soft_limit=forked->data_soft_limit;
+            task->data_hard_limit=forked->data_hard_limit;
             task->userns=forked->userns;
             task->elf_space->seccomp=forked->elf_space->seccomp;
             memset(task->elf_space->epoll,0,sizeof(task->elf_space->epoll));
@@ -5661,8 +5690,19 @@ static bool sealed_proc_audit(struct vm *vm,uint64_t *r){
        (r[DX]&~UINT64_C(0x98000))==0&&(r[DX]&0x10000))return true;
     /* A retained proc-root descriptor can also query the caller's actual
        thread-count metadata, without opening a directory or any file. */
-    if((r[AX]==262||r[AX]==332)&&kind==PROC_DIR_ROOT&&
-       (eq(path,"self/task")||eq(path,"self/task/")))return true;
+    if((r[AX]==262||r[AX]==332)&&kind==PROC_DIR_ROOT){
+        if(eq(path,"self/task")||eq(path,"self/task/"))return true;
+        /* Permit only metadata of an explicitly numbered own thread; absent
+           threads return genuine ENOENT from the virtual process directory. */
+        if(starts(path,"self/task/")){
+            const char *q=path+10;uint32_t tid=0;unsigned digits=0;
+            while(*q>='0'&&*q<='9'){
+                unsigned n=(unsigned)(*q++-'0');if(tid>(UINT32_MAX-n)/10u)return false;
+                tid=tid*10u+n;++digits;
+            }
+            if(digits&&tid&&(!*q||(*q=='/'&&!q[1])))return true;
+        }
+    }
     unsigned descriptor;
     return (r[AX]==262||r[AX]==332)&&kind==PROC_DIR_FD&&parse_fd_digits(path,&descriptor);
 }
@@ -7783,8 +7823,23 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     if (r[AX]==60&&vm->linux_thread_count>1&&vm->linux_current_thread!=0) {
                         elf_thread_exit(vm);
                         if (!elf_thread_schedule(vm)) {
-                            print("ELF: no runnable thread after exit\n");
-                            return false;
+                            /* The exiting worker is not runnable, but the
+                               process may still have an actual timed waiter.
+                               Resume its saved state parked, not a fake exit
+                               or early successful wake. */
+                            unsigned next=vm->linux_thread_count;
+                            for(unsigned i=0;i<vm->linux_thread_count;i++){
+                                const struct linux_thread_state *t=&vm->elf_space->threads[i];
+                                if(t->active&&t->waiting&&t->wake_ns&&
+                                   (next==vm->linux_thread_count||t->wake_ns<vm->elf_space->threads[next].wake_ns))next=i;
+                            }
+                            if(next==vm->linux_thread_count){
+                                print("ELF: no runnable or timed waiting thread after exit\n");
+                                return false;
+                            }
+                            vm->linux_current_thread=next;
+                            vm->cpu=vm->elf_space->threads[next].cpu;
+                            vm->linux_fs_base=vm->elf_space->threads[next].fs_base;
                         }
                         continue;
                     } else {
@@ -8831,26 +8886,34 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         put_pointer(out+72,bytes,8);
                         r[AX]=0;
                     }
-                } else if (r[AX]==302||r[AX]==97) {
-                    bool prlimit=r[AX]==302;
+                } else if (r[AX]==302||r[AX]==97||r[AX]==160) {
+                    bool prlimit=r[AX]==302,setlimit=r[AX]==160;
                     unsigned resource=prlimit?r[SI]:r[DI];
-                    uint64_t address=prlimit?r[10]:r[SI];
+                    uint64_t address=prlimit?r[10]:setlimit?0:r[SI];
+                    uint64_t input=prlimit?r[DX]:setlimit?r[SI]:0;
                     uint8_t *out=address?memory(vm,address,16):NULL;
-                    if (prlimit&&r[DI]&&r[DI]!=vm->pid) r[AX]=(uint64_t)(int64_t)-3;
-                    else if (resource>=16) r[AX]=(uint64_t)(int64_t)-22;
-                    else if (prlimit&&r[DX]) r[AX]=(uint64_t)(int64_t)-1;
-                    else if (!out&&(address||!prlimit)) r[AX]=(uint64_t)(int64_t)-14;
+                    const uint8_t *in=input?read_memory(vm,input,16):NULL;
+                    if (prlimit&&r[DI]&&r[DI]!=guest_pid(vm))r[AX]=(uint64_t)(int64_t)-3;
+                    else if(resource>=16)r[AX]=(uint64_t)(int64_t)-22;
+                    else if((input&&!in)||(address&&!out)||(!prlimit&&!setlimit&&!out)||(setlimit&&!in))
+                        r[AX]=(uint64_t)(int64_t)-14;
                     else {
-                        uint64_t limit=UINT64_MAX;
-                        if (resource==3) limit=vm->elf_space?ELF_STACK_BYTES:STACK_BYTES;
-                        if (resource==4) limit=0;
-                        if (resource==6) limit=ELF_THREADS;
-                        if (resource==7) limit=3+sizeof(vm->linux_files)/sizeof(vm->linux_files[0]);
-                        if (out) {
-                            put_pointer(out,limit,8);
-                            put_pointer(out+8,limit,8);
-                        }
-                        r[AX]=0;
+                        uint64_t soft=UINT64_MAX,hard=UINT64_MAX;
+                        if(resource==2&&vm->data_limit_set){soft=vm->data_soft_limit;hard=vm->data_hard_limit;}
+                        else if(resource==3)soft=hard=vm->elf_space?ELF_STACK_BYTES:STACK_BYTES;
+                        else if(resource==4)soft=hard=0;
+                        else if(resource==6)soft=hard=ELF_THREADS;
+                        else if(resource==7)soft=hard=3+sizeof(vm->linux_files)/sizeof(vm->linux_files[0]);
+                        if(input){
+                            uint64_t next_soft=read_pointer(in,8),next_hard=read_pointer(in+8,8);
+                            if(next_soft>next_hard)r[AX]=(uint64_t)(int64_t)-22;
+                            else if(resource!=2||next_hard>hard)r[AX]=(uint64_t)(int64_t)-1;
+                            else{
+                                vm->data_limit_set=true;vm->data_soft_limit=next_soft;vm->data_hard_limit=next_hard;
+                                r[AX]=0;
+                            }
+                        } else r[AX]=0;
+                        if(!r[AX]&&out){put_pointer(out,soft,8);put_pointer(out+8,hard,8);}
                     }
                 } else if (r[AX]==201) {
                     uint64_t seconds;
@@ -9618,7 +9681,8 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         r[AX]=elf_reserve(vm,requested,size);
                     } else if ((executable&&vm->code_count==sizeof(vm->code)/sizeof(*vm->code))||
                         !size||(start&4095)||start<vm->base||start>vm->elf_map_limit||
-                        size>vm->elf_map_limit-start||(!anonymous&&
+                        size>vm->elf_map_limit-start||
+                        !elf_data_growth_allowed(vm,start+size>vm->elf_map_next?start+size-vm->elf_map_next:0)||(!anonymous&&
                         (fd<3||fd>=ELF_FD_LIMIT||!vm->linux_files[fd-3].open||vm->linux_files[fd-3].socket||vm->linux_files[fd-3].stdio||(offset&4095))))
                         r[AX]=(uint64_t)(int64_t)-12;
                     else {
@@ -9645,7 +9709,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             }
                             if (fixed) for (uint64_t i=(start-vm->base)>>12;i<(start+size-vm->base)>>12;i++)
                                 vm->elf_space->write_blocked[i>>3]&=~(1u<<(i&7));
-                            if (!fixed) vm->elf_map_next=start+size;
+                            if (!fixed||(vm->data_limit_set&&start+size>vm->elf_map_next)) vm->elf_map_next=start+size;
                             r[AX]=start;
                         }
                     }
@@ -10531,7 +10595,7 @@ static void execute_source(const struct executable *source) {
     ui_guest_reset();
     active_wayland_socket=0;wayland_prepare_keymap();
     next_namespace_id=1;pidns_count=0;
-    running_elf=source; high_remaining=high_capacity; memset(render_slots,0,sizeof(render_slots));memset(retired_high,0,sizeof(retired_high));
+    running_elf=source; high_remaining=high_capacity; next_guest_tid=1024; memset(render_slots,0,sizeof(render_slots));memset(retired_high,0,sizeof(retired_high));
     static_memfd_count=0;
     memset(elf_sockets,0,sizeof(elf_sockets));
     memset(wayland_connections,0,sizeof(wayland_connections));
