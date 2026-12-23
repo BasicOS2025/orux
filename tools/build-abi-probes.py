@@ -27,6 +27,11 @@ def main():
         if out.is_symlink():
             raise SystemExit("Unsafe probe destination: " + str(out))
         subprocess.run([args.cc, "-nostdlib", "-static", "-no-pie", str(source), "-o", str(out)], check=True)
+        # Pad the dedicated pressure probe to exercise the real large-app
+        # loader budget without changing its ELF loadable segments.
+        if source.name == "nested-cow-probe.S":
+            with out.open("ab") as executable:
+                executable.truncate(128 << 20)
     for source in sorted(tools.glob("apt-*-probe.c")):
         out = apps / (source.stem + ".elf")
         if out.is_symlink():

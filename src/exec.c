@@ -622,6 +622,7 @@ static struct elf_tmp_file elf_tmp_files[ELF_TMP_FILES];
 static uint32_t tmp_inode_serial;
 static uint8_t *memory_access(struct vm *,uint64_t,size_t,bool,size_t *);
 static bool scratch_cow_prepare(struct vm *,size_t,size_t);
+static bool nested_cow_prepare(struct vm *,size_t,size_t);
 static void put_pointer(uint8_t *,uint64_t,unsigned);
 static void put_u32(uint8_t *,uint32_t);
 enum { TMP_LOCK_COUNT=512 };
@@ -1221,7 +1222,8 @@ static uint8_t *memory_access(struct vm *vm,uint64_t addr,size_t length,bool wri
             left=(size_t)(vm->elf_map_limit-addr);
         }
         if (length>left) return NULL;
-        if(write&&length&&!scratch_cow_prepare(vm,offset,length))return NULL;
+        if(write&&length&&(!scratch_cow_prepare(vm,offset,length)||
+                           !nested_cow_prepare(vm,offset,length)))return NULL;
         if (available) *available=left;
         return storage+offset;
     }
@@ -5834,7 +5836,28 @@ static void arena_retire_exited(void){
         }
     }
 }
+/* Adjacent, unpinned retired allocations represent one reusable physical
+   extent. Coalesce only after checking every live address/descriptor owner. */
+static void arena_coalesce_retired(const struct vm *extra){
+    const unsigned count=sizeof(retired_arena)/sizeof(*retired_arena);
+    for(unsigned i=0;i<count;i++){
+        if(!retired_arena[i].base||arena_range_pinned(&retired_arena[i],extra))continue;
+        bool changed;
+        do{
+            changed=false;
+            for(unsigned j=0;j<count;j++){
+                if(i==j||!retired_arena[j].base||arena_range_pinned(&retired_arena[j],extra))continue;
+                struct retired_arena_range *a=&retired_arena[i],*b=&retired_arena[j];
+                if(a->base+a->size!=b->base&&b->base+b->size!=a->base)continue;
+                if(b->size>SIZE_MAX-a->size)continue;
+                if(b->base<a->base)a->base=b->base;
+                a->size+=b->size;*b=(struct retired_arena_range){0};changed=true;
+            }
+        }while(changed);
+    }
+}
 static int arena_find_retired(size_t need,const struct vm *extra){
+    arena_coalesce_retired(extra);
     int best=-1;
     for(unsigned i=0;i<sizeof(retired_arena)/sizeof(*retired_arena);i++)
         if(retired_arena[i].base&&retired_arena[i].size>=need&&
@@ -5866,6 +5889,20 @@ static uint8_t *arena_take_retired(int index){
 static void arena_reclaim_root_tail(const struct vm *extra){
     struct vm *root=elf_process_root;
     if(!root||!root->elf_space)return;
+    arena_coalesce_retired(extra);
+    /* The high arena grows downward. Return an adjacent retired extent to
+       its unallocated prefix, without changing any live physical mapping. */
+    if(high_arena)for(;;){
+        int found=-1;
+        for(unsigned i=0;i<sizeof(retired_arena)/sizeof(*retired_arena);i++){
+            const struct retired_arena_range *r=&retired_arena[i];
+            if(r->base==high_arena+high_remaining&&r->size<=high_capacity-high_remaining&&
+               !arena_range_pinned(r,extra)){found=(int)i;break;}
+        }
+        if(found<0)break;
+        size_t bytes=retired_arena[found].size;
+        (void)arena_take_retired(found);high_remaining+=bytes;
+    }
     for(;;){
         uint8_t *tail=root->elf_space->storage+(root->elf_map_limit-root->base);
         int found=-1;
@@ -5989,43 +6026,93 @@ static bool scratch_alias_release(const struct vm *extra){(void)extra;return tru
 #endif
 static const struct executable *running_elf;
 #ifdef __x86_64__
-/* One 1GiB supervisor-only alias window per scheduled ELF slot. Each
+/* Two 1GiB supervisor-only alias windows per scheduled ELF slot. Each
  * mapping is a real physical readonly prefix plus private tail, not
  * fabricated capacity. Physical backing pointers stay outside the view. */
 #define ELF_SHARE_PDPT 320u
 #define ELF_SHARE_BASE (UINT64_C(320)<<30)
-static uint64_t elf_share_pd[RENDER_SLOTS][512] __attribute__((aligned(4096)));
-static uint64_t elf_share_pt[RENDER_SLOTS][512][512] __attribute__((aligned(4096)));
+#define ELF_SHARE_BYTES (UINT64_C(2)<<30)
+static uint64_t elf_share_pd[RENDER_SLOTS][2][512] __attribute__((aligned(4096)));
+static uint64_t elf_share_pt[RENDER_SLOTS][1024][512] __attribute__((aligned(4096)));
 static bool elf_share_active[RENDER_SLOTS];
+/* One bounded pressure-fork snapshot at a time; every modified private
+   page is copied before either the parent or child may write it. The
+   parent stays schedulable and the child's borrowed origin remains pinned. */
+#define NESTED_COW_POOL (64u<<20)
+static struct {
+    bool active,suspended;
+    unsigned slot;
+    uint8_t *origin,*pool;
+    size_t borrowed,mapped,used;
+    uint32_t page[NESTED_COW_POOL/4096u];
+} nested_cow;
+static void nested_cow_clear(unsigned slot){
+    if(!nested_cow.active||nested_cow.slot!=slot)return;
+    print("ELF nested COW private pages ");number(nested_cow.used>>12);print("\n");
+    nested_cow.active=nested_cow.suspended=false;nested_cow.used=0;
+}
+static void nested_cow_restore(void){
+    if(!nested_cow.active)return;
+    for(size_t i=0;i<nested_cow.used/4096u;i++){
+        size_t page=nested_cow.page[i];
+        elf_share_pt[nested_cow.slot][page>>9][page&511]=(uintptr_t)(nested_cow.pool+i*4096u)|3u;
+    }
+    nested_cow.suspended=false;scratch_alias_flush();
+}
+static bool nested_cow_prepare(struct vm *vm,size_t offset,size_t length){
+    if(!nested_cow.active||nested_cow.suspended||!vm->elf_space||!length||offset>=nested_cow.borrowed)return true;
+    uint8_t *view=(uint8_t *)(uintptr_t)(ELF_SHARE_BASE+((uint64_t)nested_cow.slot<<31));
+    if(vm->elf_space->storage!=nested_cow.origin&&vm->elf_space->storage!=view)return true;
+    if(!elf_share_active[nested_cow.slot])return false;
+    size_t end=length>nested_cow.borrowed-offset?nested_cow.borrowed:offset+length;
+    size_t first=offset>>12,last=(end-1)>>12,count=0;
+    for(size_t i=first;i<=last;i++)if(!(elf_share_pt[nested_cow.slot][i>>9][i&511]&2u))++count;
+    if(count>(NESTED_COW_POOL-nested_cow.used)/4096u)return false;
+    for(size_t i=first;i<=last;i++){
+        uint64_t *pte=&elf_share_pt[nested_cow.slot][i>>9][i&511];
+        if(*pte&2u)continue;
+        uint8_t *physical=nested_cow.pool+nested_cow.used;
+        memcpy(physical,nested_cow.origin+(i<<12),4096);
+        nested_cow.page[nested_cow.used>>12]=(uint32_t)i;nested_cow.used+=4096;
+        *pte=(uintptr_t)physical|3u;
+        uintptr_t address=(uintptr_t)view+(i<<12);
+        __asm__ volatile("invlpg (%0)"::"r"(address):"memory");
+    }
+    return true;
+}
 static void elf_share_unmap(unsigned slot){
     if(slot>=RENDER_SLOTS||!elf_share_active[slot])return;
-    scratch_alias_pdpt()[ELF_SHARE_PDPT+slot]=0;
+    scratch_alias_pdpt()[ELF_SHARE_PDPT+slot*2]=0;
+    scratch_alias_pdpt()[ELF_SHARE_PDPT+slot*2+1]=0;
     elf_share_active[slot]=false;scratch_alias_flush();
 }
 static uint8_t *elf_share_map(unsigned slot,uint8_t *prefix,size_t shared,uint8_t *tail,size_t private_size){
     if(slot>=RENDER_SLOTS||elf_share_active[slot]||!prefix||!tail||!shared||!private_size||
        ((uintptr_t)prefix|(uintptr_t)tail|shared|private_size)&4095u||
-       shared>(1u<<30)||private_size>(1u<<30)-shared)return NULL;
+       shared>ELF_SHARE_BYTES||private_size>ELF_SHARE_BYTES-shared)return NULL;
     uint64_t *pdpt=scratch_alias_pdpt();
-    if(pdpt[ELF_SHARE_PDPT+slot])return NULL;
+    if(pdpt[ELF_SHARE_PDPT+slot*2]||pdpt[ELF_SHARE_PDPT+slot*2+1])return NULL;
     size_t total=shared+private_size,pages=total>>12;
     unsigned tables=(unsigned)((pages+511)/512);
     for(unsigned i=0;i<tables;i++){
         memset(elf_share_pt[slot][i],0,sizeof(elf_share_pt[slot][i]));
-        elf_share_pd[slot][i]=(uint64_t)(uintptr_t)elf_share_pt[slot][i]|3u;
+        elf_share_pd[slot][i>>9][i&511]=(uint64_t)(uintptr_t)elf_share_pt[slot][i]|3u;
     }
-    for(unsigned i=tables;i<512;i++)elf_share_pd[slot][i]=0;
+    for(unsigned i=tables;i<1024;i++)elf_share_pd[slot][i>>9][i&511]=0;
     for(size_t page=0;page<pages;page++){
         size_t off=page<<12;
         uint8_t *physical=off<shared?prefix+off:tail+off-shared;
         elf_share_pt[slot][page>>9][page&511]=(uint64_t)(uintptr_t)physical|(off<shared?1u:3u);
     }
-    pdpt[ELF_SHARE_PDPT+slot]=(uint64_t)(uintptr_t)elf_share_pd[slot]|3u;
+    pdpt[ELF_SHARE_PDPT+slot*2]=(uint64_t)(uintptr_t)elf_share_pd[slot][0]|3u;
+    if(tables>512)pdpt[ELF_SHARE_PDPT+slot*2+1]=(uint64_t)(uintptr_t)elf_share_pd[slot][1]|3u;
     elf_share_active[slot]=true;scratch_alias_flush();
-    return (uint8_t *)(uintptr_t)(ELF_SHARE_BASE+((uint64_t)slot<<30));
+    return (uint8_t *)(uintptr_t)(ELF_SHARE_BASE+((uint64_t)slot<<31));
 }
 #else
 static void elf_share_unmap(unsigned slot){(void)slot;}
+static void nested_cow_clear(unsigned slot){(void)slot;}
+static bool nested_cow_prepare(struct vm *vm,size_t offset,size_t length){(void)vm;(void)offset;(void)length;return true;}
 #endif
 static bool exec_pending,renderer_yield;
 static struct render_slot *scheduled_exec_slot;
@@ -6083,6 +6170,19 @@ static void drop_file(struct elf_file *f) {
     if (f->socket) elf_socket_close(f->socket);
     f->open=false;
 }
+static bool small_static_exec(const struct exfat_node *node){
+    if(!node||node->length>(8u<<20))return false;
+    uint8_t h[64],ph[56];
+    if(node->length<sizeof(h)||!exfat_read(node,0,h,sizeof h)||memcmp(h,"\x7f" "ELF",4)||
+       h[4]!=2||h[5]!=1||le16(h+54)!=56||le16(h+56)>32)return false;
+    uint64_t offset=disk_le64(h+32);unsigned count=le16(h+56);
+    if(!count||offset>node->length||(uint64_t)count*56>node->length-offset)return false;
+    for(unsigned i=0;i<count;i++){
+        if(!exfat_read(node,offset+(uint64_t)i*56,ph,sizeof ph))return false;
+        if(le32(ph)==3)return false;
+    }
+    return true;
+}
 static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_slot *slot) {
     struct vm *task=&slot->task;
     struct elf_address_space *space=&render_spaces[slot-render_slots];
@@ -6091,6 +6191,7 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
     bool same_current=forked->elf_path&&eq(exec_target,forked->elf_path);
     bool large_target=!exec_same_image&&exec_target_node.length>=(128u<<20);
     bool large_fresh=large_target&&!same_current;
+    bool compact_exec=!exec_same_image&&!large_target&&small_static_exec(&exec_target_node);
     /* An exec of the same verified on-disk child executable can reuse the
        already loaded immutable prefix even when the root is LXQt. Never
        infer image identity from the path alone. */
@@ -6126,21 +6227,21 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
        runtime/heap arena, not the small generic service exec allocation.
        Re-exec of the same large image uses the smaller child budget. */
     size_t physical_floor=same_layout?((448u<<20)>shared?(448u<<20)-shared:64u<<20):
-        large_fresh?(512u<<20):large_target?(448u<<20):(128u<<20);
+        large_fresh?(512u<<20):large_target?(448u<<20):compact_exec?(64u<<20):(128u<<20);
     if(capacity<physical_floor&&room>=physical_floor*2)capacity=physical_floor;
     if(shared&&capacity>(512u<<20)-shared)capacity=(512u<<20)-shared;
     capacity&=~(size_t)4095;
     /* Allocate from actual >4GiB usable RAM when available. Each arena is
        disjoint, and remains reserved until the entire root execution ends. */
     size_t target_physical=same_layout?((512u<<20)-shared):
-        large_fresh?(1536u<<20):large_target?(512u<<20):(192u<<20);
+        large_fresh?(1536u<<20):large_target?(512u<<20):compact_exec?(64u<<20):(144u<<20);
     size_t high_slice=(high_remaining<target_physical?high_remaining:target_physical)&~(size_t)4095;
     size_t minimum=ELF_STACK_BYTES+image_bytes-shared;
     if(minimum<physical_floor)minimum=physical_floor;
     int retired=arena_find_retired(large_fresh?target_physical:minimum,forked);
     bool upper=retired>=0||(high_arena&&high_slice>=minimum);
     if(large_fresh&&retired<0&&room>(384u<<20)&&room-(384u<<20)>=minimum&&
-       room-(384u<<20)>high_slice&&high_slice<target_physical)upper=false;
+       room-(384u<<20)>high_slice&&high_slice<(1344u<<20))upper=false;
     if(upper){
         /* A fresh exec needs its own new image, not the huge fork scratch
            reservation. Apply the same 512MiB starting budget as a fresh
@@ -6154,7 +6255,7 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
     else {
         const size_t reserve=384u<<20;
         if(room<=reserve)return false;
-        if(large_target)capacity=target_physical;
+        if(large_target||(!same_layout&&capacity>target_physical))capacity=target_physical;
         if(capacity>room-reserve)capacity=(room-reserve)&~(size_t)4095;
     }
     if(capacity<minimum)return false;
@@ -6334,24 +6435,31 @@ static void renderer_step(struct render_slot *slot) {
         previous_task=*task;previous_space=*space;previous_task.elf_space=&previous_space;
         unsigned index=(unsigned)(slot-render_slots);
         bool old_shared=previous_space.shared_size!=0;
+#ifdef __x86_64__
+        bool old_cow=nested_cow.active&&nested_cow.slot==index;
+        if(old_cow)nested_cow.suspended=true;
+#endif
         if(old_shared)elf_share_unmap(index);
         scheduled_exec_slot=NULL;exec_pending=false;
         bool loaded=launch_renderer(elf_process_root,&previous_task,slot);
         if(loaded){
+            nested_cow_clear(index);
             for(unsigned i=0;i<ELF_FD_SLOTS;i++)drop_file(&previous_task.linux_files[i]);
             arena_retire(old_arena,old_bytes);
             arena_reclaim_root_tail(NULL);
         }else{
 #ifdef __x86_64__
             if(old_shared&&!elf_share_map(index,previous_space.shared_prefix,previous_space.shared_size,
-                                          previous_space.physical_tail,old_bytes)){
+                                          previous_space.physical_tail,old_cow?nested_cow.mapped:old_bytes)){
                 /* A failed rollback must never execute using a missing alias. */
+                nested_cow_clear(index);
                 for(unsigned i=0;i<ELF_FD_SLOTS;i++)drop_file(&previous_task.linux_files[i]);
                 slot->active=false;slot->status=4;
                 elf_adopt_orphans(previous_task.pid);elf_reap_orphan_slot(slot);
                 arena_retire(old_arena,old_bytes);arena_reclaim_root_tail(NULL);
                 return;
             }
+            if(old_cow)nested_cow_restore();
 #endif
             *space=previous_space;*task=previous_task;task->elf_space=space;
             strcopy(slot->exec_path,old_path,sizeof(slot->exec_path));
@@ -6369,6 +6477,7 @@ static void renderer_step(struct render_slot *slot) {
     for(unsigned i=0;i<ELF_FD_SLOTS;i++) drop_file(&task->linux_files[i]);
     slot->status=ok?(task->cpu.exit_code&255u)<<8:4;
     slot->active=false;
+    nested_cow_clear((unsigned)(slot-render_slots));
     elf_share_unmap((unsigned)(slot-render_slots));
     elf_adopt_orphans(slot->pid);
     elf_reap_orphan_slot(slot);
@@ -6428,7 +6537,8 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
     print(" target MiB ");number((preferred+((1u<<20)-1))>>20);
     print(" root free MiB ");number(room>>20);
     print(" high free MiB ");number(high_remaining>>20);
-    print(" slots ");number(available);print("\n");
+    print(" slots ");number(available);print(" low private MiB ");number(private_used>>20);
+    print(" high backing MiB ");number(high>>20);print("\n");
     int retired=arena_find_retired(minimum,parent);
     if(retired<0&&(!high_arena||minimum>high_remaining)&&
        (room<=reserve||minimum>room-reserve)){
@@ -6452,13 +6562,39 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
             print("ELF root pressure reserve MiB ");number(reserve>>20);print("\n");
         }
     }
+    size_t cow_pool=0;
+#ifdef __x86_64__
+    size_t immutable=shared;
+    /* Under real physical pressure, snapshot the low private image using a
+       supervisor COW view. High private backing and stack are still copied
+       eagerly; MAP_SHARED objects retain their established shared backing. */
+    if(retired<0&&(!high_arena||minimum>high_remaining)&&(room<=reserve||minimum>room-reserve)&&
+       !nested_cow.active&&!old->shared_size&&used>=(64u<<20)&&!(used&4095u)&&
+       used<ELF_SHARE_BYTES&&high<=ELF_SHARE_BYTES-used&&
+       high<=SIZE_MAX-(32u<<20)-NESTED_COW_POOL-4095u){
+        size_t mapped=(high+(32u<<20)+4095u)&~(size_t)4095;
+        size_t target=mapped+NESTED_COW_POOL;
+        int small=arena_find_retired(target,parent);
+        size_t low_reserve=96u<<20;
+        if(mapped<=ELF_SHARE_BYTES-used&&(small>=0||(high_arena&&target<=high_remaining)||
+                                         (room>low_reserve&&target<=room-low_reserve))){
+            cow_pool=NESTED_COW_POOL;shared=used;private_used=0;
+            need=minimum=preferred=target;retired=small;reserve=low_reserve;
+            print("ELF nested COW borrowed MiB ");number(used>>20);
+            print(" private pool MiB ");number(target>>20);print("\n");
+        }
+    }
+#endif
     bool upper=retired>=0||(high_arena&&minimum<=high_remaining);
     size_t capacity;
     if(upper){
         if(retired>=0)capacity=shared&&need<retired_arena[retired].size?need:retired_arena[retired].size;
         else{
+            /* Tiny nested children often immediately exec. Avoid reserving
+               a 512 MiB arena to copy a 1 MiB launcher plus real headroom. */
+            size_t initial=need<(128u<<20)?(128u<<20):need;
             capacity=shared?(high_remaining<need?high_remaining:need):
-                (high_remaining<(512u<<20)?high_remaining:(512u<<20));
+                (high_remaining<initial?high_remaining:initial);
             if(capacity<need)capacity=need<=high_remaining?need:high_remaining;
             if(preferred>need&&preferred<=high_remaining&&need<=(high_remaining-preferred)/2)capacity=preferred;
             capacity=(capacity+4095)&~(size_t)4095;
@@ -6474,8 +6610,8 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
         if(capacity>room-reserve)capacity=(room-reserve)&~(size_t)4095;
         if(capacity<minimum)return -12;
     }
-    if(shared&&(shared>=(1u<<30)||capacity>(1u<<30)-shared)){
-        size_t constrained=(1u<<30)-shared;
+    if(shared&&(shared>=(UINT64_C(2)<<30)||capacity-cow_pool>(UINT64_C(2)<<30)-shared)){
+        size_t constrained=(size_t)((UINT64_C(2)<<30)-shared);
         if(constrained<minimum)return -12;
         capacity=constrained;
     }
@@ -6508,25 +6644,30 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
     memset(space->threads,0,sizeof(space->threads));
     child->linux_clear_tid=(flags&0x200000u)?child_tid:0;
     space->storage=storage;space->physical_tail=NULL;space->shared_prefix=NULL;space->shared_size=0;space->frozen_prefix=0;
-    size_t low=capacity-high;
+    size_t low=capacity-high-cow_pool;
     if(shared){
 #ifdef __x86_64__
         uint8_t *prefix=old->shared_size?old->shared_prefix:old->storage;
-        uint8_t *view=elf_share_map(index,prefix,shared,storage,capacity);
+        uint8_t *view=elf_share_map(index,prefix,shared,storage,capacity-cow_pool);
         if(!view){
             if(retired>=0)arena_retire(storage,capacity);
             slot->arena_storage=NULL;slot->arena_bytes=0;
             root->elf_map_limit=prior_limit;high_remaining=prior_high;return -12;
         }
         space->storage=view;space->physical_tail=storage;space->shared_prefix=prefix;
-        space->shared_size=shared;space->frozen_prefix=shared;old->frozen_prefix=shared;
-        size_t pages=shared>>12;
+        space->shared_size=shared;space->frozen_prefix=immutable;old->frozen_prefix=immutable;
+        if(cow_pool){
+            nested_cow.active=true;nested_cow.suspended=false;nested_cow.slot=index;
+            nested_cow.origin=prefix;nested_cow.borrowed=shared;
+            nested_cow.mapped=capacity-cow_pool;nested_cow.pool=storage+nested_cow.mapped;nested_cow.used=0;
+        }
+        size_t pages=immutable>>12;
         memset(old->write_blocked,255,pages>>3);memset(space->write_blocked,255,pages>>3);
         if(pages&7){
             uint8_t mask=(uint8_t)((1u<<(pages&7))-1);
             old->write_blocked[pages>>3]|=mask;space->write_blocked[pages>>3]|=mask;
         }
-        print("ELF immutable prefix shared MiB ");number(shared>>20);
+        print(cow_pool?"ELF COW snapshot MiB ":"ELF immutable prefix shared MiB ");number(shared>>20);
         print(" physical private MiB ");number(capacity>>20);print("\n");
 #endif
     }
@@ -6539,7 +6680,7 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
         size_t count=(size_t)(b->end-b->start);memcpy(next,b->bytes,count);b->bytes=next;next+=count;
     }
     if(flags&0x1000000u){uint8_t *at=memory(child,child_tid,4);if(!at){
-        elf_share_unmap(index);
+        nested_cow_clear(index);elf_share_unmap(index);
         if(retired>=0)arena_retire(slot->arena_storage,slot->arena_bytes);
         slot->arena_storage=NULL;slot->arena_bytes=0;
         root->elf_map_limit=prior_limit;high_remaining=prior_high;return -14;}put_u32(at,child->cpu.tid);}
@@ -11471,12 +11612,15 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         !size||(start&4095)||start<vm->base||start>vm->elf_map_limit||
                         size>vm->elf_map_limit-start||
                         !elf_data_growth_allowed(vm,start+size>vm->elf_map_next?start+size-vm->elf_map_next:0)||
-                        !scratch_cow_prepare(vm,(size_t)(start-vm->base),(size_t)size)||(!anonymous&&
+                        !scratch_cow_prepare(vm,(size_t)(start-vm->base),(size_t)size)||
+                        !nested_cow_prepare(vm,(size_t)(start-vm->base),(size_t)size)||(!anonymous&&
                         (fd<3||fd>=ELF_FD_LIMIT||!vm->linux_files[fd-3].open||vm->linux_files[fd-3].socket||vm->linux_files[fd-3].stdio||(offset&4095))))
                         r[AX]=(uint64_t)(int64_t)-12;
                     else {
                         if(fixed&&start<vm->base+vm->elf_space->immutable_prefix)vm->elf_space->immutable_prefix=0;
-                        uint8_t *out=elf_low_physical(vm->elf_space,(size_t)(start-vm->base));
+                        /* The contiguous supervisor view may contain private COW pages.
+                           Do not write the borrowed physical origin directly. */
+                        uint8_t *out=vm->elf_space->storage+(size_t)(start-vm->base);
                         memset(out,0,(size_t)size);
                         bool okay=true;
                         if (!anonymous) {
@@ -12438,7 +12582,7 @@ static void execute_source(const struct executable *source) {
     scratch_alias_reset();
     active_wayland_socket=0;wayland_request_trace=0;wayland_prepare_keymap();
     next_namespace_id=1;pidns_count=0;
-    for(unsigned i=0;i<RENDER_SLOTS;i++)elf_share_unmap(i);
+    for(unsigned i=0;i<RENDER_SLOTS;i++){nested_cow_clear(i);elf_share_unmap(i);}
     running_elf=source; scheduled_exec_slot=NULL;exec_pending=false; high_remaining=high_capacity; next_guest_tid=1024; memset(render_slots,0,sizeof(render_slots));memset(retired_arena,0,sizeof(retired_arena));
     static_memfd_count=0;
     memset(elf_sockets,0,sizeof(elf_sockets));
