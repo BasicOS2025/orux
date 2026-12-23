@@ -9424,6 +9424,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             if(options&1){if(info)memset(info,0,128);r[AX]=0;}
                             else {
                                 vm->cpu.ip-=2;
+                                if(vm->linux_thread_count>1)(void)elf_thread_schedule(vm);
                                 if(vm->elf_child_process&&vm->pid>=2&&vm->pid<2+RENDER_SLOTS&&
                                    vm==&render_slots[vm->pid-2].task){renderer_yield=true;return true;}
                                 if(!vm->elf_child_process){
@@ -9468,6 +9469,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             if (r[DX]&1) r[AX]=0;
                             else {
                                 vm->cpu.ip-=2; /* retry only after peers have a chance to run */
+                                if(vm->linux_thread_count>1)(void)elf_thread_schedule(vm);
                                 if(vm->elf_child_process&&vm->pid>=2&&vm->pid<2+RENDER_SLOTS&&
                                    vm==&render_slots[vm->pid-2].task){renderer_yield=true;return true;}
                                 if(!vm->elf_child_process){
