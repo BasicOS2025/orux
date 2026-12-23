@@ -70,6 +70,21 @@ static const uint8_t *deb_payload(const struct file *deb,size_t *length,bool *co
     }
     return NULL;
 }
+static bool package_path(const char *name) {
+    if(!starts(name,"usr/")&&!starts(name,"opt/")&&!starts(name,"etc/")&&
+       !starts(name,"lib/")&&!starts(name,"lib64/")&&!starts(name,"bin/")&&
+       !starts(name,"sbin/"))return false;
+    for(const char *p=name;*p;){
+        const char *part=p;while(*p&&*p!='/'){
+            if(*p=='\\'||(unsigned char)*p<32)return false;
+            p++;
+        }
+        size_t n=(size_t)(p-part);
+        if(!n||n>63||(n==1&&part[0]=='.')||(n==2&&part[0]=='.'&&part[1]=='.'))return false;
+        if(*p)p++;
+    }
+    return true;
+}
 static bool package_entries(const uint8_t *tar,size_t size,size_t *count,struct file *entries) {
     for (size_t pos=0;size-pos>=512;) {
         const uint8_t *entry=tar+pos;
@@ -78,13 +93,11 @@ static bool package_entries(const uint8_t *tar,size_t size,size_t *count,struct 
         if (entry[99]||!parse_size(entry+124,12,8,&length)||length>size-pos-512) return false;
         const char *name=(const char *)entry;
         if (starts(name,"./")) name+=2;
-        bool opt=starts(name,"opt/");
-        unsigned prefix=starts(name,"usr/bin/")?8:starts(name,"bin/")?4:
-            starts(name,"usr/sbin/")?9:starts(name,"sbin/")?5:starts(name,"usr/local/bin/")?14:0;
-        if ((opt||prefix)&&(entry[156]=='0'||!entry[156])) {
-            name+=prefix;
-            if (!*name||eq(name,".")||eq(name,"..")) return false;
-            for (const char *p=name;*p;++p) if (!opt&&*p=='/') return false;
+        if((entry[156]=='0'||!entry[156])&&(starts(name,"usr/")||starts(name,"opt/")||
+            starts(name,"etc/")||starts(name,"lib/")||starts(name,"lib64/")||
+            starts(name,"bin/")||starts(name,"sbin/"))) {
+            /* Do not silently truncate ustar prefix or GNU long paths. */
+            if(entry[345]||!package_path(name))return false;
             if (entries) {
                 if (installed_find(name)) return false;
                 for (size_t j=0;j<*count;++j) if (eq(entries[j].name,name)) return false;
@@ -99,20 +112,22 @@ static bool package_entries(const uint8_t *tar,size_t size,size_t *count,struct 
     return false;
 }
 const struct file *installed_find(const char *name) {
-    if (starts(name,"/opt/")) ++name;
-    else if (starts(name,"/usr/bin/")) name+=9;
-    else if (starts(name,"/bin/")) name+=5;
-    else if (starts(name,"/sbin/")) name+=6;
-    else if (starts(name,"/usr/sbin/")) name+=10;
-    else if (starts(name,"/usr/local/bin/")) name+=15;
+    if(*name=='/')++name;
+    static const char *dirs[]={"usr/local/bin/","usr/bin/","bin/","usr/sbin/","sbin/"};
+    bool basename=true;for(const char *s=name;*s;s++)if(*s=='/')basename=false;
     for (struct package_files *p=packages;p;p=p->next)
-        for (size_t i=0;i<p->count;++i) if (eq(p->entries[i].name,name)) return &p->entries[i];
+        for (size_t i=0;i<p->count;++i){
+            const char *path=p->entries[i].name;
+            if(eq(path,name))return &p->entries[i];
+            if(basename)for(unsigned d=0;d<sizeof(dirs)/sizeof(*dirs);d++)
+                if(starts(path,dirs[d])&&eq(path+strlen(dirs[d]),name))return &p->entries[i];
+        }
     return NULL;
 }
 void package_list(void) {
     for (struct package_files *p=packages;p;p=p->next)
         for (size_t i=0;i<p->count;++i) {
-            print(starts(p->entries[i].name,"opt/")?"/":"usr/bin/"); print(p->entries[i].name); print("\n");
+            print("/"); print(p->entries[i].name); print("\n");
         }
 }
 static bool load_package(const struct file *deb,bool report) {
@@ -133,8 +148,8 @@ static bool load_package(const struct file *deb,bool report) {
     size_t count=0;
     if (!length||length>room||!package_entries(tar,length,&count,NULL)) return false;
     if (!count) {
-        if (report) print(tr("Arşiv okundu. usr/bin veya opt altında kurulabilir normal dosya yok.\n",
-                             "Archive read. No installable regular files under usr/bin or opt.\n"));
+        if (report) print(tr("Arşiv okundu. Debian sistem dizinleri altında kurulabilir normal dosya yok.\n",
+                             "Archive read. No installable regular files under supported Debian system directories.\n"));
         return false;
     }
     if (count>(room-length)/sizeof(struct file)) return false;
@@ -148,8 +163,9 @@ static bool load_package(const struct file *deb,bool report) {
     count=0;
     if (!package_entries(stored,length,&count,p->entries)) return false;
     if (report) for (size_t i=0;i<count;++i) {
-        if (starts(p->entries[i].name,"opt/")&&!disk_install_opt(&p->entries[i])) {
-            print(tr("Diske yazılamadı: /","Could not write: /")); print(p->entries[i].name); print("\n");
+        const struct file *entry=&p->entries[i];
+        if(!disk_install_opt(entry)) {
+            print(tr("Diske yazılamadı: /","Could not write: /")); print(entry->name); print("\n");
             return false;
         }
     }
@@ -169,8 +185,8 @@ void package_install(const struct file *deb) {
         print(tr("hello 1.0 zaten kurulu.\n","hello 1.0 is already installed.\n")); return;
     }
     if (!load_package(deb,true)) {
-        print(tr("Paket açılamadı. data.tar veya data.tar.xz içinde usr/bin veya opt bekleniyor.\n",
-                 "Cannot open package. Expected usr/bin or opt in data.tar or data.tar.xz.\n"));
+        print(tr("Paket açılamadı. data.tar veya data.tar.xz içinde desteklenen Debian dizinleri bekleniyor.\n",
+                 "Cannot open package. Expected supported Debian directories in data.tar or data.tar.xz.\n"));
         return;
     }
     char name[64];

@@ -66,7 +66,7 @@ def main():
             queue.extend(needed(p))
     if a.lxqt:
         for name in ("lxqt-session","lxqt-panel","lxqt-config","lxqt-runner","lxqt-notificationd",
-                     "lxqt-globalkeys","lxqt-policykit-agent","lxqt-leave","pcmanfm-qt","qterminal",
+                     "lxqt-globalkeysd","lxqt-policykit-agent","lxqt-leave","pcmanfm-qt","qterminal",
                      "dbus-daemon"):
             path=source/"usr/bin"/name
             if path.is_file():
@@ -138,7 +138,8 @@ def main():
                     "usr/share/glib-2.0/schemas","usr/share/X11/xkb","usr/share/mime","usr/share/ca-certificates")
     if a.lxqt:
         runtime_assets+=("usr/share/lxqt","etc/xdg/lxqt","usr/share/applications",
-                         "usr/share/desktop-directories","usr/share/dbus-1","etc/dbus-1","usr/share/icons","usr/share/themes")
+                         "usr/share/desktop-directories","usr/share/dbus-1","etc/dbus-1","usr/share/icons","usr/share/themes",
+                         "etc/xdg/autostart")
     for rel in runtime_assets:
         path = source/rel
         paths = [path] if path.is_file() else path.rglob("*")
@@ -160,6 +161,9 @@ def main():
             content=re.sub(r"(?m)^theme=.*$","theme=dark",content)
             content=re.sub(r"(?m)^icon_theme=.*$","icon_theme=Adwaita",content)
             default_lxqt.write_text(content)
+            xdg_lxqt=target/"etc/xdg/lxqt/lxqt.conf"
+            xdg_lxqt.parent.mkdir(parents=True,exist_ok=True)
+            xdg_lxqt.write_text(content)
     certs = sorted((target/"usr/share/ca-certificates").rglob("*.crt"))
     if certs:
         bundle = target/"etc/ssl/certs/ca-certificates.crt"

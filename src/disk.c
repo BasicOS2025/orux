@@ -1021,7 +1021,8 @@ enum guest_disk_result disk_system_mkdir(const char *path) {
 }
 bool disk_install_opt(const struct file *file) {
     const char *path=file->name;
-    if (!exfat||!starts(path,"opt/")) return false;
+    if (!exfat||(!starts(path,"opt/")&&!starts(path,"usr/")&&!starts(path,"etc/")&&
+        !starts(path,"lib/")&&!starts(path,"lib64/")&&!starts(path,"bin/")&&!starts(path,"sbin/"))) return false;
     struct exfat_node dir=*exfat_root();
     for (;;) {
         char part[64];

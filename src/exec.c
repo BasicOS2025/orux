@@ -30,6 +30,10 @@ static uint8_t output[65536] WIN_PROCESS_STATE;
 static uint8_t image_mode[1u<<20] WIN_PROCESS_STATE;
 static uint8_t *arena=legacy_arena, *extra_arena;
 static size_t arena_size=LEGACY_SIZE, arena_capacity=LEGACY_SIZE, extra_capacity;
+/* Active only during a same-image scheduled exec.  The loader must never
+   rewrite the root's already validated immutable PT_LOAD prefix. */
+static size_t elf_load_shared;
+static uint8_t *elf_load_prefix,*elf_load_private;
 static uint8_t *high_arena;
 static size_t high_capacity,high_remaining;
 #define ARENA arena_size
@@ -128,6 +132,7 @@ struct thread_context {
     uint64_t teb;
     uint64_t retired;
     uint64_t ip,code_start,code_end,r[16],stack_low,stack_high,tls_values[64],fls_values[64];
+    uint64_t linux_sigsys_frame,linux_sigsys_fp;
     uint64_t xmm[16][2];
     uint8_t fx_legacy[160];
     struct exception_dispatch exception;
@@ -140,7 +145,8 @@ enum { ELF_THREADS=128, ELF_FD_SLOTS=512, ELF_FD_LIMIT=ELF_FD_SLOTS+3 };
 struct linux_thread_state {
     struct thread_context cpu;
     uint64_t fs_base,clear_tid,wait_address,poll_deadline,wake_ns;
-    uint32_t wait_mask;
+    uint64_t signal_mask,altstack_sp,altstack_size;
+    uint32_t wait_mask,altstack_flags;
     bool active,waiting;
 };
 enum { WORKERS=8, WORKER_HANDLE_BASE=0x56000000 };
@@ -208,6 +214,7 @@ struct vm {
     bool data_limit_set;
     uint64_t data_soft_limit,data_hard_limit;
     uint64_t elf_phdr,elf_entry,elf_interp_base,elf_map_next,elf_map_limit;
+    uint64_t elf_brk_base,elf_brk_current;
     struct elf_file linux_files[ELF_FD_SLOTS];
     unsigned elf_phnum,elf_phsize;
     uint64_t elf_main_code_start,elf_main_code_end;
@@ -329,6 +336,11 @@ struct elf_address_space {
     uint16_t watch_limit[ELF_FD_SLOTS]; /* upper bound of registered descriptors */
     struct elf_watch watches[ELF_FD_SLOTS][ELF_FD_LIMIT];
     uint8_t *storage, *stack;
+    /* An optional supervisor-only contiguous view of immutable ELF pages
+       and a disjoint private physical tail. Guest writable pages are never
+       shared. The original owner remains pinned for every live view. */
+    uint8_t *physical_tail,*shared_prefix;
+    size_t immutable_prefix,frozen_prefix,shared_size;
     size_t size;
     struct orux_va_range reservations[2048];
     uint64_t next_reservation;
@@ -338,6 +350,11 @@ struct elf_address_space {
     uint16_t page_hint[4096];
     uint8_t signal_actions[64][32];
 };
+static uint8_t *elf_low_physical(const struct elf_address_space *space,size_t offset){
+    if(!space->shared_size)return space->storage+offset;
+    if(offset<space->shared_size)return space->shared_prefix+offset;
+    return space->physical_tail+offset-space->shared_size;
+}
 static unsigned proc_dir_kind_vm(const struct vm *vm,const char *path){
     unsigned kind=proc_dir_kind(path);if(kind||!path)return kind;
     const char prefix[]="/proc/self/task/";
@@ -367,7 +384,11 @@ static struct elf_address_space elf_initial_space;
 enum { STATIC_MEMFD_SLOTS=4, STATIC_MEMFD_BYTES=64*1024 };
 static uint8_t static_memfd[STATIC_MEMFD_SLOTS][STATIC_MEMFD_BYTES];
 static unsigned static_memfd_count;
+#ifdef __x86_64__
+enum { RENDER_SLOTS=12 };
+#else
 enum { RENDER_SLOTS=8 };
+#endif
 static struct elf_address_space render_spaces[RENDER_SLOTS];
 static struct elf_socket {
     unsigned rights_count;
@@ -482,7 +503,7 @@ static int elf_wayland_send(struct elf_socket *socket,const uint8_t *data,size_t
     return (int)size;
 }
 enum { ELF_TMP_FILES=1024, ELF_TMP_PATH=256, ELF_TMP_CAPACITY=16384 };
-struct elf_tmp_file { char path[ELF_TMP_PATH]; uint8_t local[ELF_TMP_CAPACITY],*data; size_t length,capacity; unsigned refs; bool used,symlink,mapped; };
+struct elf_tmp_file { char path[ELF_TMP_PATH]; uint8_t local[ELF_TMP_CAPACITY],*data; size_t length,capacity; unsigned refs; uint32_t inode; bool used,symlink,mapped,guest_owned; };
 /* Keep mapped storage alive after unlink and close, until the ELF process exits. */
 static bool elf_tmp_reserve(struct vm *vm,struct elf_tmp_file *file,uint64_t length,bool map) {
     if (length<=file->capacity&&(!map||file->data!=file->local)) return true;
@@ -492,7 +513,7 @@ static bool elf_tmp_reserve(struct vm *vm,struct elf_tmp_file *file,uint64_t len
     if (size<file->capacity) size=file->capacity;
     if (size>vm->elf_map_limit-vm->elf_map_next) return false;
     vm->elf_map_limit-=size;
-    uint8_t *data=vm->elf_space->storage+(vm->elf_map_limit-vm->base);
+    uint8_t *data=elf_low_physical(vm->elf_space,(size_t)(vm->elf_map_limit-vm->base));
     memcpy(data,file->data,file->length);
     memset(data+file->length,0,size-file->length);
     /* Keep all aliases of a growing MAP_SHARED file coherent, including
@@ -541,6 +562,91 @@ static bool elf_ozone_frame(const struct vm *vm,const struct elf_tmp_file *file)
     return false;
 }
 static struct elf_tmp_file elf_tmp_files[ELF_TMP_FILES];
+static uint32_t tmp_inode_serial;
+static uint8_t *memory_access(struct vm *,uint64_t,size_t,bool,size_t *);
+static bool scratch_cow_prepare(struct vm *,size_t,size_t);
+static void put_pointer(uint8_t *,uint64_t,unsigned);
+static void put_u32(uint8_t *,uint32_t);
+enum { TMP_LOCK_COUNT=512 };
+struct tmp_lock {uint64_t start,end;uint32_t inode,owner;uint8_t type;};
+static struct tmp_lock tmp_locks[TMP_LOCK_COUNT],tmp_lock_scratch[TMP_LOCK_COUNT];
+static void tmp_unlock_owner(uint32_t owner,uint32_t inode){
+    for(unsigned i=0;i<TMP_LOCK_COUNT;i++)
+        if(tmp_locks[i].inode&&tmp_locks[i].owner==owner&&(!inode||tmp_locks[i].inode==inode))tmp_locks[i].inode=0;
+}
+static void tmp_close_lock(const struct vm *vm,const struct elf_file *f){
+    if(f->temporary)tmp_unlock_owner(vm->pid,elf_tmp_files[f->temp_slot-1].inode);
+}
+static bool tmp_lock_overlap(uint64_t a,uint64_t b,uint64_t c,uint64_t d){return a<d&&c<b;}
+static int tmp_fcntl_lock(struct vm *vm,const struct elf_file *f,unsigned command,uint64_t address){
+    uint8_t *record=memory_access(vm,address,32,command==5,NULL);
+    if(!record)return -14;
+    unsigned type=le16(record),whence=le16(record+2);
+    if(type>2||whence>2||(command==5&&type==2))return -22;
+    if(command!=5&&((type==1&&f->readonly)||(type==0&&(f->open_flags&3)==1)))return -9;
+    struct elf_tmp_file *file=&elf_tmp_files[f->temp_slot-1];
+    uint64_t base=whence==1?f->offset:whence==2?file->length:0;
+    int64_t delta=(int64_t)disk_le64(record+8),length=(int64_t)disk_le64(record+16);
+    if(base>INT64_MAX)return -75;
+    if(delta>0&&base>(uint64_t)(INT64_MAX-delta))return -75;
+    if(delta<0&&base<(uint64_t)(-(delta+1))+1)return -22;
+    uint64_t start=(uint64_t)((int64_t)base+delta),end;
+    if(!length)end=UINT64_MAX;
+    else if(length>0){
+        if(start>(uint64_t)(INT64_MAX-length))return -75;
+        end=start+(uint64_t)length;
+    }else{
+        uint64_t amount=(uint64_t)(-(length+1))+1;
+        if(start<amount)return -22;
+        end=start;start-=amount;
+    }
+    struct tmp_lock *conflict=NULL;
+    if(type!=2)for(unsigned i=0;i<TMP_LOCK_COUNT;i++){
+        struct tmp_lock *q=&tmp_locks[i];
+        if(q->inode==file->inode&&q->owner!=vm->pid&&(type==1||q->type==1)&&
+           tmp_lock_overlap(start,end,q->start,q->end)){conflict=q;break;}
+    }
+    if(command==5){
+        put_pointer(record,conflict?conflict->type:2,2);
+        if(conflict){
+            put_pointer(record+2,0,2);put_pointer(record+8,conflict->start,8);
+            put_pointer(record+16,conflict->end==UINT64_MAX?0:conflict->end-conflict->start,8);
+            put_u32(record+24,vm->pid_namespace?0:conflict->owner);
+        }
+        return 0;
+    }
+    if(conflict)return -11;
+    /* Stage the whole interval update, so out-of-space cannot partially
+       unlock or overwrite an existing process's real byte-range lock. */
+    memcpy(tmp_lock_scratch,tmp_locks,sizeof(tmp_locks));
+    for(unsigned i=0;i<TMP_LOCK_COUNT;i++){
+        struct tmp_lock *q=&tmp_lock_scratch[i];
+        if(q->inode!=file->inode||q->owner!=vm->pid||!tmp_lock_overlap(start,end,q->start,q->end))continue;
+        if(q->start<start&&q->end>end){
+            unsigned slot=0;while(slot<TMP_LOCK_COUNT&&tmp_lock_scratch[slot].inode)++slot;
+            if(slot==TMP_LOCK_COUNT)return -37;
+            tmp_lock_scratch[slot]=*q;tmp_lock_scratch[slot].start=end;q->end=start;
+        }else if(q->start<start)q->end=start;
+        else if(q->end>end)q->start=end;
+        else q->inode=0;
+    }
+    if(type!=2){
+        unsigned slot=0;while(slot<TMP_LOCK_COUNT&&tmp_lock_scratch[slot].inode)++slot;
+        if(slot==TMP_LOCK_COUNT)return -37;
+        tmp_lock_scratch[slot]=(struct tmp_lock){start,end,file->inode,vm->pid,(uint8_t)type};
+        struct tmp_lock *q=&tmp_lock_scratch[slot];
+        for(unsigned i=0;i<TMP_LOCK_COUNT;i++){
+            struct tmp_lock *other=&tmp_lock_scratch[i];
+            if(i==slot||other->inode!=q->inode||other->owner!=q->owner||other->type!=q->type||
+               other->end<q->start||q->end<other->start)continue;
+            if(other->start<q->start)q->start=other->start;
+            if(other->end>q->end)q->end=other->end;
+            other->inode=0;
+        }
+    }
+    memcpy(tmp_locks,tmp_lock_scratch,sizeof(tmp_locks));
+    return 0;
+}
 enum { ELF_WATCH_COUNT=64 };
 static struct { unsigned owner,mask; char path[ELF_TMP_PATH]; } elf_watches[ELF_WATCH_COUNT];
 static const char watch_limit_path[]="/proc/sys/fs/inotify/max_user_watches";
@@ -585,6 +691,9 @@ static int elf_tmp_find(const char *path,bool create) {
     file->data=file->local;
     file->capacity=sizeof(file->local);
     memcpy(file->path,path,length+1);
+    if(tmp_inode_serial==0x0ffffffeu)return 0;
+    file->inode=0xf0000000u|++tmp_inode_serial;
+    file->guest_owned=starts(path,"/tmp/");
     file->used=true;
     return (int)free_slot+1;
 }
@@ -699,7 +808,15 @@ static bool elf_tmp_stat(const char *path,struct exfat_node *node) {
     if (!slot) return false;
     memset(node,0,sizeof(*node));
     node->length=elf_tmp_files[slot-1].length;
+    node->cluster=elf_tmp_files[slot-1].inode;
     return true;
+}
+static const struct elf_tmp_file *tmp_fd_stat(const struct elf_file *f,struct exfat_node *node){
+    *node=f->node;
+    if(!f->temporary)return NULL;
+    const struct elf_tmp_file *tmp=&elf_tmp_files[f->temp_slot-1];
+    node->cluster=tmp->inode;node->length=tmp->length;
+    return tmp;
 }
 
 static void elf_tmp_release(unsigned slot) {
@@ -860,7 +977,7 @@ static int elf_protect_high(struct vm *vm,uint64_t start,uint64_t length,uint64_
                     }else{
                         vm->elf_map_limit-=bytes;
                         size_t offset=(size_t)(vm->elf_map_limit-vm->base);
-                        storage=vm->elf_space->storage+offset;
+                        storage=elf_low_physical(vm->elf_space,offset);
                         memset(storage,0,(size_t)bytes);
                     }
                     vm->elf_space->backing[vm->elf_space->backing_count++]=(struct elf_backing){
@@ -993,7 +1110,7 @@ static uint8_t *elf_high_access(struct vm *vm,uint64_t addr,size_t length,unsign
         if(i==space->backing_count)return NULL;
         span=&space->backing[i];
         vm->elf_map_limit-=bytes;
-        span->bytes=space->storage+(size_t)(vm->elf_map_limit-vm->base);
+        span->bytes=elf_low_physical(space,(size_t)(vm->elf_map_limit-vm->base));
         memset(span->bytes,0,(size_t)bytes);
     }
     space->page_hint[key]=i;
@@ -1032,6 +1149,7 @@ static uint8_t *memory_access(struct vm *vm,uint64_t addr,size_t length,bool wri
             left=(size_t)(vm->elf_map_limit-addr);
         }
         if (length>left) return NULL;
+        if(write&&length&&!scratch_cow_prepare(vm,offset,length))return NULL;
         if (available) *available=left;
         return storage+offset;
     }
@@ -1131,7 +1249,9 @@ static void elf_thread_init(struct vm *vm) {
     vm->linux_thread_count=1;
     vm->linux_current_thread=0;
     vm->elf_space->threads[0]=(struct linux_thread_state){
-        .cpu=vm->cpu,.fs_base=vm->linux_fs_base,.clear_tid=vm->linux_clear_tid,.active=true
+        .cpu=vm->cpu,.fs_base=vm->linux_fs_base,.clear_tid=vm->linux_clear_tid,
+        .signal_mask=vm->elf_signal_mask,.altstack_sp=vm->linux_altstack_sp,
+        .altstack_size=vm->linux_altstack_size,.altstack_flags=vm->linux_altstack_flags,.active=true
     };
 }
 static unsigned elf_thread_wake(struct vm *vm,uint64_t address,unsigned count,uint32_t mask) {
@@ -1177,6 +1297,10 @@ static bool elf_thread_schedule(struct vm *vm) {
     struct linux_thread_state *running=&vm->elf_space->threads[current];
     running->cpu=vm->cpu;
     running->fs_base=vm->linux_fs_base;
+    running->signal_mask=vm->elf_signal_mask;
+    running->altstack_sp=vm->linux_altstack_sp;
+    running->altstack_size=vm->linux_altstack_size;
+    running->altstack_flags=vm->linux_altstack_flags;
 #ifdef __x86_64__
     uint64_t seconds,nanos;
     uint64_t now=elf_monotonic_time(&seconds,&nanos)?seconds*1000000000+nanos:0;
@@ -1195,6 +1319,10 @@ static bool elf_thread_schedule(struct vm *vm) {
             vm->linux_current_thread=next;
             vm->cpu=thread->cpu;
             vm->linux_fs_base=thread->fs_base;
+            vm->elf_signal_mask=thread->signal_mask;
+            vm->linux_altstack_sp=thread->altstack_sp;
+            vm->linux_altstack_size=thread->altstack_size;
+            vm->linux_altstack_flags=thread->altstack_flags;
             return true;
         }
     }
@@ -1230,17 +1358,23 @@ static uint64_t elf_clone_thread(struct vm *vm,uint64_t flags,uint64_t stack,
     vm->cpu.r[AX]=tid;
     current->cpu=vm->cpu;
     current->fs_base=vm->linux_fs_base;
+    current->signal_mask=vm->elf_signal_mask;
+    current->altstack_sp=vm->linux_altstack_sp;
+    current->altstack_size=vm->linux_altstack_size;
+    current->altstack_flags=vm->linux_altstack_flags;
     current->active=true;
     struct linux_thread_state next={
         .cpu=vm->cpu,
         .fs_base=(flags&UINT64_C(0x80000))?tls:vm->linux_fs_base,
         .clear_tid=(flags&UINT64_C(0x200000))?child_address:0,
+        .signal_mask=vm->elf_signal_mask,.altstack_flags=2,
         .active=true
     };
     next.cpu.r[AX]=0;
     next.cpu.r[SP]=stack;
     next.cpu.tid=tid;
     next.cpu.retired=0;
+    next.cpu.linux_sigsys_frame=next.cpu.linux_sigsys_fp=0;
     vm->elf_space->threads[slot]=next;
     if (vm->linux_thread_count<=slot) vm->linux_thread_count=slot+1;
     return tid;
@@ -1356,7 +1490,7 @@ static bool elf_load(const struct executable *source,struct vm *vm) {
     if (phsize!=(vm->long_mode?56:32)||count>32||!range(ph,(size_t)count*phsize,f->size)) return false;
     if (!read_executable(source,ph,programs,(size_t)count*phsize)) return false;
     uint32_t bias=le16(d+16)==3?0x40000000u:0;
-    uint32_t lowest=UINT32_MAX,highest=0;
+    uint32_t lowest=UINT32_MAX,highest=0,first_writable=UINT32_MAX;
     const uint8_t *interp=NULL;
     for (unsigned i=0;i<count;++i) {
         const uint8_t *p=programs+i*phsize;
@@ -1373,10 +1507,17 @@ static bool elf_load(const struct executable *source,struct vm *vm) {
         va+=bias;
         if (va<lowest) lowest=va;
         if (va+memsz>highest) highest=va+memsz;
+        unsigned flags=le32(p+(vm->long_mode?4:24));
+        if((flags&2)&&va<first_writable)first_writable=va;
     }
     if (lowest==UINT32_MAX||entry>UINT32_MAX-bias) return false;
     entry+=bias;
     vm->base=lowest&~(uint32_t)4095;
+    uint32_t prefix_end=(first_writable==UINT32_MAX?highest:first_writable)&~(uint32_t)4095;
+    size_t immutable_prefix=prefix_end>vm->base?prefix_end-vm->base:0;
+    if(immutable_prefix<(16u<<20)||immutable_prefix>(512u<<20))immutable_prefix=0;
+    if(elf_load_shared&&(!interp||!vm->elf_child_process||!vm->long_mode||
+       immutable_prefix!=elf_load_shared||!elf_load_prefix||!elf_load_private))return false;
     uint8_t interpreter_header[64],interpreter_programs[32*56];
     struct file interpreter_file={0};
     struct executable interpreter_source={0};
@@ -1435,7 +1576,24 @@ static bool elf_load(const struct executable *source,struct vm *vm) {
     }
     if (highest<vm->base) return false;
     uint32_t image_size=highest-(uint32_t)vm->base;
-    if (interp) {
+    bool linux_abi=interp!=NULL;
+#ifdef __x86_64__
+    /* A static libc executable needs the same real Linux startup ABI as
+       a dynamic ELF. Keep the tiny legacy runner only for ELF images
+       without mapped program headers or the full x86-64 arena. */
+    if(!interp&&vm->long_mode&&extra_arena){
+        for(unsigned i=0;i<count;i++){
+            const uint8_t *p=programs+i*phsize;
+            if(le32(p)!=1)continue;
+            uint32_t off=le32(p+8),len=le32(p+32);
+            if(off<=ph&&ph-off<len&&((size_t)count*phsize)<=len-(ph-off)){
+                linux_abi=true;break;
+            }
+        }
+    }
+#endif
+    if(linux_abi)vm->elf_dynamic=true;
+    if (linux_abi) {
         if (!extra_arena||extra_capacity<=ELF_STACK_BYTES) return false;
         size_t available=extra_capacity-ELF_STACK_BYTES;
         image_size=available>UINT32_MAX?UINT32_MAX:(uint32_t)available;
@@ -1444,21 +1602,39 @@ static bool elf_load(const struct executable *source,struct vm *vm) {
         image_size&=~4095u;
         if (highest-vm->base>image_size||image_size-(highest-vm->base)<4095u) return false;
     }
-    if (interp) {
+    if (linux_abi) {
         arena=extra_arena;
         arena_size=(size_t)image_size+ELF_STACK_BYTES;
         arena_capacity=extra_capacity;
         /* ld.so uses the zeroed tail of its last load page for early allocations. */
-        memset(arena,0,((size_t)highest-(uint32_t)vm->base+4095)&~(size_t)4095);
+        size_t loaded=((size_t)highest-(uint32_t)vm->base+4095)&~(size_t)4095;
+        if(elf_load_shared>loaded||elf_load_shared>image_size)return false;
+        memset(arena+elf_load_shared,0,loaded-elf_load_shared);
         memset(arena+image_size,0,ELF_STACK_BYTES);
     } else if (!prepare_arena(image_size)) return false;
-    if (interp) {
+    if (linux_abi) {
         vm->elf_map_next=(highest+4095u)&~4095u;
         vm->elf_map_limit=vm->base+image_size;
+        if(!interp)vm->elf_brk_base=vm->elf_brk_current=vm->elf_map_next;
         vm->elf_space=vm->elf_child_process?&render_spaces[vm->pid-2]:&elf_initial_space;
         memset(vm->elf_space,0,sizeof(*vm->elf_space));
         vm->elf_space->storage=arena;
-        vm->elf_space->stack=arena+image_size;
+        vm->elf_space->stack=elf_load_shared?elf_load_private+image_size-elf_load_shared:arena+image_size;
+        vm->elf_space->immutable_prefix=immutable_prefix;
+        if(elf_load_shared){
+            vm->elf_space->physical_tail=elf_load_private;
+            vm->elf_space->shared_prefix=elf_load_prefix;
+            vm->elf_space->shared_size=vm->elf_space->frozen_prefix=elf_load_shared;
+        }
+        /* This contiguous prefix ends before the first writable PT_LOAD.
+           The ELF loader has populated its real pages; protect them from
+           guest writes unless the owner explicitly changes protection
+           before any immutable sharing starts. */
+        if(immutable_prefix){
+            size_t pages=immutable_prefix>>12;
+            memset(vm->elf_space->write_blocked,255,pages>>3);
+            if(pages&7)vm->elf_space->write_blocked[pages>>3]=(uint8_t)((1u<<(pages&7))-1);
+        }
         vm->elf_space->size=ARENA;
         if (!vm->elf_child_process) { memset(elf_sockets,0,sizeof(elf_sockets)); memset(wayland_connections,0,sizeof(wayland_connections)); }
         if (!vm->elf_child_process) memset(elf_watches,0,sizeof(elf_watches));
@@ -1477,12 +1653,15 @@ static bool elf_load(const struct executable *source,struct vm *vm) {
             off=le32(p+4); va=le32(p+8); filesz=le32(p+16); memsz=le32(p+20); flags=le32(p+24);
         }
         va+=bias;
-        if (va<vm->base||!range(va-vm->base,memsz,interp?image_size:STACK)||filesz>memsz||!range(off,filesz,f->size)) return false;
-        if (!read_executable(source,off,arena+va-vm->base,filesz)) return false;
+        if (va<vm->base||!range(va-vm->base,memsz,linux_abi?image_size:STACK)||filesz>memsz||!range(off,filesz,f->size)) return false;
+        size_t relative=va-vm->base;
+        size_t skip=relative<elf_load_shared?elf_load_shared-relative:0;
+        if(skip>filesz)skip=filesz;
+        if(skip<filesz&&!read_executable(source,off+skip,arena+relative+skip,filesz-skip))return false;
         if ((flags&1)&&entry>=va&&entry-va<filesz) { vm->cpu.code_start=va; vm->cpu.code_end=va+filesz; }
     }
     if (!vm->cpu.code_end) return false;
-    if (interp) {
+    if (linux_abi) {
         vm->elf_main_code_start=vm->cpu.code_start;
         vm->elf_main_code_end=vm->cpu.code_end;
         vm->elf_entry=entry;
@@ -1499,6 +1678,11 @@ static bool elf_load(const struct executable *source,struct vm *vm) {
                 vm->elf_phdr=bias+va+ph-offset;
         }
         if (!vm->elf_phdr) return false;
+        if(!interp){
+            vm->cpu.ip=entry;
+            vm->code[vm->code_count++]=(struct code_range){vm->elf_main_code_start,vm->elf_main_code_end};
+            return true;
+        }
         vm->cpu.code_start=vm->cpu.code_end=0;
         interpreter_entry+=interpreter_bias;
         for (unsigned i=0;i<interpreter_count;++i) {
@@ -2274,6 +2458,29 @@ static uint64_t read_pointer(const uint8_t *p,unsigned word) {
     if (word==1) return *p;
     if (word==2) return le16(p);
     return le32(p)|(word==8?(uint64_t)le32(p+4)<<32:0);
+}
+/* MOV moffs encodes the full linear offset in the instruction instead
+   of a ModRM byte. V8 emits REX.W A1/A3 with a true 64-bit JIT address. */
+static bool guest_moffs(struct vm *vm,unsigned op,unsigned width,bool fs_override){
+    uint32_t lo,hi=0;
+    if(!fetch(vm,4,&lo))return false;
+    if(vm->long_mode&&!vm->address_size_32&&!fetch(vm,4,&hi))return false;
+    uint64_t address=(uint64_t)lo|((uint64_t)hi<<32);
+    if(fs_override){if(address>UINT64_MAX-vm->linux_fs_base)return false;address+=vm->linux_fs_base;}
+    if(!(op&1))width=1;
+    if(op&2){
+        uint8_t *dst=memory(vm,address,width);
+        if(!dst)return false;
+        put_pointer(dst,vm->cpu.r[AX],width);
+    }else{
+        const uint8_t *src=read_memory(vm,address,width);
+        if(!src)return false;
+        uint64_t value=read_pointer(src,width);
+        if(width==1)vm->cpu.r[AX]=(vm->cpu.r[AX]&~UINT64_C(255))|value;
+        else if(width==2)vm->cpu.r[AX]=(vm->cpu.r[AX]&~UINT64_C(65535))|value;
+        else vm->cpu.r[AX]=value;
+    }
+    return true;
 }
 static void write_locale(uint8_t *target,const char *name) {
     do { *target++=(uint8_t)*name; *target++=0; } while (*name++);
@@ -3292,6 +3499,81 @@ static void guest_set_flags(struct vm *vm,uint64_t value){
     vm->cpu.carry=(value&1)!=0;vm->cpu.parity=(value&4)!=0;vm->cpu.auxiliary=(value&16)!=0;
     vm->cpu.zero=(value&64)!=0;vm->cpu.sign=(value&128)!=0;vm->cpu.direction=(value&1024)!=0;
     vm->cpu.overflow=(value&2048)!=0; /* Unprivileged POPF cannot change IOPL/IF. */
+}
+/* x86-64 Linux rt_sigframe: return address, 304-byte kernel ucontext,
+   128-byte siginfo, separately aligned legacy FXSAVE state. A seccomp
+   TRAP never executes the denied syscall: control is delivered to the
+   guest's registered handler, then restored only from that exact frame. */
+static const unsigned sigsys_gregs[16]={8,9,10,11,12,13,14,15,DI,SI,BP,BX,DX,AX,CX,SP};
+static bool elf_sigsys_deliver(struct vm *vm,uint32_t verdict){
+    if(!vm->long_mode||!vm->elf_dynamic||!vm->elf_space||vm->cpu.linux_sigsys_frame)return false;
+    const uint64_t sigbit=UINT64_C(1)<<30;
+    if(vm->elf_signal_mask&sigbit)return false;
+    uint8_t *action=vm->elf_space->signal_actions[30];
+    uint64_t handler=disk_le64(action),flags=disk_le64(action+8);
+    uint64_t restorer=disk_le64(action+16),mask=disk_le64(action+24);
+    if(handler<=1||!(flags&UINT64_C(0x4000000))||
+       !executable_address(vm,handler)||!executable_address(vm,restorer))return false;
+    uint64_t old_sp=vm->cpu.r[SP],top=old_sp;
+    bool on_alt=vm->linux_altstack_size&&old_sp>=vm->linux_altstack_sp&&
+        old_sp-vm->linux_altstack_sp<vm->linux_altstack_size;
+    if((flags&UINT64_C(0x8000000))&&!on_alt&&!(vm->linux_altstack_flags&2)&&
+       vm->linux_altstack_size>=2048&&vm->linux_altstack_sp<=UINT64_MAX-vm->linux_altstack_size)
+        top=vm->linux_altstack_sp+vm->linux_altstack_size;
+    else{if(top<128)return false;top-=128;} /* preserve the interrupted red zone */
+    if(top<1024)return false;
+    uint64_t fp=(top-512)&~UINT64_C(63);
+    uint64_t frame=((fp-440)&~UINT64_C(15))-8;
+    if(frame>fp||fp>UINT64_MAX-512)return false;
+    uint8_t *bytes=memory(vm,frame,(size_t)(fp+512-frame));
+    if(!bytes)return false;
+    memset(bytes,0,(size_t)(fp+512-frame));
+    uint8_t *uc=bytes+8,*mc=uc+40,*info=uc+304,*fx=bytes+(fp-frame);
+    put_pointer(bytes,restorer,8);
+    put_pointer(uc+16,vm->linux_altstack_sp,8);
+    put_u32(uc+24,on_alt?1u:(vm->linux_altstack_size?vm->linux_altstack_flags:2u));
+    put_pointer(uc+32,vm->linux_altstack_size,8);
+    uint64_t cpu_flags=guest_flags(vm),ip=vm->cpu.ip;
+    for(unsigned i=0;i<16;i++){
+        uint64_t v=vm->cpu.r[sigsys_gregs[i]];
+        if(sigsys_gregs[i]==CX)v=ip;
+        if(sigsys_gregs[i]==11)v=cpu_flags;
+        put_pointer(mc+8*i,v,8);
+    }
+    put_pointer(mc+128,ip,8);
+    put_pointer(mc+136,cpu_flags,8);
+    put_pointer(mc+144,UINT64_C(0x002b000000000033),8); /* user CS/SS */
+    put_pointer(mc+168,vm->elf_signal_mask,8);
+    put_pointer(mc+184,fp,8);
+    put_pointer(uc+296,vm->elf_signal_mask,8);
+    put_u32(info,31);put_u32(info+4,verdict&65535u);put_u32(info+8,1); /* SYS_SECCOMP */
+    put_pointer(info+16,ip,8);put_u32(info+24,(uint32_t)vm->cpu.r[AX]);put_u32(info+28,0xc000003eu);
+    memcpy(fx,vm->cpu.fx_legacy,160);
+    memcpy(fx+160,vm->cpu.xmm,256);
+    vm->cpu.linux_sigsys_frame=frame;vm->cpu.linux_sigsys_fp=fp;
+    vm->elf_signal_mask|=mask;
+    if(!(flags&UINT64_C(0x40000000)))vm->elf_signal_mask|=sigbit;
+    vm->elf_signal_mask&=~((UINT64_C(1)<<8)|(UINT64_C(1)<<18));
+    if(flags&UINT64_C(0x80000000))memset(action,0,32);
+    vm->cpu.r[AX]=0;vm->cpu.r[DI]=31;
+    vm->cpu.r[SI]=frame+8+304;vm->cpu.r[DX]=frame+8;
+    vm->cpu.r[SP]=frame;vm->cpu.ip=handler;vm->cpu.direction=false;
+    return true;
+}
+static bool elf_sigsys_return(struct vm *vm){
+    uint64_t frame=vm->cpu.linux_sigsys_frame,fp=vm->cpu.linux_sigsys_fp;
+    if(!frame||!fp||vm->cpu.r[SP]!=frame+8)return false;
+    const uint8_t *uc=read_memory(vm,frame+8,304),*fx=read_memory(vm,fp,512);
+    if(!uc||!fx)return false;
+    const uint8_t *mc=uc+40;
+    uint64_t ip=disk_le64(mc+128),sp=disk_le64(mc+120);
+    if(disk_le64(mc+184)!=fp||!executable_address(vm,ip)||!sp||!read_memory(vm,sp-1,1))return false;
+    for(unsigned i=0;i<16;i++)vm->cpu.r[sigsys_gregs[i]]=disk_le64(mc+8*i);
+    vm->cpu.ip=ip;guest_set_flags(vm,disk_le64(mc+136));
+    memcpy(vm->cpu.fx_legacy,fx,160);memcpy(vm->cpu.xmm,fx+160,256);
+    vm->elf_signal_mask=disk_le64(uc+296)&~((UINT64_C(1)<<8)|(UINT64_C(1)<<18));
+    vm->cpu.linux_sigsys_frame=vm->cpu.linux_sigsys_fp=0;
+    return true;
 }
 static bool guest_flags_stack(struct vm *vm,unsigned width,bool pop){
     if(pop){const uint8_t *p=read_memory(vm,vm->cpu.r[SP],width);if(!p)return false;
@@ -5230,6 +5512,7 @@ static struct render_slot {
     bool active;
     uint8_t *arena_storage;
     size_t arena_bytes;
+    char exec_path[GUEST_PATH_MAX];
 } render_slots[RENDER_SLOTS];
 static struct vm *elf_process_root;
 static uint64_t elf_proc_start_ticks(void){
@@ -5366,7 +5649,9 @@ static bool arena_vm_pinned(const struct retired_arena_range *range,const struct
     if(!vm)return false;
     if(vm->elf_space){
         const struct elf_address_space *space=vm->elf_space;
-        if(arena_overlap(range,space->storage,1)||arena_overlap(range,space->stack,ELF_STACK_BYTES))return true;
+        if(arena_overlap(range,space->shared_size?space->physical_tail:space->storage,1)||
+           arena_overlap(range,space->shared_prefix,space->shared_size)||
+           arena_overlap(range,space->stack,ELF_STACK_BYTES))return true;
         for(unsigned i=0;i<space->backing_count;i++){
             const struct elf_backing *b=&space->backing[i];
             if(arena_overlap(range,b->bytes,(size_t)(b->end-b->start)))return true;
@@ -5475,6 +5760,11 @@ static uint64_t scratch_alias_pd[3][512] __attribute__((aligned(4096)));
 static uint64_t scratch_alias_pt[1536][512] __attribute__((aligned(4096)));
 static struct retired_arena_range scratch_alias_parts[2];
 static size_t scratch_alias_size;
+/* A short-lived synchronous fork can borrow the parent's read-only
+   physical pages until the child writes. Each written page gets a real
+   private physical copy. The parent is suspended until child exit/exec. */
+static uint8_t *scratch_cow_origin,*scratch_cow_pool;
+static size_t scratch_cow_bytes,scratch_cow_capacity,scratch_cow_used;
 static uint64_t *scratch_alias_pdpt(void){
     return (uint64_t *)(uintptr_t)(pml4[0]&UINT64_C(0x000ffffffffff000));
 }
@@ -5489,11 +5779,37 @@ static void scratch_alias_reset(void){
     for(unsigned i=0;i<(scratch_alias_size+((1u<<30)-1))/(1u<<30);i++)pdpt[256+i]=0;
     scratch_alias_flush();
     scratch_alias_size=0;
+    scratch_cow_origin=scratch_cow_pool=NULL;
+    scratch_cow_bytes=scratch_cow_capacity=scratch_cow_used=0;
 }
-static uint8_t *scratch_alias_map(uint8_t *a,size_t na,uint8_t *b,size_t nb){
-    if(scratch_alias_size||!a||!b||!na||!nb||((uintptr_t)a|(uintptr_t)b|na|nb)&4095u||
-       na>SCRATCH_ALIAS_MAX||nb>SCRATCH_ALIAS_MAX-na)return NULL;
-    size_t total=na+nb;
+static bool scratch_cow_prepare(struct vm *vm,size_t offset,size_t length){
+    if(!scratch_cow_bytes||!vm->elf_space||
+       vm->elf_space->storage!=(uint8_t *)(uintptr_t)SCRATCH_ALIAS_BASE||
+       offset>=scratch_cow_bytes||!length)return true;
+    size_t end=length>scratch_cow_bytes-offset?scratch_cow_bytes:offset+length;
+    size_t first=offset>>12,last=(end-1)>>12,count=0;
+    for(size_t i=first;i<=last;i++)
+        if(!(scratch_alias_pt[i>>9][i&511]&2u))++count;
+    if(count>(scratch_cow_capacity-scratch_cow_used)/4096u)return false;
+    for(size_t i=first;i<=last;i++){
+        uint64_t *pte=&scratch_alias_pt[i>>9][i&511];
+        if(*pte&2u)continue;
+        uint8_t *physical=scratch_cow_pool+scratch_cow_used;
+        memcpy(physical,scratch_cow_origin+(i<<12),4096);
+        scratch_cow_used+=4096;
+        *pte=(uintptr_t)physical|3u;
+        uintptr_t address=(uintptr_t)SCRATCH_ALIAS_BASE+(i<<12);
+        __asm__ volatile("invlpg (%0)"::"r"(address):"memory");
+    }
+    return true;
+}
+static uint8_t *scratch_alias_map_prefix(uint8_t *prefix,size_t shared,
+                                         uint8_t *a,size_t na,uint8_t *b,size_t nb){
+    if(scratch_alias_size||!a||!na||(nb&&!b)||(shared&&!prefix)||
+       ((uintptr_t)prefix|(uintptr_t)a|(uintptr_t)b|shared|na|nb)&4095u||
+       shared>SCRATCH_ALIAS_MAX||na>SCRATCH_ALIAS_MAX-shared||
+       nb>SCRATCH_ALIAS_MAX-shared-na)return NULL;
+    size_t total=shared+na+nb;
     uint64_t *pdpt=scratch_alias_pdpt();
     unsigned dirs=(unsigned)((total+((1u<<30)-1))/(1u<<30));
     for(unsigned i=0;i<dirs;i++)if(pdpt[256+i])return NULL;
@@ -5501,8 +5817,11 @@ static uint8_t *scratch_alias_map(uint8_t *a,size_t na,uint8_t *b,size_t nb){
     memset(scratch_alias_pt,0,sizeof(scratch_alias_pt));
     for(size_t offset=0;offset<total;offset+=4096){
         unsigned table=(unsigned)(offset>>21),page=(unsigned)((offset>>12)&511);
-        uintptr_t physical=offset<na?(uintptr_t)a+offset:(uintptr_t)b+offset-na;
-        scratch_alias_pt[table][page]=(uint64_t)physical|3;
+        uintptr_t physical;
+        if(offset<shared)physical=(uintptr_t)prefix+offset;
+        else if(offset-shared<na)physical=(uintptr_t)a+offset-shared;
+        else physical=(uintptr_t)b+offset-shared-na;
+        scratch_alias_pt[table][page]=(uint64_t)physical|(offset<shared?1u:3u);
         if(!page)scratch_alias_pd[table>>9][table&511]=(uintptr_t)scratch_alias_pt[table]|3;
     }
     for(unsigned i=0;i<dirs;i++)pdpt[256+i]=(uintptr_t)scratch_alias_pd[i]|3;
@@ -5512,12 +5831,18 @@ static uint8_t *scratch_alias_map(uint8_t *a,size_t na,uint8_t *b,size_t nb){
     scratch_alias_size=total;
     return (uint8_t *)(uintptr_t)SCRATCH_ALIAS_BASE;
 }
+static uint8_t *scratch_alias_map(uint8_t *a,size_t na,uint8_t *b,size_t nb){
+    return scratch_alias_map_prefix(NULL,0,a,na,b,nb);
+}
 static bool scratch_alias_release(const struct vm *extra){
     if(!scratch_alias_size)return true;
     struct retired_arena_range virtual_range={(uint8_t *)(uintptr_t)SCRATCH_ALIAS_BASE,scratch_alias_size};
     if(arena_range_pinned(&virtual_range,extra)||
        arena_range_pinned(&scratch_alias_parts[0],extra)||
        arena_range_pinned(&scratch_alias_parts[1],extra))return false;
+    if(scratch_cow_bytes){
+        print("ELF root COW private pages ");number(scratch_cow_used>>12);print("\n");
+    }
     scratch_alias_reset();
     for(unsigned i=0;i<2;i++)arena_retire(scratch_alias_parts[i].base,scratch_alias_parts[i].size);
     arena_reclaim_root_tail(extra);
@@ -5525,13 +5850,58 @@ static bool scratch_alias_release(const struct vm *extra){
 }
 #else
 static void scratch_alias_reset(void){}
+static bool scratch_cow_prepare(struct vm *vm,size_t offset,size_t length){
+    (void)vm;(void)offset;(void)length;return true;
+}
 static uint8_t *scratch_alias_map(uint8_t *a,size_t na,uint8_t *b,size_t nb){
     (void)a;(void)na;(void)b;(void)nb;return NULL;
 }
 static bool scratch_alias_release(const struct vm *extra){(void)extra;return true;}
 #endif
 static const struct executable *running_elf;
+#ifdef __x86_64__
+/* One 1GiB supervisor-only alias window per scheduled ELF slot. Each
+ * mapping is a real physical readonly prefix plus private tail, not
+ * fabricated capacity. Physical backing pointers stay outside the view. */
+#define ELF_SHARE_PDPT 320u
+#define ELF_SHARE_BASE (UINT64_C(320)<<30)
+static uint64_t elf_share_pd[RENDER_SLOTS][512] __attribute__((aligned(4096)));
+static uint64_t elf_share_pt[RENDER_SLOTS][512][512] __attribute__((aligned(4096)));
+static bool elf_share_active[RENDER_SLOTS];
+static void elf_share_unmap(unsigned slot){
+    if(slot>=RENDER_SLOTS||!elf_share_active[slot])return;
+    scratch_alias_pdpt()[ELF_SHARE_PDPT+slot]=0;
+    elf_share_active[slot]=false;scratch_alias_flush();
+}
+static uint8_t *elf_share_map(unsigned slot,uint8_t *prefix,size_t shared,uint8_t *tail,size_t private_size){
+    if(slot>=RENDER_SLOTS||elf_share_active[slot]||!prefix||!tail||!shared||!private_size||
+       ((uintptr_t)prefix|(uintptr_t)tail|shared|private_size)&4095u||
+       shared>(1u<<30)||private_size>(1u<<30)-shared)return NULL;
+    uint64_t *pdpt=scratch_alias_pdpt();
+    if(pdpt[ELF_SHARE_PDPT+slot])return NULL;
+    size_t total=shared+private_size,pages=total>>12;
+    unsigned tables=(unsigned)((pages+511)/512);
+    for(unsigned i=0;i<tables;i++){
+        memset(elf_share_pt[slot][i],0,sizeof(elf_share_pt[slot][i]));
+        elf_share_pd[slot][i]=(uint64_t)(uintptr_t)elf_share_pt[slot][i]|3u;
+    }
+    for(unsigned i=tables;i<512;i++)elf_share_pd[slot][i]=0;
+    for(size_t page=0;page<pages;page++){
+        size_t off=page<<12;
+        uint8_t *physical=off<shared?prefix+off:tail+off-shared;
+        elf_share_pt[slot][page>>9][page&511]=(uint64_t)(uintptr_t)physical|(off<shared?1u:3u);
+    }
+    pdpt[ELF_SHARE_PDPT+slot]=(uint64_t)(uintptr_t)elf_share_pd[slot]|3u;
+    elf_share_active[slot]=true;scratch_alias_flush();
+    return (uint8_t *)(uintptr_t)(ELF_SHARE_BASE+((uint64_t)slot<<30));
+}
+#else
+static void elf_share_unmap(unsigned slot){(void)slot;}
+#endif
 static bool exec_pending,renderer_yield;
+static bool exec_same_image;
+static char exec_target[GUEST_PATH_MAX];
+static struct exfat_node exec_target_node;
 
 static char exec_strings[16384];
 static size_t exec_offsets[192],exec_count,exec_size;
@@ -5559,7 +5929,8 @@ static bool capture_exec(struct vm *vm,uint64_t argv,uint64_t envp) {
         memcpy(exec_strings+exec_size,s,n);
         exec_size+=n;
     }
-    if (!render||exec_count==192) return false;
+    if (!exec_count||exec_count==192) return false;
+    (void)render;
     if (!envp) return true;
     for (;exec_env_count<192;exec_env_count++) {
         const uint8_t *entry=read_memory(vm,envp+8*exec_env_count,8);
@@ -5586,19 +5957,38 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
     struct vm *task=&slot->task;
     struct elf_address_space *space=&render_spaces[slot-render_slots];
     size_t room=parent->elf_map_limit-parent->elf_map_next;
+    size_t shared=0;
+    uint64_t image_end=parent->elf_interp_base?parent->elf_interp_base:parent->elf_brk_base;
+    if(image_end<parent->base)return false;
+    if(!exec_same_image){
+        /* New image is independently validated by elf_load. A small image
+           need not reserve Chrome's huge immutable executable prefix. */
+        if(exec_target_node.length>UINT32_MAX)return false;
+        image_end=parent->base+exec_target_node.length;
+    }
+#ifdef __x86_64__
+    /* launch_renderer always loads running_elf, the exact same original
+       executable as the root. Share only its validated immutable prefix. */
+    if(exec_same_image&&parent==elf_process_root&&parent->elf_interp_base&&parent->elf_space&&parent->elf_space->immutable_prefix>=(16u<<20)&&
+       parent->elf_space->immutable_prefix<=(384u<<20)&&
+       parent->elf_space->immutable_prefix<=parent->elf_interp_base-parent->base)
+        shared=parent->elf_space->immutable_prefix;
+#endif
     unsigned active=0;
     for (unsigned i=0;i<RENDER_SLOTS;i++) active+=render_slots[i].pid!=0;
     /* Reserve enough for the ELF image, resources and initial heap when
        the equal split would leave the first renderer unable to map its data. */
     size_t capacity=room/(1+RENDER_SLOTS-active);
-    if (capacity<448u*1024*1024&&room>=896u*1024*1024)
-        capacity=448u*1024*1024;
+    size_t physical_floor=exec_same_image?((448u<<20)>shared?(448u<<20)-shared:64u<<20):(128u<<20);
+    if(capacity<physical_floor&&room>=physical_floor*2)capacity=physical_floor;
+    if(shared&&capacity>(512u<<20)-shared)capacity=(512u<<20)-shared;
     capacity&=~(size_t)4095;
     /* Allocate from actual >4GiB usable RAM when available. Each arena is
        disjoint, and remains reserved until the entire root execution ends. */
-    size_t high_slice=(high_remaining<(512u<<20)?high_remaining:(512u<<20))&~(size_t)4095;
-    size_t minimum=ELF_STACK_BYTES+parent->elf_interp_base-parent->base;
-    if(minimum<(448u<<20))minimum=448u<<20;
+    size_t target_physical=exec_same_image?((512u<<20)-shared):(192u<<20);
+    size_t high_slice=(high_remaining<target_physical?high_remaining:target_physical)&~(size_t)4095;
+    size_t minimum=ELF_STACK_BYTES+image_end-parent->base-shared;
+    if(minimum<physical_floor)minimum=physical_floor;
     int retired=arena_find_retired(minimum,forked);
     bool upper=retired>=0||(high_arena&&high_slice>=minimum);
     if(upper){
@@ -5606,7 +5996,7 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
            reservation. Apply the same 512MiB starting budget as a fresh
            high arena, while preserving the minimum real image size. */
         if(retired>=0){
-            size_t target=minimum>(512u<<20)?minimum:(512u<<20);
+            size_t target=minimum>target_physical?minimum:target_physical;
             target=(target+4095)&~(size_t)4095;
             capacity=retired_arena[retired].size<target?retired_arena[retired].size:target;
         }else capacity=high_slice;
@@ -5616,10 +6006,11 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
         if(room<=reserve)return false;
         if(capacity>room-reserve)capacity=(room-reserve)&~(size_t)4095;
     }
-    print("ELF child "); number(forked->pid); print(" capacity MiB "); number(capacity>>20);
+    print("ELF child ");number(forked->pid);print(" capacity MiB ");number((capacity+shared)>>20);
+    if(shared){print(" immutable shared MiB ");number(shared>>20);print(" private physical MiB ");number(capacity>>20);}
     if(upper)print(retired>=0&&!arena_is_high(retired_arena[retired].base)?" (reclaimed low physical RAM)":" (high physical RAM)");
     print("\n");
-    if (capacity<ELF_STACK_BYTES+parent->elf_interp_base-parent->base) return false;
+    if(capacity<ELF_STACK_BYTES+image_end-parent->base-shared)return false;
     uint64_t previous_limit=parent->elf_map_limit;
     size_t previous_high=high_remaining;
     uint8_t *saved_extra=extra_arena,*saved_arena=arena;
@@ -5633,6 +6024,23 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
         slot->arena_storage=extra_arena;slot->arena_bytes=capacity;
     }
     extra_capacity=capacity;
+#ifdef __x86_64__
+    if(shared){
+        uint8_t *physical=extra_arena;
+        uint8_t *prefix=parent->elf_space->storage;
+        uint8_t *view=elf_share_map((unsigned)(slot-render_slots),prefix,shared,physical,capacity);
+        if(!view){
+            if(retired>=0)arena_retire(physical,capacity);
+            parent->elf_map_limit=previous_limit;high_remaining=previous_high;
+            slot->arena_storage=NULL;slot->arena_bytes=0;
+            extra_arena=saved_extra;extra_capacity=saved_capacity;
+            return false;
+        }
+        parent->elf_space->frozen_prefix=shared;
+        elf_load_shared=shared;elf_load_prefix=prefix;elf_load_private=physical;
+        extra_arena=view;extra_capacity=capacity+shared;
+    }
+#endif
     memset(task,0,sizeof(*task));
     task->pid=forked->pid;task->elf_start_ticks=forked->elf_start_ticks;task->pid_namespace=forked->pid_namespace;
     task->pid_local=forked->pid_local;task->parent_pid=forked->parent_pid;
@@ -5642,10 +6050,14 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
     task->linux_thread_serial=task->pid-1;
     task->elf_child_process=true;
     task->userns=forked->userns;
-    task->elf_path=parent->elf_path;
+    strcopy(slot->exec_path,exec_target,sizeof(slot->exec_path));
+    task->elf_path=slot->exec_path;
     put_pointer(task->cpu.fx_legacy,0x037f,2);
     put_pointer(task->cpu.fx_legacy+24,0x1f80,4);
-    bool ok=elf_load(running_elf,task)&&task->elf_dynamic;
+    struct file target_file={slot->exec_path,NULL,(size_t)exec_target_node.length};
+    struct executable target_source={.file=&target_file,.node=&exec_target_node};
+    bool ok=elf_load(exec_same_image?running_elf:&target_source,task)&&task->elf_dynamic;
+    elf_load_shared=0;elf_load_prefix=elf_load_private=NULL;
     if (ok) {
         task->null_stdio=forked->null_stdio;
         task->elf_closed_stdio=forked->elf_closed_stdio;
@@ -5696,8 +6108,9 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
         memcpy(stack+n,aux,sizeof(aux));
         security_nonce((uint8_t *)stack+4000);
         slot->stack=task->cpu.r[SP]=base;
-        print("ELF renderer launched\n");
+        print("ELF renderer launched\n");print("ELF exec path ");print(task->elf_path);print("\n");
     } else {
+        if(shared)elf_share_unmap((unsigned)(slot-render_slots));
         if(retired>=0)arena_retire(slot->arena_storage,slot->arena_bytes);
         slot->arena_storage=NULL;slot->arena_bytes=0;
         parent->elf_map_limit=previous_limit;high_remaining=previous_high;
@@ -5706,10 +6119,40 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
     arena=saved_arena; arena_size=saved_size; arena_capacity=saved_max;
     return ok;
 }
+/* The internal process reaper owns children whose virtual parent has
+   exited. A dead parent cannot wait for them, and their PID must not
+   be confused with a later process assigned that slot. Live orphans
+   retain their isolated address space until they actually exit. */
+static void elf_reap_orphan_slot(struct render_slot *slot){
+    if(!slot->pid||slot->active||slot->parent_pid)return;
+    print("ELF orphan reaped pid ");number(slot->pid);print("\n");
+    arena_retire(slot->arena_storage,slot->arena_bytes);
+    slot->arena_storage=NULL;slot->arena_bytes=0;
+    slot->pid=slot->parent_pid=slot->pid_for_parent=0;
+}
+static void elf_adopt_orphans(unsigned parent){
+    for(unsigned i=0;i<RENDER_SLOTS;i++){
+        struct render_slot *child=&render_slots[i];
+        if(!child->pid||child->parent_pid!=parent)continue;
+        child->parent_pid=0;child->task.parent_pid=0;child->task.parent_visible_pid=0;
+        elf_reap_orphan_slot(child);
+    }
+}
 static void renderer_step(struct render_slot *slot) {
     struct vm *task=&slot->task;
     struct elf_address_space *space=task->elf_space;
     renderer_yield=false;
+#ifdef __x86_64__
+    /* A scheduled single-thread process can sleep without monopolizing
+       the kernel interpreter. Resume only when the real deadline expires. */
+    if(task->linux_thread_count==1&&space->threads[0].waiting&&space->threads[0].wake_ns&&
+       !space->threads[0].wait_address){
+        uint64_t sec,ns;
+        if(elf_monotonic_time(&sec,&ns)&&sec*1000000000+ns<space->threads[0].wake_ns)return;
+        space->threads[0].waiting=false;space->threads[0].wake_ns=0;
+        task->cpu.r[AX]=0;
+    }
+#endif
     uint8_t *saved=arena;
     size_t size=arena_size,capacity=arena_capacity;
     arena=space->storage;
@@ -5722,9 +6165,14 @@ static void renderer_step(struct render_slot *slot) {
     const uint8_t *op=read_memory(task,task->instruction_start,8);
     if (!ok&&op) {print(" BYTES_LE ");print_guest_address(disk_le64(op));}
     print(" status ");number(task->cpu.exit_code);print("\n");
+    tmp_unlock_owner(task->pid,0);
     for(unsigned i=0;i<ELF_FD_SLOTS;i++) drop_file(&task->linux_files[i]);
     slot->status=ok?(task->cpu.exit_code&255u)<<8:4;
     slot->active=false;
+    elf_share_unmap((unsigned)(slot-render_slots));
+    elf_adopt_orphans(slot->pid);
+    elf_reap_orphan_slot(slot);
+    arena_reclaim_root_tail(NULL);
 }
 
 static void elf_child_identity(struct vm *child,const struct vm *parent,unsigned pid,bool newpid){
@@ -5744,23 +6192,29 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
     if(!root||root==parent||!root->elf_space||!parent->elf_space)return -11;
     struct elf_address_space *old=parent->elf_space,*space=&render_spaces[index];
     size_t used=(size_t)(parent->elf_map_next-parent->base),high=ELF_STACK_BYTES;
+    size_t shared=0;
+#ifdef __x86_64__
+    if(old->immutable_prefix>=(16u<<20)&&old->immutable_prefix<=used&&
+       old->immutable_prefix<=(512u<<20))shared=old->immutable_prefix;
+#endif
+    size_t private_used=used-shared;
     for(unsigned i=0;i<old->backing_count;i++)if(!old->backing[i].shared&&old->backing[i].bytes){
         size_t count=(size_t)(old->backing[i].end-old->backing[i].start);
         if(count>SIZE_MAX-high)return -12;
         high+=count;
     }
     size_t room=(size_t)(root->elf_map_limit-root->elf_map_next);
-    if(used>SIZE_MAX-high||high+used>SIZE_MAX-(64u<<20))return -12;
-    size_t need=used+high+(64u<<20);
+    if(private_used>SIZE_MAX-high||high+private_used>SIZE_MAX-(64u<<20))return -12;
+    size_t need=private_used+high+(64u<<20);
     /* The full copy is mandatory; the 64 MiB growth margin is aspirational.
        A physically real smaller arena may still launch the process with at
        least 8 MiB additional growth, rather than failing on its margin. */
-    size_t minimum=(used+high+(8u<<20)+4095u)&~(size_t)4095;
+    size_t minimum=(private_used+high+(8u<<20)+4095u)&~(size_t)4095;
     /* A large process gets a two-times growth target when real contiguous
        memory can provide it without reserving the next large child's space.
        Keep minimum viable size and isolation when physical RAM is scarce. */
     size_t preferred=need;
-    if(need>=(448u<<20)&&need<=SIZE_MAX/2)preferred=need*2;
+    if(!shared&&need>=(448u<<20)&&need<=SIZE_MAX/2)preferred=need*2;
     /* Nested children use disjoint backing from either validated RAM arena;
        page sharing happens only through existing shared mappings. */
     unsigned available=0;for(unsigned i=0;i<RENDER_SLOTS;i++)available+=render_slots[i].pid==0;
@@ -5768,6 +6222,7 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
        entire arena to a last child: preserve its future thread/heap space. */
     size_t reserve=384u<<20;
     print("ELF nested fork parent ");number(parent->pid);
+    if(shared){print(" immutable shared MiB ");number(shared>>20);print(" private");}
     print(" need MiB ");number((need+((1u<<20)-1))>>20);
     print(" target MiB ");number((preferred+((1u<<20)-1))>>20);
     print(" root free MiB ");number(room>>20);
@@ -5799,33 +6254,39 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
     bool upper=retired>=0||(high_arena&&minimum<=high_remaining);
     size_t capacity;
     if(upper){
-        if(retired>=0)capacity=retired_arena[retired].size;
+        if(retired>=0)capacity=shared&&need<retired_arena[retired].size?need:retired_arena[retired].size;
         else{
-            capacity=high_remaining<(512u<<20)?high_remaining:(512u<<20);
+            capacity=shared?(high_remaining<need?high_remaining:need):
+                (high_remaining<(512u<<20)?high_remaining:(512u<<20));
             if(capacity<need)capacity=need<=high_remaining?need:high_remaining;
-            if(preferred>need&&preferred<=high_remaining&&need<=high_remaining-preferred)capacity=preferred;
+            if(preferred>need&&preferred<=high_remaining&&need<=(high_remaining-preferred)/2)capacity=preferred;
             capacity=(capacity+4095)&~(size_t)4095;
             if(capacity>high_remaining)capacity=high_remaining&~(size_t)4095;
             if(capacity<minimum)return -12;
         }
     }else{
         if(room<=reserve||minimum>room-reserve)return -12;
-        capacity=room/(available+1u);
+        capacity=shared?need:room/(available+1u);
         if(capacity<need)capacity=need<=room-reserve?need:room-reserve;
-        if(preferred>need&&preferred<=room-reserve&&need<=room-reserve-preferred)capacity=preferred;
+        if(preferred>need&&preferred<=room-reserve&&need<=(room-reserve-preferred)/2)capacity=preferred;
         capacity=(capacity+4095)&~(size_t)4095;
         if(capacity>room-reserve)capacity=(room-reserve)&~(size_t)4095;
         if(capacity<minimum)return -12;
     }
+    if(shared&&(shared>=(1u<<30)||capacity>(1u<<30)-shared)){
+        size_t constrained=(1u<<30)-shared;
+        if(constrained<minimum)return -12;
+        capacity=constrained;
+    }
     if(capacity<need){
-        print("ELF fork reduced growth margin MiB ");number((capacity-used-high)>>20);print("\n");
+        print("ELF fork reduced growth margin MiB ");number((capacity-private_used-high)>>20);print("\n");
     }
     if((flags&0x1000000u)&&!memory(parent,child_tid,4))return -14;
     uint64_t prior_limit=root->elf_map_limit;
     size_t prior_high=high_remaining;
     uint8_t *storage;
     if(upper){
-        if(retired>=0)storage=arena_take_retired(retired);
+        if(retired>=0)storage=arena_take_retired_prefix(retired,capacity);
         else{high_remaining-=capacity;storage=high_arena+high_remaining;}
         slot->arena_storage=storage;slot->arena_bytes=capacity;
         print(arena_is_high(storage)?"ELF nested high physical RAM MiB ":"ELF nested reclaimed low RAM MiB ");
@@ -5845,16 +6306,39 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
     child->linux_thread_count=child->linux_current_thread=0;
     memset(space->threads,0,sizeof(space->threads));
     child->linux_clear_tid=(flags&0x200000u)?child_tid:0;
-    space->storage=storage;
-    size_t low=capacity-high;child->elf_map_limit=child->base+low;
-    space->stack=space->storage+low;
-    memcpy(space->storage,old->storage,used);memcpy(space->stack,old->stack,ELF_STACK_BYTES);
+    space->storage=storage;space->physical_tail=NULL;space->shared_prefix=NULL;space->shared_size=0;space->frozen_prefix=0;
+    size_t low=capacity-high;
+    if(shared){
+#ifdef __x86_64__
+        uint8_t *prefix=old->shared_size?old->shared_prefix:old->storage;
+        uint8_t *view=elf_share_map(index,prefix,shared,storage,capacity);
+        if(!view){
+            if(retired>=0)arena_retire(storage,capacity);
+            slot->arena_storage=NULL;slot->arena_bytes=0;
+            root->elf_map_limit=prior_limit;high_remaining=prior_high;return -12;
+        }
+        space->storage=view;space->physical_tail=storage;space->shared_prefix=prefix;
+        space->shared_size=shared;space->frozen_prefix=shared;old->frozen_prefix=shared;
+        size_t pages=shared>>12;
+        memset(old->write_blocked,255,pages>>3);memset(space->write_blocked,255,pages>>3);
+        if(pages&7){
+            uint8_t mask=(uint8_t)((1u<<(pages&7))-1);
+            old->write_blocked[pages>>3]|=mask;space->write_blocked[pages>>3]|=mask;
+        }
+        print("ELF immutable prefix shared MiB ");number(shared>>20);
+        print(" physical private MiB ");number(capacity>>20);print("\n");
+#endif
+    }
+    child->elf_map_limit=child->base+shared+low;
+    space->stack=storage+low;
+    memcpy(storage,old->storage+shared,private_used);memcpy(space->stack,old->stack,ELF_STACK_BYTES);
     uint8_t *next=space->stack+ELF_STACK_BYTES;
     for(unsigned i=0;i<space->backing_count;i++){
         struct elf_backing *b=&space->backing[i];if(b->shared||!b->bytes)continue;
         size_t count=(size_t)(b->end-b->start);memcpy(next,b->bytes,count);b->bytes=next;next+=count;
     }
     if(flags&0x1000000u){uint8_t *at=memory(child,child_tid,4);if(!at){
+        elf_share_unmap(index);
         if(retired>=0)arena_retire(slot->arena_storage,slot->arena_bytes);
         slot->arena_storage=NULL;slot->arena_bytes=0;
         root->elf_map_limit=prior_limit;high_remaining=prior_high;return -14;}put_u32(at,child->cpu.tid);}
@@ -5870,8 +6354,12 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
 static int elf_shared_vfork(struct vm *parent,uint64_t flags,uint64_t stack,uint64_t tls){
     static struct vm child;
     const uint64_t required=UINT64_C(0x4311),set_tls=UINT64_C(0x80000);
-    if((flags&~set_tls)!=required||parent->elf_vfork_child||!parent->elf_space||
-        !parent->userns.depth||!(parent->userns.effective&ORUX_NS_CHROOT))return -1;
+    bool shared_fs=(flags&~set_tls)==required;
+    bool spawn=(flags&~set_tls)==UINT64_C(0x4111);
+    if((!shared_fs&&!spawn)||parent->elf_vfork_child||!parent->elf_space)return -1;
+    if(shared_fs&&(!parent->userns.depth||!(parent->userns.effective&ORUX_NS_CHROOT)))return -1;
+    if(spawn&&parent!=elf_process_root&&
+       (parent->pid<2||parent->pid>=2+RENDER_SLOTS||parent!=&render_slots[parent->pid-2].task))return -11;
     if(!stack||stack<8||!memory(parent,stack-8,8))return -14;
     if((flags&set_tls)&&!memory(parent,tls,1))return -14;
     unsigned index=0;while(index<RENDER_SLOTS&&render_slots[index].pid)++index;
@@ -5880,8 +6368,14 @@ static int elf_shared_vfork(struct vm *parent,uint64_t flags,uint64_t stack,uint
     /* CLONE_VM: same address space; CLONE_FS: same cwd and sealed-root
        object; CLONE_VFORK: parent remains suspended until actual child exit. */
     child.elf_vfork_child=true;child.elf_child_process=true;
-    child.elf_shared_seal=parent->elf_shared_seal?parent->elf_shared_seal:&parent->elf_fs_sealed;
-    child.elf_shared_cwd=guest_cwd(parent);
+    child.elf_fs_sealed=guest_fs_sealed(parent);
+    if(shared_fs){
+        child.elf_shared_seal=parent->elf_shared_seal?parent->elf_shared_seal:&parent->elf_fs_sealed;
+        child.elf_shared_cwd=guest_cwd(parent);
+    }else{
+        child.elf_shared_seal=NULL;child.elf_shared_cwd=NULL;
+        strcopy(child.elf_cwd,guest_cwd_const(parent),sizeof(child.elf_cwd));
+    }
     elf_child_identity(&child,parent,index+2,false);
     child.cpu.r[AX]=0;child.cpu.r[SP]=stack;
     child.linux_thread_count=child.linux_current_thread=0;child.linux_clear_tid=0;
@@ -5891,10 +6385,19 @@ static int elf_shared_vfork(struct vm *parent,uint64_t flags,uint64_t stack,uint
         if(f->socket)++elf_sockets[f->socket-1].references;
         if(f->temporary)++elf_tmp_files[f->temp_slot-1].refs;
     }
+    exec_pending=false;
     bool exited=interpret_loop(&child,stack);
+    bool did_exec=exec_pending;
+    /* Reserve fresh physical storage from the root allocator, not the
+       spawning process's private arena. Inherited credentials and file
+       descriptors still originate from the actual parent/child. */
+    slot->active=did_exec&&launch_renderer(elf_process_root,&child,slot);
+    exec_pending=false;
+    if(!slot->active)tmp_unlock_owner(child.pid,0);
     for(unsigned i=0;i<ELF_FD_SLOTS;i++)drop_file(&child.linux_files[i]);
+    if(did_exec&&!slot->active)return -12;
     slot->pid=child.pid;slot->parent_pid=parent->pid;slot->pid_for_parent=child.pid;
-    slot->active=false;slot->status=exited?(child.cpu.exit_code&255u)<<8:4;
+    slot->status=exited?(child.cpu.exit_code&255u)<<8:4;
     return (int)slot->pid_for_parent;
 }
 
@@ -5939,8 +6442,85 @@ static int elf_fork(struct vm *parent,uint64_t flags,uint64_t child_tid_address,
        the same reference-checked retired pool or fresh high arena. */
     bool scratch_is_alias=false;
     uint8_t *scratch_storage=NULL,*scratch_private=NULL;
-    size_t scratch_room=room,scratch_private_room=0;
-    if(!range(used,private_bytes,room)){
+    size_t scratch_room=room,scratch_private_room=0,scratch_shared=0;
+#ifdef __x86_64__
+    /* A synchronous child normally execs immediately. Under real memory
+       pressure, map the validated immutable ELF prefix read-only, and
+       copy only private pages into one or two physical reservations.
+       The parent is suspended, and writable memory is never aliased. */
+    if(!scratch_alias_size&&space->immutable_prefix>=(16u<<20)&&space->immutable_prefix<=used&&
+       used-space->immutable_prefix<=SIZE_MAX-private_bytes-(64u<<20)-4095u){
+        size_t shared=space->immutable_prefix;
+        size_t minimum=(used-shared+private_bytes+(8u<<20)+4095u)&~(size_t)4095;
+        size_t target=(used-shared+private_bytes+(64u<<20)+4095u)&~(size_t)4095;
+        size_t low_avail=room>(128u<<20)?room-(128u<<20):0;
+        size_t high_avail=high_arena?high_remaining:0;
+        int retired=arena_find_retired(minimum,parent);
+        if(retired>=0){
+            size_t capacity=retired_arena[retired].size<target?retired_arena[retired].size:target;
+            uint8_t *actual=arena_take_retired_prefix(retired,capacity);
+            scratch_storage=scratch_alias_map_prefix(space->storage,shared,actual,capacity,NULL,0);
+            if(!scratch_storage)arena_retire(actual,capacity);
+            else scratch_room=shared+capacity;
+        }else if(minimum<=high_avail+low_avail){
+            size_t capacity=target<high_avail+low_avail?target:high_avail+low_avail;
+            capacity&=~(size_t)4095;
+            size_t hi=capacity<high_avail?capacity:high_avail;
+            size_t lo=capacity-hi;
+            uint8_t *upper=hi?high_arena+high_remaining-hi:NULL;
+            uint8_t *lower=lo?space->storage+(parent->elf_map_limit-parent->base)-lo:NULL;
+            scratch_storage=hi?scratch_alias_map_prefix(space->storage,shared,upper,hi,lower,lo):
+                               scratch_alias_map_prefix(space->storage,shared,lower,lo,NULL,0);
+            if(scratch_storage){
+                parent->elf_map_limit-=lo;high_remaining-=hi;
+                scratch_room=shared+capacity;
+            }
+        }
+        if(scratch_storage){
+            scratch_is_alias=true;scratch_shared=shared;space->frozen_prefix=shared;
+            print("ELF root fork immutable shared MiB ");number(shared>>20);
+            print(" private physical MiB ");number((scratch_room-shared)>>20);print("\n");
+        }
+    }
+#endif
+#ifdef __x86_64__
+    if(!scratch_storage&&!scratch_alias_size&&!range(used,private_bytes,room)&&
+       used>=(64u<<20)&&!(used&4095u)&&used<=SCRATCH_ALIAS_MAX-(64u<<20)&&
+       private_bytes<=SCRATCH_ALIAS_MAX-used-(64u<<20)&&
+       used+private_bytes+(64u<<20)>room+high_remaining&&
+       arena_find_retired(used+private_bytes+(64u<<20),parent)<0){
+        /* No full private copy fits. Allocate a bounded actual private
+           pool plus writable growth, stack and nonshared high backings.
+           The child's writes are intercepted before any pointer is
+           returned, including fixed mmap writes. No parent page mutates. */
+        size_t mapped=(private_bytes+(16u<<20)+4095u)&~(size_t)4095;
+        size_t cow_pool=32u<<20;
+        if(mapped<=SCRATCH_ALIAS_MAX-used&&mapped<=SIZE_MAX-cow_pool){
+            size_t capacity=mapped+cow_pool;
+            int retired=arena_find_retired(capacity,parent);
+            uint8_t *physical=NULL;
+            bool upper=false;
+            if(retired>=0)physical=arena_take_retired_prefix(retired,capacity);
+            else if(high_arena&&high_remaining>=capacity){
+                physical=high_arena+high_remaining-capacity;upper=true;
+            }else if(room>(16u<<20)&&capacity<=room-(16u<<20))
+                physical=space->storage+(parent->elf_map_limit-parent->base)-capacity;
+            if(physical){
+                scratch_storage=scratch_alias_map_prefix(space->storage,used,physical,mapped,NULL,0);
+                if(scratch_storage){
+                    if(retired<0){if(upper)high_remaining-=capacity;else parent->elf_map_limit-=capacity;}
+                    scratch_alias_parts[0].size=capacity;
+                    scratch_cow_origin=space->storage;scratch_cow_pool=physical+mapped;
+                    scratch_cow_bytes=used;scratch_cow_capacity=cow_pool;scratch_cow_used=0;
+                    scratch_is_alias=true;scratch_shared=used;scratch_room=used+mapped;
+                    print("ELF root fork COW borrowed MiB ");number(used>>20);
+                    print(" private pool MiB ");number(capacity>>20);print("\n");
+                }else if(retired>=0)arena_retire(physical,capacity);
+            }
+        }
+    }
+#endif
+    if(!scratch_storage&&!range(used,private_bytes,room)){
         if(used>SIZE_MAX-private_bytes||used+private_bytes>SIZE_MAX-(64u<<20)-4095u)return -12;
         size_t minimum=(used+private_bytes+(64u<<20)+4095u)&~(size_t)4095;
         size_t low_need=(used+ELF_STACK_BYTES+(64u<<20)+4095u)&~(size_t)4095;
@@ -6009,7 +6589,7 @@ static int elf_fork(struct vm *parent,uint64_t flags,uint64_t child_tid_address,
     size_t capacity=scratch_room-(scratch_private?ELF_STACK_BYTES:private_bytes);
     child.elf_map_limit=child.base+capacity;
     child_space.stack=child_space.storage+capacity;
-    memcpy(child_space.storage,space->storage,used);
+    memcpy(child_space.storage+scratch_shared,space->storage+scratch_shared,used-scratch_shared);
     memcpy(child_space.stack,space->stack,ELF_STACK_BYTES);
     uint8_t *private_storage=scratch_private?scratch_private:child_space.stack+ELF_STACK_BYTES;
     for (unsigned i=0;i<child_space.backing_count;++i) {
@@ -6056,9 +6636,12 @@ static int elf_fork(struct vm *parent,uint64_t flags,uint64_t child_tid_address,
         arena_reclaim_root_tail(&child);
     }
     slot->active=exec_pending&&launch_renderer(parent,&child,slot);
+    if(!slot->active)tmp_unlock_owner(child.pid,0);
     for (unsigned i=0;i<ELF_FD_SLOTS;++i)
-        if (child.linux_files[i].open&&child.linux_files[i].temporary)
+        if (child.linux_files[i].open&&child.linux_files[i].temporary){
+            tmp_close_lock(&child,&child.linux_files[i]);
             elf_tmp_release(child.linux_files[i].temp_slot);
+        }
     for (unsigned i=0;i<ELF_FD_SLOTS;++i)
         if (child.linux_files[i].open&&child.linux_files[i].socket)
             elf_socket_close(child.linux_files[i].socket);
@@ -6232,7 +6815,11 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
         }
         if (vm->windows&&!vm->parked&&fuel&&!(fuel&1048575)&&guest_cancel_requested()&&
             !console_interrupt(vm)) return true;
-        if (vm->elf_dynamic&&fuel&&!(fuel&65535)) {
+        /* Bound cooperative process/thread latency. A Chrome renderer
+           or browser doing expensive interpreted JIT work must not park
+           the network service for an entire oversized 64K-instruction
+           quantum. Every process still executes on actual guest time. */
+        if (vm->elf_dynamic&&fuel&&!(fuel&8191)) {
             if (vm->linux_thread_count>1) (void)elf_thread_schedule(vm);
             if (vm->elf_child_process&&vm->pid>=2&&vm->pid<2+RENDER_SLOTS&&vm==&render_slots[vm->pid-2].task) { renderer_yield=true; return true; }
             if (!vm->elf_child_process)
@@ -6303,6 +6890,28 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                 /* REX.W overrides operand-size prefixes in the TLS MOV sequence. */
                 fs_override=true;
                 op=prefix;
+            } else if(prefix>=0x48&&prefix<=0x4f){
+                /* REX.W overrides 66 for legacy integer operations with
+                   operand-size selection, not for mandatory SIMD prefixes.
+                   Decode the real 64-bit operation through the normal path,
+                   preserving RIP-relative length and FS/address-size state. */
+                uint64_t after_rex=vm->cpu.ip;
+                uint32_t legacy=0,ext=0;
+                bool wide=false;
+                if(fetch(vm,1,&legacy)){
+                    wide=(legacy<=0x3d&&((legacy&7)==1||(legacy&7)==3||(legacy&7)==5))||
+                         legacy==0x81||legacy==0x83||legacy==0x85||legacy==0x87||
+                         legacy==0x89||legacy==0x8b||legacy==0x8d||legacy==0xa9||
+                         (legacy>=0xa0&&legacy<=0xa3)||
+                         (legacy>=0xb8&&legacy<=0xbf)||legacy==0xc1||legacy==0xc7||
+                         legacy==0xd1||legacy==0xd3||legacy==0xf7;
+                    if(legacy==0x0f&&fetch(vm,1,&ext))
+                        wide=(ext>=0x40&&ext<=0x4f)||ext==0xaf||ext==0xb1||
+                             ext==0xb6||ext==0xb7||ext==0xbc||ext==0xbd||
+                             ext==0xbe||ext==0xbf||ext==0xc1;
+                }
+                if(wide){op=prefix;vm->cpu.ip=after_rex;}
+                else vm->cpu.ip=after_first;
             } else vm->cpu.ip=after_first;
         }
 #ifdef __x86_64__
@@ -6675,6 +7284,10 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
             if (next>=0x40&&next<=0x4f) {
                 integer_rex=next&15;
                 if (!fetch(vm,1,&integer_opcode)) break;
+            }
+            if(integer_opcode>=0xa0&&integer_opcode<=0xa3&&!word_locked){
+                if(!guest_moffs(vm,integer_opcode,(integer_rex&8)?8:2,fs_override))break;
+                continue;
             }
             if((integer_opcode==0x9c||integer_opcode==0x9d)&&!word_locked){
                 if(!guest_flags_stack(vm,2,integer_opcode==0x9d))break;
@@ -8295,6 +8908,10 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
             vm->cpu.sign=(result&signbit)!=0; vm->cpu.overflow=((left^right)&(left^result)&signbit)!=0;
             continue;
         }
+        if(op>=0xa0&&op<=0xa3){
+            if(!guest_moffs(vm,op,(vm->long_mode&&(rex&8))?8:4,fs_override))break;
+            continue;
+        }
         if (op==0xa9) {
             uint32_t immediate;
             if (!fetch(vm,4,&immediate)) break;
@@ -8370,10 +8987,21 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         r[AX]=(uint64_t)(int64_t)-(int)error;continue;}
                     if(action==ORUX_SC_TRACE||action==ORUX_SC_USER_NOTIF){
                         r[AX]=(uint64_t)(int64_t)-38;continue;}
-                    /* SIGSYS delivery and user notification broker are not yet
-                       implemented: kill conservatively instead of allowing. */
-                    if(action!=ORUX_SC_ALLOW&&action!=ORUX_SC_LOG){vm->cpu.exit_code=159;return true;}
+                    if(action==ORUX_SC_TRAP){
+                        print("ELF seccomp SIGSYS pid ");number(vm->pid);print(" syscall ");number((uint32_t)r[AX]);
+                        print(" data ");number(result&65535u);print("\n");
+                        if(elf_sigsys_deliver(vm,result))continue;
+                    }
+                    /* Fatal actions and undeliverable traps remain denied. */
+                    if(action!=ORUX_SC_ALLOW&&action!=ORUX_SC_LOG){
+                        print("ELF seccomp denied pid ");number(vm->pid);print(" syscall ");number((uint32_t)r[AX]);
+                        print(" action ");print_guest_address(action);print("\n");
+                        vm->cpu.exit_code=159;return true;}
                     if(action==ORUX_SC_LOG){print("ELF seccomp audit syscall ");number((uint32_t)r[AX]);print("\n");}
+                }
+                if(r[AX]==15&&vm->elf_dynamic){
+                    if(elf_sigsys_return(vm))continue;
+                    vm->cpu.exit_code=139;return true;
                 }
                 if(guest_fs_sealed(vm)&&elf_path_syscall(r[AX])&&!sealed_proc_audit(vm,r)){
                     if(vm->elf_path&&eq(vm->elf_path,"/opt/google/chrome/chrome")&&
@@ -8391,7 +9019,10 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     }else r[AX]=(uint64_t)(int64_t)-2;
                     continue;
                 }
-                if(vm->elf_vfork_child&&(r[AX]==59||r[AX]==322)){
+                /* The special CLONE_FS sandbox helper must remain unable to
+                   exec. Ordinary posix_spawn has a private fs context and
+                   may use the checked synchronous exec handoff. */
+                if(vm->elf_vfork_child&&(r[AX]==322||(r[AX]==59&&vm->elf_shared_cwd))){
                     r[AX]=(uint64_t)(int64_t)-38;continue;
                 }
                 uint64_t fd_trace_nr=r[AX],fd_trace_a0=r[DI],fd_trace_a1=r[SI];
@@ -8467,6 +9098,10 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             vm->linux_current_thread=next;
                             vm->cpu=vm->elf_space->threads[next].cpu;
                             vm->linux_fs_base=vm->elf_space->threads[next].fs_base;
+                            vm->elf_signal_mask=vm->elf_space->threads[next].signal_mask;
+                            vm->linux_altstack_sp=vm->elf_space->threads[next].altstack_sp;
+                            vm->linux_altstack_size=vm->elf_space->threads[next].altstack_size;
+                            vm->linux_altstack_flags=vm->elf_space->threads[next].altstack_flags;
                         }
                         continue;
                     } else {
@@ -8560,7 +9195,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                 } else if ((r[AX]==56||r[AX]==57)&&vm->elf_space) {
                     if (r[AX]==56&&r[SI]&&(r[DI]&UINT64_C(0x10000)))
                         r[AX]=elf_clone_thread(vm,r[DI],r[SI],r[DX],r[10],r[8]);
-                    else if(r[AX]==56&&(r[DI]&UINT64_C(0x4300))==UINT64_C(0x4300))
+                    else if(r[AX]==56&&(r[DI]&UINT64_C(0x4100))==UINT64_C(0x4100))
                         r[AX]=(uint64_t)(int64_t)elf_shared_vfork(vm,r[DI],r[SI],r[8]);
                     else {
                         uint64_t flags=r[AX]==57?17:r[DI],stack=r[AX]==57?0:r[SI];
@@ -8572,6 +9207,53 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         if((int64_t)r[AX]<0){
                             print("ELF fork error pid ");number(vm->pid);print(" flags ");print_guest_address(flags);
                             print(" errno ");number((uint32_t)-(int64_t)r[AX]);print("\n");
+                        }
+                    }
+                } else if (r[AX]==247&&vm->elf_space) {
+                    /* waitid(P_ALL/P_PID): report actual exited children, including
+                       WNOWAIT and WNOHANG. The runtime does not yet expose
+                       process groups or pidfds, so reject those selectors. */
+                    uint64_t kind=r[DI],id=r[SI],options=r[10];
+                    uint8_t *info=r[DX]?memory(vm,r[DX],128):NULL;
+                    if(kind>1||!(options&4)||(options&~UINT64_C(0x01000005))||
+                       (kind==1&&(!id||id>INT32_MAX)))r[AX]=(uint64_t)(int64_t)-22;
+                    else if((r[DX]&&!info)||r[8])r[AX]=(uint64_t)(int64_t)(r[8]?-38:-14);
+                    else {
+                        struct render_slot *found=NULL;
+                        for(unsigned k=0;k<RENDER_SLOTS;k++){
+                            struct render_slot *candidate=&render_slots[k];
+                            if(candidate->pid&&candidate->parent_pid==vm->pid&&
+                               (kind==0||id==candidate->pid_for_parent)){
+                                found=candidate;if(!found->active)break;
+                            }
+                        }
+                        if(!found)r[AX]=(uint64_t)(int64_t)-10;
+                        else if(found->active){
+                            if(options&1){if(info)memset(info,0,128);r[AX]=0;}
+                            else {
+                                vm->cpu.ip-=2;
+                                if(vm->elf_child_process&&vm->pid>=2&&vm->pid<2+RENDER_SLOTS&&
+                                   vm==&render_slots[vm->pid-2].task){renderer_yield=true;return true;}
+                                if(!vm->elf_child_process)for(unsigned k=0;k<RENDER_SLOTS;k++)
+                                    if(render_slots[k].active)renderer_step(&render_slots[k]);
+                                continue;
+                            }
+                        }else{
+                            if(info){
+                                memset(info,0,128);
+                                put_u32(info,17); /* SIGCHLD */
+                                put_u32(info+8,(found->status&127)?2:1);
+                                put_u32(info+16,found->pid_for_parent);
+                                put_u32(info+20,guest_uid(vm));
+                                put_u32(info+24,(found->status&127)?found->status&127:found->status>>8);
+                            }
+                            if(!(options&UINT64_C(0x01000000))){
+                                arena_retire(found->arena_storage,found->arena_bytes);
+                                found->arena_storage=NULL;found->arena_bytes=0;
+                                found->pid=0;found->parent_pid=0;found->pid_for_parent=0;
+                                arena_reclaim_root_tail(NULL);
+                            }
+                            r[AX]=0;
                         }
                     }
                 } else if (r[AX]==61&&vm->elf_space) {
@@ -8590,7 +9272,15 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         if (!found) r[AX]=(uint64_t)(int64_t)-10;
                         else if (found->active) {
                             if (r[DX]&1) r[AX]=0;
-                            else vm->cpu.ip-=2;
+                            else {
+                                vm->cpu.ip-=2; /* retry only after peers have a chance to run */
+                                if(vm->elf_child_process&&vm->pid>=2&&vm->pid<2+RENDER_SLOTS&&
+                                   vm==&render_slots[vm->pid-2].task){renderer_yield=true;return true;}
+                                if(!vm->elf_child_process)
+                                    for(unsigned k=0;k<RENDER_SLOTS;k++)
+                                        if(render_slots[k].active)renderer_step(&render_slots[k]);
+                                continue;
+                            }
                         } else if (r[SI]&&!result) r[AX]=(uint64_t)(int64_t)-14;
                         else {
                             if (result) put_u32(result,found->status);
@@ -8622,7 +9312,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         if (copy.socket) ++elf_sockets[copy.socket-1].references;
                         if (copy.temporary) ++elf_tmp_files[copy.temp_slot-1].refs;
                         if (dest->open&&dest->socket) elf_socket_close(dest->socket);
-                        if (dest->open&&dest->temporary) elf_tmp_release(dest->temp_slot);
+                        if(dest->open&&dest->temporary){tmp_close_lock(vm,dest);elf_tmp_release(dest->temp_slot);}
                         copy.descriptor_flags=r[AX]==292&&r[DX]!=0;
                         *dest=copy;
                         if (vm->elf_space) {
@@ -9039,6 +9729,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                                 vm->linux_files[fd].temporary=true;
                                 vm->linux_files[fd].temp_slot=(unsigned)temp;
                                 vm->linux_files[fd].node.length=tmp->length;
+                                vm->linux_files[fd].node.cluster=tmp->inode;
                                 vm->linux_files[fd].offset=(flags&0x400u)?tmp->length:0;
                                 vm->linux_files[fd].readonly=(flags&3)==0;
                                 vm->linux_files[fd].open_flags=flags;
@@ -9164,6 +9855,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             struct elf_tmp_file *tmp=&elf_tmp_files[slot-1];
                             if (!vm->linux_files[fd-3].readonly&&elf_ozone_frame(vm,tmp))
                                 print("Ozone frame ready\n");
+                            tmp_close_lock(vm,&vm->linux_files[fd-3]);
                             elf_tmp_release(slot);
                         }
                         vm->linux_files[fd-3].open=false;
@@ -9315,6 +10007,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                 } else if (r[AX]==4||r[AX]==5||r[AX]==6||r[AX]==262) {
                     bool at=r[AX]==262, path_based=r[AX]!=5;
                     bool symlink=false, guest_owned=false;
+                    const struct elf_tmp_file *tmp_identity=NULL;
                     unsigned virtual_dir=0,virtual_mode=0;
                     struct exfat_node temporary;
                     const struct exfat_node *node=NULL;
@@ -9345,10 +10038,17 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             node=&temporary;
                             guest_owned=starts(path,"/tmp/")||elf_guest_owned_cluster(node->cluster);
                         }
-                        else if (at&&path&&!*path&&(r[10]&0x1000)&&r[DI]>=3&&r[DI]<ELF_FD_LIMIT&&vm->linux_files[r[DI]-3].open)
-                            node=&vm->linux_files[r[DI]-3].node;
+                        else if (at&&path&&!*path&&(r[10]&0x1000)&&r[DI]>=3&&r[DI]<ELF_FD_LIMIT&&vm->linux_files[r[DI]-3].open){
+                            const struct elf_file *f=&vm->linux_files[r[DI]-3];
+                            tmp_identity=tmp_fd_stat(f,&temporary);node=&temporary;
+                            guest_owned=tmp_identity?tmp_identity->guest_owned:f->memfd;
+                            virtual_dir=f->proc_dir_kind;
+                        }
                     } else if (r[DI]>=3&&r[DI]<ELF_FD_LIMIT&&vm->linux_files[r[DI]-3].open){
-                        node=&vm->linux_files[r[DI]-3].node;virtual_dir=vm->linux_files[r[DI]-3].proc_dir_kind;
+                        const struct elf_file *f=&vm->linux_files[r[DI]-3];
+                        tmp_identity=tmp_fd_stat(f,&temporary);node=&temporary;
+                        if(tmp_identity)guest_owned=tmp_identity->guest_owned;
+                        virtual_dir=f->proc_dir_kind;
                         if(vm->linux_files[r[DI]-3].random_device)virtual_mode=0020444;
                     }
                     uint8_t *out=memory(vm,output_address,144);
@@ -9358,7 +10058,8 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         memset(out,0,144);
                         put_pointer(out,1,8);
                         put_pointer(out+8,node->cluster,8);
-                        put_pointer(out+16,virtual_dir?proc_dir_links(vm,virtual_dir):node->directory?2:1,8);
+                        put_pointer(out+16,virtual_dir?proc_dir_links(vm,virtual_dir):node->directory?2:
+                                    tmp_identity&&!tmp_identity->path[0]?0:1,8);
                         put_u32(out+24,virtual_mode?virtual_mode:symlink?0120777:node->directory?
                                 (0040000|elf_dir_mode(node->cluster)):0100644);
                         if(node->directory) guest_owned=elf_guest_owned_cluster(node->cluster);
@@ -9423,11 +10124,13 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     char absolute[GUEST_PATH_MAX];
                     struct exfat_node node;
                     bool found=false;unsigned virtual_dir=0;
+                    const struct elf_tmp_file *tmp_identity=NULL;
                     uint64_t flags=r[DX];
                     if (flags&~UINT64_C(0x7f00)) r[AX]=(uint64_t)(int64_t)-22;
                     else if (!path) r[AX]=(uint64_t)(int64_t)-14;
                     else if (!*path&&(flags&0x1000u)&&r[DI]>=3&&r[DI]<ELF_FD_LIMIT&&vm->linux_files[r[DI]-3].open) {
-                        node=vm->linux_files[r[DI]-3].node;virtual_dir=vm->linux_files[r[DI]-3].proc_dir_kind;
+                        const struct elf_file *f=&vm->linux_files[r[DI]-3];
+                        tmp_identity=tmp_fd_stat(f,&node);virtual_dir=f->proc_dir_kind;
                         found=true;
                     } else if (!*path||!elf_resolve_at_path(vm,r[DI],path,absolute))
                         r[AX]=(uint64_t)(int64_t)-2;
@@ -9443,8 +10146,9 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             memset(out,0,256);
                             put_u32(out,0x7ff);
                             put_u32(out+4,4096);
-                            put_u32(out+16,virtual_dir?proc_dir_links(vm,virtual_dir):node.directory?2:1);
-                            bool guest_owned=elf_guest_owned_cluster(node.cluster)||(*path&&starts(absolute,"/tmp/"));
+                            put_u32(out+16,virtual_dir?proc_dir_links(vm,virtual_dir):node.directory?2:
+                                      tmp_identity&&!tmp_identity->path[0]?0:1);
+                            bool guest_owned=(tmp_identity&&tmp_identity->guest_owned)||elf_guest_owned_cluster(node.cluster)||(*path&&starts(absolute,"/tmp/"));
                             if (!*path&&r[DI]>=3&&r[DI]<ELF_FD_LIMIT) {
                                 const struct elf_file *f=&vm->linux_files[r[DI]-3];
                                 guest_owned=guest_owned||f->memfd||(f->temporary&&starts(elf_tmp_files[f->temp_slot-1].path,"/tmp/"));
@@ -9591,10 +10295,19 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             thread->wait_mask=0;
                             thread->waiting=true;
                             thread->wake_ns=deadline;
+                        } else if(vm->elf_child_process&&vm->pid>=2&&vm->pid<2+RENDER_SLOTS&&
+                                  vm==&render_slots[vm->pid-2].task){
+                            thread->wait_address=0;thread->wait_mask=0;
+                            thread->waiting=true;thread->wake_ns=deadline;
+                            r[AX]=0;renderer_yield=true;return true;
                         } else {
                             uint64_t sec,ns;
-                            while (elf_monotonic_time(&sec,&ns)&&sec*1000000000+ns<deadline)
+                            while(elf_monotonic_time(&sec,&ns)&&sec*1000000000+ns<deadline){
+                                if(!vm->elf_child_process)
+                                    for(unsigned k=0;k<RENDER_SLOTS;k++)
+                                        if(render_slots[k].active)renderer_step(&render_slots[k]);
                                 __asm__ volatile("pause");
+                            }
                         }
                     }
                     r[AX]=result==-110?0:(uint64_t)(int64_t)result;
@@ -9710,17 +10423,17 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             r[AX]=0;
                         }
                     } else if (command>=5&&command<=7&&vm->linux_files[fd-3].temporary) {
-                        /* POSIX byte locks belong to the process. All threads in
-                         * this single-process tmpfs share a single lock owner. */
-                        uint8_t *lock=memory_access(vm,r[DX],32,command==5,NULL);
-                        if (!lock) r[AX]=(uint64_t)(int64_t)-14;
-                        else if (le16(lock)>2||le16(lock+2)>2) r[AX]=(uint64_t)(int64_t)-22;
-                        else if (command!=5&&le16(lock)==1&&vm->linux_files[fd-3].readonly)
-                            r[AX]=(uint64_t)(int64_t)-9;
-                        else {
-                            if (command==5) put_pointer(lock,2,2);
-                            r[AX]=0;
+                        int result=tmp_fcntl_lock(vm,&vm->linux_files[fd-3],(unsigned)command,r[DX]);
+                        if(result==-11&&command==7&&(!vm->elf_child_process||
+                           (vm->pid>=2&&vm->pid<2+RENDER_SLOTS&&vm==&render_slots[vm->pid-2].task))){
+                            /* F_SETLKW genuinely waits for the other process. */
+                            vm->cpu.ip=vm->instruction_start;
+                            if(vm->linux_thread_count>1)(void)elf_thread_schedule(vm);
+                            if(vm->elf_child_process){renderer_yield=true;return true;}
+                            for(unsigned k=0;k<RENDER_SLOTS;k++)if(render_slots[k].active)renderer_step(&render_slots[k]);
+                            continue;
                         }
+                        r[AX]=(uint64_t)(int64_t)result;
                     } else if (command==1034&&vm->linux_files[fd-3].memfd)
                         r[AX]=vm->linux_files[fd-3].seals;
                     else if (command==1033&&vm->linux_files[fd-3].memfd) {
@@ -9813,8 +10526,9 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         else {
                             vm->elf_map_limit-=size;
                             size_t offset=(size_t)(vm->elf_map_limit-vm->base);
-                            memset(vm->elf_space->storage+offset,0,(size_t)size);
-                            vm->linux_files[fd-3].mem_data=vm->elf_space->storage+offset;
+                            uint8_t *physical=elf_low_physical(vm->elf_space,offset);
+                            memset(physical,0,(size_t)size);
+                            vm->linux_files[fd-3].mem_data=physical;
                             vm->linux_files[fd-3].mem_size=length;
                             vm->linux_files[fd-3].node.length=length;
                             r[AX]=0;
@@ -10090,7 +10804,13 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                                 }
                                 child_stack=stack+stack_size;
                             }
-                            int pid=elf_fork(vm,fork_flags,child_tid,child_stack);
+                            int pid;
+                            if((flags&UINT64_C(0x4100))==UINT64_C(0x4100)){
+                                /* glibc posix_spawn: CLONE_VM|CLONE_VFORK,
+                                   optionally CLONE_CLEAR_SIGHAND. */
+                                if(flags&~UINT64_C(0x100004100))pid=-38;
+                                else pid=elf_shared_vfork(vm,UINT64_C(0x4111),child_stack,0);
+                            }else pid=elf_fork(vm,fork_flags,child_tid,child_stack);
                             if (pid>0&&(flags&UINT64_C(0x100000))) {
                                 uint64_t parent_tid=read_pointer(args+24,8);
                                 uint8_t *target=parent_tid?memory(vm,parent_tid,4):NULL;
@@ -10141,11 +10861,32 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     else r[AX]=0; /* Signals are not delivered by the single-process runner. */
                 } else if (r[AX]==59&&vm->elf_child_process) {
                     const char *path=win_string(vm,r[DI],4096);
-                    if (path&&(eq(path,"/proc/self/exe")||eq(path,vm->elf_path))&&
-                        vm->pid>=2&&vm->pid-2<RENDER_SLOTS&&
-                        vm!=&render_slots[vm->pid-2].task&&capture_exec(vm,r[SI],r[DX])) {
-                        exec_pending=true;
-                        return true;
+                    if (path&&vm->pid>=2&&vm->pid-2<RENDER_SLOTS&&
+                        vm!=&render_slots[vm->pid-2].task) {
+                        const char *target=eq(path,"/proc/self/exe")?vm->elf_path:path;
+                        if(!target||target[0]!='/'||strlen(target)>=sizeof(exec_target)){
+                            r[AX]=(uint64_t)(int64_t)-2;
+                        }else {
+                            exec_same_image=eq(target,elf_process_root->elf_path);
+                            if(!exec_same_image){
+                                uint8_t hdr[64];
+                                if(!disk_system_file(target,&exec_target_node)||
+                                   exec_target_node.length<sizeof(hdr)||
+                                   !exfat_read(&exec_target_node,0,hdr,sizeof(hdr))||
+                                   memcmp(hdr,"\x7f" "ELF",4)||hdr[4]!=2||hdr[5]!=1||
+                                   le16(hdr+18)!=62){
+                                    r[AX]=(uint64_t)(int64_t)-2;
+                                    continue;
+                                }
+                            }
+                            if(capture_exec(vm,r[SI],r[DX])){
+                                strcopy(exec_target,target,sizeof(exec_target));
+                                exec_pending=true;
+                                return true;
+                            }
+                            r[AX]=(uint64_t)(int64_t)-7;
+                        }
+                        continue;
                     }
                     if (path&&wine_strcmp(path,"/opt/google/chrome/chrome_crashpad_handler")==0) {
                         /* The single-child runner has no second ELF image space. */
@@ -10366,14 +11107,18 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     } else if (anonymous&&!fixed&&r[DX]==0&&vm->elf_dynamic&&
                         ((vm->long_mode&&size>=(UINT64_C(64)<<20))||requested>=UINT64_C(1)<<32||size>vm->elf_map_limit-start)) {
                         r[AX]=elf_reserve(vm,requested,size);
-                    } else if ((executable&&vm->code_count==sizeof(vm->code)/sizeof(*vm->code))||
+                    } else if(fixed&&vm->elf_space->frozen_prefix&&requested<vm->base+vm->elf_space->frozen_prefix&&
+                              requested>=vm->base)r[AX]=(uint64_t)(int64_t)-13;
+                    else if ((executable&&vm->code_count==sizeof(vm->code)/sizeof(*vm->code))||
                         !size||(start&4095)||start<vm->base||start>vm->elf_map_limit||
                         size>vm->elf_map_limit-start||
-                        !elf_data_growth_allowed(vm,start+size>vm->elf_map_next?start+size-vm->elf_map_next:0)||(!anonymous&&
+                        !elf_data_growth_allowed(vm,start+size>vm->elf_map_next?start+size-vm->elf_map_next:0)||
+                        !scratch_cow_prepare(vm,(size_t)(start-vm->base),(size_t)size)||(!anonymous&&
                         (fd<3||fd>=ELF_FD_LIMIT||!vm->linux_files[fd-3].open||vm->linux_files[fd-3].socket||vm->linux_files[fd-3].stdio||(offset&4095))))
                         r[AX]=(uint64_t)(int64_t)-12;
                     else {
-                        uint8_t *out=vm->elf_space->storage+(size_t)(start-vm->base);
+                        if(fixed&&start<vm->base+vm->elf_space->immutable_prefix)vm->elf_space->immutable_prefix=0;
+                        uint8_t *out=elf_low_physical(vm->elf_space,(size_t)(start-vm->base));
                         memset(out,0,(size_t)size);
                         bool okay=true;
                         if (!anonymous) {
@@ -10425,15 +11170,19 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                 } else if (r[AX]==11&&r[DI]>=UINT64_C(1)<<32&&vm->elf_dynamic) {
                     r[AX]=(uint64_t)(int64_t)elf_unreserve(vm,r[DI],r[SI]);
                 } else if (r[AX]==11) {
-                    /* Keep low guest mappings reserved; the current runner has no page unmap table. */
-                    r[AX]=0;
+                    /* Immutable shared pages cannot be independently unmapped.
+                       The remaining low runner still keeps mappings reserved. */
+                    r[AX]=(vm->elf_space&&vm->elf_space->frozen_prefix&&r[DI]>=vm->base&&
+                           r[DI]<vm->base+vm->elf_space->frozen_prefix)?(uint64_t)(int64_t)-22:0;
                 } else if (r[AX]==10&&r[DI]>=UINT64_C(1)<<32&&vm->elf_dynamic) {
                     r[AX]=(uint64_t)(int64_t)elf_protect_high(vm,r[DI],r[SI],r[DX]);
                 } else if (r[AX]==10&&vm->elf_space) {
                     uint64_t offset=r[DI]-vm->base;
                     if ((r[DI]&4095)||(r[DX]&~UINT64_C(7))) r[AX]=(int64_t)-22;
                     else if (offset>=vm->elf_space->size||r[SI]>vm->elf_space->size-offset) r[AX]=(int64_t)-12;
+                    else if((r[DX]&2)&&offset<vm->elf_space->frozen_prefix)r[AX]=(uint64_t)(int64_t)-13;
                     else {
+                        if((r[DX]&2)&&offset<vm->elf_space->immutable_prefix)vm->elf_space->immutable_prefix=0;
                         for (uint64_t i=offset>>12;i<(offset+r[SI]+4095)>>12;i++) {
                             uint8_t *bits=&vm->elf_space->write_blocked[i>>3];
                             if (r[DX]&2) *bits&=~(1u<<(i&7));
@@ -10443,8 +11192,25 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     }
                 } else if (r[AX]==10) r[AX]=0;
                 else if (r[AX]==12) {
-                    if (!vm->image_used) vm->image_used=(uint32_t)(vm->base+ARENA-(vm->elf_space?ELF_STACK_BYTES:STACK_BYTES));
-                    r[AX]=vm->image_used;
+                    if(vm->elf_brk_base&&vm->elf_space){
+                        uint64_t request=r[DI],old=vm->elf_brk_current;
+                        if(request>=vm->elf_brk_base&&request<=vm->elf_map_limit&&request<=UINT64_MAX-4095){
+                            uint64_t before=(old+4095)&~UINT64_C(4095),after=(request+4095)&~UINT64_C(4095);
+                            if(request<=old){
+                                if(vm->elf_map_next==before)vm->elf_map_next=after;
+                                vm->elf_brk_current=request;
+                            }else if(after<=before)vm->elf_brk_current=request;
+                            else if(vm->elf_map_next==before&&after<=vm->elf_map_limit&&
+                                    elf_data_growth_allowed(vm,after-before)){
+                                uint8_t *p=memory(vm,before,(size_t)(after-before));
+                                if(p){memset(p,0,(size_t)(after-before));vm->elf_map_next=after;vm->elf_brk_current=request;}
+                            }
+                        }
+                        r[AX]=vm->elf_brk_current;
+                    }else{
+                        if (!vm->image_used) vm->image_used=(uint32_t)(vm->base+ARENA-(vm->elf_space?ELF_STACK_BYTES:STACK_BYTES));
+                        r[AX]=vm->image_used;
+                    }
                 } else { print("syscall "); number((uint32_t)r[AX]); print("\n"); r[AX]=(uint64_t)(int64_t)-38; }
                 /* A local blocking socket must not expose EAGAIN merely
                    because its peer has not yet received its next quantum.
@@ -10474,6 +11240,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     print(" reservations ");number(vm->elf_space->reservation_count);
                     print(" backing ");number(vm->elf_space->backing_count);print("\n");
                 }
+#ifdef ORUX_TRACE_ELF
                 if (vm->elf_path&&eq(vm->elf_path,"/opt/google/chrome/chrome")&&
                     (fd_trace_nr==3||fd_trace_nr==16||fd_trace_nr==32||fd_trace_nr==33||fd_trace_nr==41||
                      fd_trace_nr==42||fd_trace_nr==43||fd_trace_nr==44||fd_trace_nr==45||
@@ -10491,6 +11258,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     print(" a2="); number((uint32_t)r[DX]);
                     print(" ret="); number((uint32_t)r[AX]); print("\n");
                 }
+#endif
                 if (vm->linux_thread_count>1) (void)elf_thread_schedule(vm);
             } else if (next==0x18||next==0x0d) {
                 uint64_t ignored;
@@ -11295,6 +12063,7 @@ static void execute_source(const struct executable *source) {
     scratch_alias_reset();
     active_wayland_socket=0;wayland_request_trace=0;wayland_prepare_keymap();
     next_namespace_id=1;pidns_count=0;
+    for(unsigned i=0;i<RENDER_SLOTS;i++)elf_share_unmap(i);
     running_elf=source; high_remaining=high_capacity; next_guest_tid=1024; memset(render_slots,0,sizeof(render_slots));memset(retired_arena,0,sizeof(retired_arena));
     static_memfd_count=0;
     memset(elf_sockets,0,sizeof(elf_sockets));
@@ -11303,6 +12072,7 @@ static void execute_source(const struct executable *source) {
     elf_trace_count=0;
 #endif
     memset(elf_tmp_files,0,sizeof(elf_tmp_files));
+    memset(tmp_locks,0,sizeof(tmp_locks));tmp_inode_serial=0;
     account_file("/etc/passwd","root:x:0:0:BasicOS:/root:/bin/sh\n",":x:1000:1000:BasicOS:/home/basic:/bin/sh\n");
     account_file("/etc/group","root:x:0:\n",":x:1000:\n");
     net_configure();
@@ -11326,7 +12096,18 @@ static void execute_source(const struct executable *source) {
     if(disk_system_stat("/tmp/orux-runtime",&runtime_dir)&&runtime_dir.directory) {
         elf_dir_modes[0].cluster=runtime_dir.cluster;elf_dir_modes[0].mode=0700;
     }
-    struct vm vm={.pid=1,.elf_path=file->name,.cpu={.tid=1},.installer=same_library(file->name,"setup.exe")};
+    /* Linux /proc/self/exe and AT_EXECFN must report an absolute guest
+       executable path even when the shell found an installed basename. */
+    char canonical[GUEST_PATH_MAX];
+    const char *path=file->name;
+    if(path[0]!='/'){
+        const char *prefix="/";
+        if(strlen(prefix)+strlen(path)>=sizeof(canonical)){print("ELF path too long\n");return;}
+        strcopy(canonical,prefix,sizeof(canonical));
+        memcpy(canonical+strlen(prefix),path,strlen(path)+1);
+        path=canonical;
+    }
+    struct vm vm={.pid=1,.elf_path=path,.cpu={.tid=1},.installer=same_library(file->name,"setup.exe")};
     elf_process_root=&vm;vm.elf_start_ticks=elf_proc_start_ticks();
     if (source->arguments) strcopy(vm.elf_arguments,source->arguments,sizeof(vm.elf_arguments));
     put_pointer(vm.cpu.fx_legacy,0x037f,2);
