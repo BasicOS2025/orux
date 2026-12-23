@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Four separately launched processes with distinct real PID and wait status. */
+/* Six separately launched processes with distinct real PID and wait status. */
 .section .text
 .global _start
 _start:
@@ -33,7 +33,7 @@ record:
     lea pids(%rip),%rdx
     mov %rax,(%rdx,%r12,8)
     inc %r12d
-    cmp $4,%r12d
+    cmp $6,%r12d
     jb spawn
     xor %r12d,%r12d
 wait_one:
@@ -49,7 +49,7 @@ wait_one:
     cmpl $0,result(%rip)
     jne fail
     inc %r12d
-    cmp $4,%r12d
+    cmp $6,%r12d
     jb wait_one
     dec %r13d
     jnz batch
@@ -90,7 +90,7 @@ bad:.ascii "MULTI_PROCESS_FAIL\n"
 bad_end:
 .section .bss
 .balign 8
-pids:.skip 32
+pids:.skip 48
 arguments:.skip 24
 result:.skip 4
 .section .note.GNU-stack,"",@progbits

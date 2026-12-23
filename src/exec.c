@@ -5143,8 +5143,8 @@ static struct render_slot {
     uint64_t stack;
     unsigned pid,status,parent_pid,pid_for_parent;
     bool active;
-    uint8_t *high_storage;
-    size_t high_size;
+    uint8_t *arena_storage;
+    size_t arena_bytes;
 } render_slots[RENDER_SLOTS];
 static struct vm *elf_process_root;
 static uint64_t elf_proc_start_ticks(void){
@@ -5259,78 +5259,100 @@ static int elf_proc_info(struct vm *viewer,unsigned pid,unsigned kind){
 fail:
     file->used=false;return 0;
 }
-/* A reaped task's high physical arena is reusable only when no surviving
+/* A reaped task's physical arena is reusable only when no surviving
    address space, descriptor, queued rights, temporary file, or compositor
    object can still refer to it. Keep pinned ranges reserved rather than
    risking a use-after-free or cross-process data disclosure. */
-struct retired_high_range {uint8_t *base;size_t size;};
-static struct retired_high_range retired_high[64];
-static bool high_overlap(const struct retired_high_range *range,const void *ptr,size_t len){
+struct retired_arena_range {uint8_t *base;size_t size;};
+static struct retired_arena_range retired_arena[64];
+static bool arena_is_high(const void *ptr){
+#ifdef __x86_64__
+    return (uintptr_t)ptr>=(UINT64_C(1)<<32);
+#else
+    (void)ptr;return false;
+#endif
+}
+static bool arena_overlap(const struct retired_arena_range *range,const void *ptr,size_t len){
     if(!ptr||!len)return false;
     uintptr_t a=(uintptr_t)range->base,b=(uintptr_t)ptr;
     return b>=a?b-a<range->size:a-b<len;
 }
-static bool high_vm_pinned(const struct retired_high_range *range,const struct vm *vm){
+static bool arena_vm_pinned(const struct retired_arena_range *range,const struct vm *vm){
     if(!vm)return false;
     if(vm->elf_space){
         const struct elf_address_space *space=vm->elf_space;
-        if(high_overlap(range,space->storage,1)||high_overlap(range,space->stack,ELF_STACK_BYTES))return true;
+        if(arena_overlap(range,space->storage,1)||arena_overlap(range,space->stack,ELF_STACK_BYTES))return true;
         for(unsigned i=0;i<space->backing_count;i++){
             const struct elf_backing *b=&space->backing[i];
-            if(high_overlap(range,b->bytes,(size_t)(b->end-b->start)))return true;
+            if(arena_overlap(range,b->bytes,(size_t)(b->end-b->start)))return true;
         }
     }
     for(unsigned i=0;i<ELF_FD_SLOTS;i++){
         const struct elf_file *f=&vm->linux_files[i];
-        if(f->open&&high_overlap(range,f->mem_data,(size_t)f->mem_size))return true;
+        if(f->open&&arena_overlap(range,f->mem_data,(size_t)f->mem_size))return true;
     }
     return false;
 }
-static bool high_range_pinned(const struct retired_high_range *range,const struct vm *extra){
-    if(high_vm_pinned(range,elf_process_root)||high_vm_pinned(range,extra))return true;
+static bool arena_range_pinned(const struct retired_arena_range *range,const struct vm *extra){
+    if(arena_vm_pinned(range,elf_process_root)||arena_vm_pinned(range,extra))return true;
     for(unsigned i=0;i<RENDER_SLOTS;i++)
-        if(render_slots[i].active&&high_vm_pinned(range,&render_slots[i].task))return true;
+        if(render_slots[i].active&&arena_vm_pinned(range,&render_slots[i].task))return true;
     for(unsigned i=0;i<ELF_TMP_FILES;i++){
         const struct elf_tmp_file *f=&elf_tmp_files[i];
-        if((f->used||f->mapped)&&high_overlap(range,f->data,f->capacity))return true;
+        if((f->used||f->mapped)&&arena_overlap(range,f->data,f->capacity))return true;
     }
     for(unsigned i=0;i<ELF_FD_SLOTS;i++)if(elf_sockets[i].references)
         for(unsigned j=0;j<elf_sockets[i].rights_count;j++){
             const struct elf_file *f=&elf_sockets[i].rights[j];
-            if(high_overlap(range,f->mem_data,(size_t)f->mem_size))return true;
+            if(arena_overlap(range,f->mem_data,(size_t)f->mem_size))return true;
         }
     for(unsigned i=0;i<ORUX_WL_CONNECTIONS;i++)if(wayland_connections[i].used){
         const struct orux_wl *w=&wayland_connections[i].state;
-        if(high_overlap(range,w->fd_pixels,w->fd_size))return true;
+        if(arena_overlap(range,w->fd_pixels,w->fd_size))return true;
         for(unsigned j=0;j<ORUX_WL_OBJECTS;j++)
-            if(w->objects[j].id&&high_overlap(range,w->objects[j].pixels,w->objects[j].capacity))return true;
+            if(w->objects[j].id&&arena_overlap(range,w->objects[j].pixels,w->objects[j].capacity))return true;
     }
     return false;
 }
-static void high_retire(uint8_t *base,size_t bytes){
+static void arena_retire(uint8_t *base,size_t bytes){
     if(!base||!bytes)return;
-    for(unsigned i=0;i<sizeof(retired_high)/sizeof(*retired_high);i++)if(!retired_high[i].base){
-        retired_high[i]=(struct retired_high_range){base,bytes};return;
+    for(unsigned i=0;i<sizeof(retired_arena)/sizeof(*retired_arena);i++)if(!retired_arena[i].base){
+        retired_arena[i]=(struct retired_arena_range){base,bytes};return;
     }
     /* A saturated bounded registry leaks only this reservation, fail closed. */
 }
-static int high_find_retired(size_t need,const struct vm *extra){
+static int arena_find_retired(size_t need,const struct vm *extra){
     int best=-1;
-    for(unsigned i=0;i<sizeof(retired_high)/sizeof(*retired_high);i++)
-        if(retired_high[i].base&&retired_high[i].size>=need&&
-           (best<0||retired_high[i].size<retired_high[best].size)&&
-           !high_range_pinned(&retired_high[i],extra))best=(int)i;
+    for(unsigned i=0;i<sizeof(retired_arena)/sizeof(*retired_arena);i++)
+        if(retired_arena[i].base&&retired_arena[i].size>=need&&
+           (best<0||retired_arena[i].size<retired_arena[best].size)&&
+           !arena_range_pinned(&retired_arena[i],extra))best=(int)i;
     return best;
 }
-static uint8_t *high_take_retired(int index){
-    uint8_t *base=retired_high[index].base;
-    size_t size=retired_high[index].size;
-    retired_high[index]=(struct retired_high_range){0};
+static uint8_t *arena_take_retired(int index){
+    uint8_t *base=retired_arena[index].base;
+    size_t size=retired_arena[index].size;
+    retired_arena[index]=(struct retired_arena_range){0};
     /* The interpreter's low guest reserve can be read before commitment;
        zero the entire reclaimed physical range before assigning it. */
     memset(base,0,size);
-    print("ELF reclaimed high MiB ");number(size>>20);print("\n");
+    print(arena_is_high(base)?"ELF reclaimed high MiB ":"ELF reclaimed low MiB ");
+    number(size>>20);print("\n");
     return base;
+}
+static void arena_reclaim_root_tail(void){
+    struct vm *root=elf_process_root;
+    if(!root||!root->elf_space)return;
+    for(;;){
+        uint8_t *tail=root->elf_space->storage+(root->elf_map_limit-root->base);
+        int found=-1;
+        for(unsigned i=0;i<sizeof(retired_arena)/sizeof(*retired_arena);i++)
+            if(retired_arena[i].base==tail&&!arena_range_pinned(&retired_arena[i],NULL)){found=(int)i;break;}
+        if(found<0)return;
+        size_t bytes=retired_arena[found].size;
+        (void)arena_take_retired(found);
+        root->elf_map_limit+=bytes;
+    }
 }
 
 static const struct executable *running_elf;
@@ -5397,16 +5419,16 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
     size_t high_slice=(high_remaining<(512u<<20)?high_remaining:(512u<<20))&~(size_t)4095;
     size_t minimum=ELF_STACK_BYTES+parent->elf_interp_base-parent->base;
     if(minimum<(448u<<20))minimum=448u<<20;
-    int retired=high_find_retired(minimum,forked);
+    int retired=arena_find_retired(minimum,forked);
     bool upper=retired>=0||(high_arena&&high_slice>=minimum);
-    if(upper)capacity=retired>=0?retired_high[retired].size:high_slice;
+    if(upper)capacity=retired>=0?retired_arena[retired].size:high_slice;
     else {
         const size_t reserve=384u<<20;
         if(room<=reserve)return false;
         if(capacity>room-reserve)capacity=(room-reserve)&~(size_t)4095;
     }
     print("ELF child "); number(forked->pid); print(" capacity MiB "); number(capacity>>20);
-    if(upper)print(" (high physical RAM)");
+    if(upper)print(retired>=0&&!arena_is_high(retired_arena[retired].base)?" (reclaimed low physical RAM)":" (high physical RAM)");
     print("\n");
     if (capacity<ELF_STACK_BYTES+parent->elf_interp_base-parent->base) return false;
     uint64_t previous_limit=parent->elf_map_limit;
@@ -5414,10 +5436,13 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
     uint8_t *saved_extra=extra_arena,*saved_arena=arena;
     size_t saved_capacity=extra_capacity,saved_size=arena_size,saved_max=arena_capacity;
     if(upper){
-        if(retired>=0)extra_arena=high_take_retired(retired);
+        if(retired>=0)extra_arena=arena_take_retired(retired);
         else{high_remaining-=capacity;extra_arena=high_arena+high_remaining;}
-        slot->high_storage=extra_arena;slot->high_size=capacity;
-    }else {parent->elf_map_limit-=capacity;extra_arena=parent->elf_space->storage+(parent->elf_map_limit-parent->base);}
+        slot->arena_storage=extra_arena;slot->arena_bytes=capacity;
+    }else {
+        parent->elf_map_limit-=capacity;extra_arena=parent->elf_space->storage+(parent->elf_map_limit-parent->base);
+        slot->arena_storage=extra_arena;slot->arena_bytes=capacity;
+    }
     extra_capacity=capacity;
     memset(task,0,sizeof(*task));
     task->pid=forked->pid;task->elf_start_ticks=forked->elf_start_ticks;task->pid_namespace=forked->pid_namespace;
@@ -5477,8 +5502,8 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
         slot->stack=task->cpu.r[SP]=base;
         print("ELF renderer launched\n");
     } else {
-        if(retired>=0)high_retire(slot->high_storage,slot->high_size);
-        slot->high_storage=NULL;slot->high_size=0;
+        if(retired>=0)arena_retire(slot->arena_storage,slot->arena_bytes);
+        slot->arena_storage=NULL;slot->arena_bytes=0;
         parent->elf_map_limit=previous_limit;high_remaining=previous_high;
     }
     extra_arena=saved_extra; extra_capacity=saved_capacity;
@@ -5531,6 +5556,15 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
     size_t room=(size_t)(root->elf_map_limit-root->elf_map_next);
     if(used>SIZE_MAX-high||high+used>SIZE_MAX-(64u<<20))return -12;
     size_t need=used+high+(64u<<20);
+    /* The full copy is mandatory; the 64 MiB growth margin is aspirational.
+       A physically real smaller arena may still launch the process with at
+       least 8 MiB additional growth, rather than failing on its margin. */
+    size_t minimum=(used+high+(8u<<20)+4095u)&~(size_t)4095;
+    /* A large process gets a two-times growth target when real contiguous
+       memory can provide it without reserving the next large child's space.
+       Keep minimum viable size and isolation when physical RAM is scarce. */
+    size_t preferred=need;
+    if(need>=(448u<<20)&&need<=SIZE_MAX/2)preferred=need*2;
     /* Nested children use disjoint backing from either validated RAM arena;
        page sharing happens only through existing shared mappings. */
     unsigned available=0;for(unsigned i=0;i<RENDER_SLOTS;i++)available+=render_slots[i].pid==0;
@@ -5539,36 +5573,50 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
     const size_t reserve=384u<<20;
     print("ELF nested fork parent ");number(parent->pid);
     print(" need MiB ");number((need+((1u<<20)-1))>>20);
+    print(" target MiB ");number((preferred+((1u<<20)-1))>>20);
     print(" root free MiB ");number(room>>20);
     print(" high free MiB ");number(high_remaining>>20);
     print(" slots ");number(available);print("\n");
-    int retired=high_find_retired((need+4095)&~(size_t)4095,parent);
-    bool upper=retired>=0||(high_arena&&need<=high_remaining);
+    int retired=arena_find_retired(minimum,parent);
+    bool upper=retired>=0||(high_arena&&minimum<=high_remaining);
     size_t capacity;
     if(upper){
-        if(retired>=0)capacity=retired_high[retired].size;
+        if(retired>=0)capacity=retired_arena[retired].size;
         else{
             capacity=high_remaining<(512u<<20)?high_remaining:(512u<<20);
-            if(capacity<need)capacity=need;
-            capacity=(capacity+4095)&~(size_t)4095;if(capacity>high_remaining)return -12;
+            if(capacity<need)capacity=need<=high_remaining?need:high_remaining;
+            if(preferred>need&&preferred<=high_remaining&&need<=high_remaining-preferred)capacity=preferred;
+            capacity=(capacity+4095)&~(size_t)4095;
+            if(capacity>high_remaining)capacity=high_remaining&~(size_t)4095;
+            if(capacity<minimum)return -12;
         }
     }else{
-        if(room<=reserve||need>room-reserve)return -12;
+        if(room<=reserve||minimum>room-reserve)return -12;
         capacity=room/(available+1u);
-        if(capacity<need)capacity=need;
-        capacity=(capacity+4095)&~(size_t)4095;if(capacity>room-reserve)return -12;
+        if(capacity<need)capacity=need<=room-reserve?need:room-reserve;
+        if(preferred>need&&preferred<=room-reserve&&need<=room-reserve-preferred)capacity=preferred;
+        capacity=(capacity+4095)&~(size_t)4095;
+        if(capacity>room-reserve)capacity=(room-reserve)&~(size_t)4095;
+        if(capacity<minimum)return -12;
+    }
+    if(capacity<need){
+        print("ELF fork reduced growth margin MiB ");number((capacity-used-high)>>20);print("\n");
     }
     if((flags&0x1000000u)&&!memory(parent,child_tid,4))return -14;
     uint64_t prior_limit=root->elf_map_limit;
     size_t prior_high=high_remaining;
     uint8_t *storage;
     if(upper){
-        if(retired>=0)storage=high_take_retired(retired);
+        if(retired>=0)storage=arena_take_retired(retired);
         else{high_remaining-=capacity;storage=high_arena+high_remaining;}
-        slot->high_storage=storage;slot->high_size=capacity;
-        print("ELF nested high physical RAM MiB ");number(capacity>>20);print("\n");
+        slot->arena_storage=storage;slot->arena_bytes=capacity;
+        print(arena_is_high(storage)?"ELF nested high physical RAM MiB ":"ELF nested reclaimed low RAM MiB ");
+        number(capacity>>20);print("\n");
     }
-    else {root->elf_map_limit-=capacity;storage=root->elf_space->storage+(root->elf_map_limit-root->base);}
+    else {
+        root->elf_map_limit-=capacity;storage=root->elf_space->storage+(root->elf_map_limit-root->base);
+        slot->arena_storage=storage;slot->arena_bytes=capacity;
+    }
     struct vm *child=&slot->task;*child=*parent;*space=*old;child->elf_space=space;
     child->elf_fs_sealed=guest_fs_sealed(parent);child->elf_shared_seal=NULL;child->elf_shared_cwd=NULL;
     strcopy(child->elf_cwd,guest_cwd_const(parent),sizeof(child->elf_cwd));
@@ -5589,8 +5637,8 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
         size_t count=(size_t)(b->end-b->start);memcpy(next,b->bytes,count);b->bytes=next;next+=count;
     }
     if(flags&0x1000000u){uint8_t *at=memory(child,child_tid,4);if(!at){
-        if(retired>=0)high_retire(slot->high_storage,slot->high_size);
-        slot->high_storage=NULL;slot->high_size=0;
+        if(retired>=0)arena_retire(slot->arena_storage,slot->arena_bytes);
+        slot->arena_storage=NULL;slot->arena_bytes=0;
         root->elf_map_limit=prior_limit;high_remaining=prior_high;return -14;}put_u32(at,child->cpu.tid);}
     for(unsigned i=0;i<ELF_FD_SLOTS;i++){
         struct elf_file *f=&child->linux_files[i];if(!f->open)continue;
@@ -5666,8 +5714,27 @@ static int elf_fork(struct vm *parent,uint64_t flags,uint64_t child_tid_address,
         const struct elf_backing *span=&space->backing[i];
         if (!span->shared) private_bytes+=(size_t)(span->end-span->start);
     }
-    if (!range(used,private_bytes,room)) return -12;
     if ((flags&set_tid)&&!memory(parent,child_tid_address,4)) return -14;
+    /* A synchronous pre-exec fork still requires a complete distinct copy.
+       If root low RAM cannot hold it, use actual disjoint physical RAM from
+       the same reference-checked retired pool or fresh high arena. */
+    uint8_t *scratch_storage=NULL;
+    size_t scratch_room=room;
+    if(!range(used,private_bytes,room)){
+        if(used>SIZE_MAX-private_bytes||used+private_bytes>SIZE_MAX-(64u<<20)-4095u)return -12;
+        size_t minimum=(used+private_bytes+(64u<<20)+4095u)&~(size_t)4095;
+        int retired=arena_find_retired(minimum,parent);
+        if(retired>=0){scratch_room=retired_arena[retired].size;scratch_storage=arena_take_retired(retired);}
+        else if(high_arena&&high_remaining>=minimum){
+            scratch_room=minimum;high_remaining-=minimum;scratch_storage=high_arena+high_remaining;
+        }else{
+            print("ELF root fork scratch need MiB ");number(minimum>>20);
+            print(" low free MiB ");number(room>>20);
+            print(" high free MiB ");number(high_remaining>>20);print("\n");
+            return -12;
+        }
+        print("ELF root fork disjoint scratch MiB ");number(scratch_room>>20);print("\n");
+    }
     child=*parent;
     child.elf_fs_sealed=guest_fs_sealed(parent);child.elf_shared_seal=NULL;child.elf_shared_cwd=NULL;
     strcopy(child.elf_cwd,guest_cwd_const(parent),sizeof(child.elf_cwd));
@@ -5682,8 +5749,8 @@ static int elf_fork(struct vm *parent,uint64_t flags,uint64_t child_tid_address,
     child.cpu.r[AX]=0;
     if (child_stack) child.cpu.r[SP]=child_stack;
     child.linux_clear_tid=(flags&clear_tid)?child_tid_address:0;
-    child_space.storage=space->storage+used;
-    size_t capacity=room-private_bytes;
+    child_space.storage=scratch_storage?scratch_storage:space->storage+used;
+    size_t capacity=scratch_room-private_bytes;
     child.elf_map_limit=child.base+capacity;
     child_space.stack=child_space.storage+capacity;
     memcpy(child_space.storage,space->storage,used);
@@ -5699,7 +5766,7 @@ static int elf_fork(struct vm *parent,uint64_t flags,uint64_t child_tid_address,
     }
     if (flags&set_tid) {
         uint8_t *target=memory(&child,child_tid_address,4);
-        if (!target) return -14;
+        if (!target){if(scratch_storage)arena_retire(scratch_storage,scratch_room);return -14;}
         put_u32(target,child.cpu.tid);
     }
     for (unsigned i=0;i<ELF_FD_SLOTS;++i)
@@ -5719,6 +5786,9 @@ static int elf_fork(struct vm *parent,uint64_t flags,uint64_t child_tid_address,
             elf_socket_close(child.linux_files[i].socket);
     slot->pid=child.pid;slot->parent_pid=parent->pid;slot->pid_for_parent=child.pid;
     slot->status=exited?(child.cpu.exit_code&255u)<<8:4;
+    /* A descriptor or compositor reference can outlive the scratch child;
+       the retired registry will pin such physical data until safe reuse. */
+    if(scratch_storage)arena_retire(scratch_storage,scratch_room);
     if (!exited) {
         print("ELF child stopped at "); print_guest_address(child.instruction_start);
         print(" bp="); print_guest_address(child.cpu.r[BP]);
@@ -8086,9 +8156,10 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         else {
                             if (result) put_u32(result,found->status);
                             r[AX]=found->pid_for_parent;
-                            high_retire(found->high_storage,found->high_size);
-                            found->high_storage=NULL;found->high_size=0;
+                            arena_retire(found->arena_storage,found->arena_bytes);
+                            found->arena_storage=NULL;found->arena_bytes=0;
                             found->pid=0;found->parent_pid=0;
+                            arena_reclaim_root_tail();
                         }
                     }
                 } else if ((r[AX]==33||r[AX]==292)&&r[SI]<3&&elf_stdio(vm,r[DI])==4) {
@@ -10746,7 +10817,7 @@ static void execute_source(const struct executable *source) {
     ui_guest_reset();
     active_wayland_socket=0;wayland_prepare_keymap();
     next_namespace_id=1;pidns_count=0;
-    running_elf=source; high_remaining=high_capacity; next_guest_tid=1024; memset(render_slots,0,sizeof(render_slots));memset(retired_high,0,sizeof(retired_high));
+    running_elf=source; high_remaining=high_capacity; next_guest_tid=1024; memset(render_slots,0,sizeof(render_slots));memset(retired_arena,0,sizeof(retired_arena));
     static_memfd_count=0;
     memset(elf_sockets,0,sizeof(elf_sockets));
     memset(wayland_connections,0,sizeof(wayland_connections));
