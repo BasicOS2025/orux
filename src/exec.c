@@ -327,6 +327,11 @@ struct elf_backing {
     unsigned protection;
     bool readonly, shared;
 };
+/* Independently owned physical backing for a scheduled process that
+   exceeds its initial contiguous arena. The virtual high mappings still
+   retain their normal per-address-space protections and bounds. */
+struct elf_spill_extent { uint8_t *base; size_t size,used; };
+enum { ELF_SPILL_EXTENTS=32 };
 struct elf_watch {
     uint64_t data;
     uint32_t events,last;
@@ -357,9 +362,13 @@ struct elf_address_space {
     unsigned reservation_count;
     struct elf_backing backing[4096];
     unsigned backing_count;
+    struct elf_spill_extent spill[ELF_SPILL_EXTENTS];
+    unsigned spill_count;
     uint16_t page_hint[4096];
     uint8_t signal_actions[64][32];
 };
+static uint8_t *elf_spill_allocate(struct vm *,size_t);
+static void elf_spill_trim(struct vm *);
 static uint8_t *elf_low_physical(const struct elf_address_space *space,size_t offset){
     if(!space->shared_size)return space->storage+offset;
     if(offset<space->shared_size){
@@ -1072,6 +1081,7 @@ static int elf_protect_high(struct vm *vm,uint64_t start,uint64_t length,uint64_
     /* Preflight every gap before assigning permissions or allocating backing. */
     uint64_t needed=0;
     unsigned gaps=0;
+    uint8_t *spill_cursor=NULL;
     for (unsigned pass=0;pass<2;++pass) {
         for (uint64_t cursor=start;cursor<end;) {
             uint64_t next=end;
@@ -1100,9 +1110,12 @@ static int elf_protect_high(struct vm *vm,uint64_t start,uint64_t length,uint64_
                     if(lazy){
                         print("ELF high executable lazy MiB ");number(bytes>>20);print("\n");
                     }else{
-                        vm->elf_map_limit-=bytes;
-                        size_t offset=(size_t)(vm->elf_map_limit-vm->base);
-                        storage=elf_low_physical(vm->elf_space,offset);
+                        if(spill_cursor){storage=spill_cursor;spill_cursor+=(size_t)bytes;}
+                        else{
+                            vm->elf_map_limit-=bytes;
+                            size_t offset=(size_t)(vm->elf_map_limit-vm->base);
+                            storage=elf_low_physical(vm->elf_space,offset);
+                        }
                         memset(storage,0,(size_t)bytes);
                     }
                     vm->elf_space->backing[vm->elf_space->backing_count++]=(struct elf_backing){
@@ -1112,8 +1125,16 @@ static int elf_protect_high(struct vm *vm,uint64_t start,uint64_t length,uint64_
             }
             cursor=next;
         }
-        if (!pass&&(needed>vm->elf_map_limit-vm->elf_map_next||!elf_data_growth_allowed(vm,needed)||
-            gaps>sizeof(vm->elf_space->backing)/sizeof(*vm->elf_space->backing)-vm->elf_space->backing_count)) return -12;
+        if(!pass){
+            if(vm->elf_map_limit<vm->elf_map_next||needed>SIZE_MAX||!elf_data_growth_allowed(vm,needed)||
+               gaps>sizeof(vm->elf_space->backing)/sizeof(*vm->elf_space->backing)-vm->elf_space->backing_count)return -12;
+            /* Allocate the whole outstanding eager region before changing
+               any protection, so a failed commit never partially succeeds. */
+            if(needed>vm->elf_map_limit-vm->elf_map_next){
+                spill_cursor=elf_spill_allocate(vm,(size_t)needed);
+                if(!spill_cursor)return -12;
+            }
+        }
     }
     return 0;
 }
@@ -1162,6 +1183,7 @@ static int elf_unreserve(struct vm *vm,uint64_t start,uint64_t length) {
             vm->elf_space->backing[i]=vm->elf_space->backing[--vm->elf_space->backing_count];
         else ++i;
     }
+    elf_spill_trim(vm);
     return 0;
 }
 
@@ -1228,14 +1250,19 @@ static uint8_t *elf_high_access(struct vm *vm,uint64_t addr,size_t length,unsign
         if(end>span->end)end=span->end;
         uint64_t bytes=end-begin;
         unsigned splits=(begin>span->start)+(end<span->end);
-        if(!bytes||vm->elf_map_limit<vm->elf_map_next||bytes>vm->elf_map_limit-vm->elf_map_next||
+        if(!bytes||bytes>SIZE_MAX||vm->elf_map_limit<vm->elf_map_next||
            !elf_data_growth_allowed(vm,bytes)||splits>sizeof(space->backing)/sizeof(space->backing[0])-space->backing_count)return NULL;
         if(elf_split_backing(vm,begin)||elf_split_backing(vm,end))return NULL;
         for(i=0;i<space->backing_count;i++)if(space->backing[i].start==begin&&space->backing[i].end==end)break;
         if(i==space->backing_count)return NULL;
         span=&space->backing[i];
-        vm->elf_map_limit-=bytes;
-        span->bytes=elf_low_physical(space,(size_t)(vm->elf_map_limit-vm->base));
+        if(bytes<=vm->elf_map_limit-vm->elf_map_next){
+            vm->elf_map_limit-=bytes;
+            span->bytes=elf_low_physical(space,(size_t)(vm->elf_map_limit-vm->base));
+        }else{
+            span->bytes=elf_spill_allocate(vm,(size_t)bytes);
+            if(!span->bytes)return NULL;
+        }
         memset(span->bytes,0,(size_t)bytes);
     }
     space->page_hint[key]=i;
@@ -5884,7 +5911,7 @@ fail:
    object can still refer to it. Keep pinned ranges reserved rather than
    risking a use-after-free or cross-process data disclosure. */
 struct retired_arena_range {uint8_t *base;size_t size;};
-static struct retired_arena_range retired_arena[64];
+static struct retired_arena_range retired_arena[128];
 static bool arena_is_high(const void *ptr){
 #ifdef __x86_64__
     return (uintptr_t)ptr>=(UINT64_C(1)<<32);
@@ -5905,6 +5932,8 @@ static bool arena_vm_pinned(const struct retired_arena_range *range,const struct
            arena_overlap(range,space->shared_prefix,space->borrowed_tail?space->shared_first:space->shared_size)||
            (space->borrowed_tail&&arena_overlap(range,space->borrowed_tail,space->shared_size-space->shared_first))||
            arena_overlap(range,space->stack,ELF_STACK_BYTES))return true;
+        for(unsigned i=0;i<space->spill_count;i++)
+            if(arena_overlap(range,space->spill[i].base,space->spill[i].size))return true;
         for(unsigned i=0;i<space->backing_count;i++){
             const struct elf_backing *b=&space->backing[i];
             if(arena_overlap(range,b->bytes,(size_t)(b->end-b->start)))return true;
@@ -5943,6 +5972,16 @@ static void arena_retire(uint8_t *base,size_t bytes){
         retired_arena[i]=(struct retired_arena_range){base,bytes};return;
     }
     /* A saturated bounded registry leaks only this reservation, fail closed. */
+}
+/* Spill chunks are not part of the initial physical arena; reclaim each
+   only after its owner releases it and the established pin checks agree. */
+static void elf_spill_retire(struct elf_address_space *space){
+    for(unsigned i=0;i<space->spill_count;i++){
+        struct elf_spill_extent *e=&space->spill[i];
+        print("ELF spill retired MiB ");number(e->size>>20);print("\n");
+        arena_retire(e->base,e->size);
+    }
+    space->spill_count=0;
 }
 /* A zombie retains PID, wait status and proc metadata, not its
    address space. On allocation pressure, retire exited process memory
@@ -6347,6 +6386,62 @@ static size_t elf_root_reserve(const struct vm *root){
        root->elf_map_next-root->base<=(16u<<20))return 128u<<20;
     return 384u<<20;
 }
+/* Grow only scheduled address spaces, from actual unassigned or
+   reference-checked retired physical RAM. Keep the root browser's
+   emergency reserve, and never lend already committed memory. */
+static uint8_t *elf_spill_allocate(struct vm *vm,size_t bytes){
+    if(!bytes||(bytes&4095u)||!vm->elf_child_process||vm->pid<2||vm->pid>=2+RENDER_SLOTS||
+       vm!=&render_slots[vm->pid-2].task||!render_slots[vm->pid-2].active||!vm->elf_space)return NULL;
+    struct elf_address_space *space=vm->elf_space;
+    for(unsigned i=0;i<space->spill_count;i++){
+        struct elf_spill_extent *e=&space->spill[i];
+        if(bytes<=e->size-e->used){uint8_t *p=e->base+e->used;e->used+=bytes;return p;}
+    }
+    if(space->spill_count==ELF_SPILL_EXTENTS)return NULL;
+    struct vm *root=elf_process_root;
+    if(!root||!root->elf_space||root->elf_map_limit<root->elf_map_next)return NULL;
+    size_t want=bytes<(8u<<20)?(8u<<20):bytes;
+    uint8_t *physical=NULL;size_t capacity=0;
+    arena_retire_exited();
+    arena_reclaim_root_tail(vm);
+    for(unsigned pass=0;pass<2&&!physical;pass++){
+        size_t count=pass?bytes:want;
+        int retired=arena_find_retired(count,vm);
+        if(retired>=0)physical=arena_take_retired_prefix(retired,count);
+        else if(high_arena&&count<=high_remaining){
+            high_remaining-=count;physical=high_arena+high_remaining;
+        }else{
+            size_t room=(size_t)(root->elf_map_limit-root->elf_map_next);
+            const size_t reserve=128u<<20;
+            if(room>reserve&&count<=room-reserve){
+                root->elf_map_limit-=count;
+                physical=root->elf_space->storage+(root->elf_map_limit-root->base);
+            }
+        }
+        if(physical)capacity=count;
+    }
+    if(!physical)return NULL;
+    space->spill[space->spill_count++]=(struct elf_spill_extent){physical,capacity,bytes};
+    print("ELF elastic backing pid ");number(vm->pid);print(" reserved KiB ");number(capacity>>10);
+    print(" committed KiB ");number(bytes>>10);print("\n");
+    return physical;
+}
+static void elf_spill_trim(struct vm *vm){
+    struct elf_address_space *space=vm->elf_space;
+    if(!space)return;
+    for(unsigned i=0;i<space->spill_count;){
+        struct elf_spill_extent *e=&space->spill[i];
+        struct retired_arena_range range={e->base,e->size};
+        bool used=false;
+        for(unsigned j=0;j<space->backing_count;j++){
+            const struct elf_backing *b=&space->backing[j];
+            if(arena_overlap(&range,b->bytes,(size_t)(b->end-b->start))){used=true;break;}
+        }
+        if(used){++i;continue;}
+        arena_retire(e->base,e->size);
+        *e=space->spill[--space->spill_count];
+    }
+}
 static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_slot *slot) {
     struct vm *task=&slot->task;
     struct elf_address_space *space=&render_spaces[slot-render_slots];
@@ -6619,6 +6714,7 @@ static void renderer_step(struct render_slot *slot) {
         if(loaded){
             nested_cow_clear(index);
             for(unsigned i=0;i<ELF_FD_SLOTS;i++)drop_file(&previous_task.linux_files[i]);
+            elf_spill_retire(&previous_space);
             arena_retire(old_arena,old_bytes);
             arena_reclaim_root_tail(NULL);
         }else{
@@ -6631,6 +6727,7 @@ static void renderer_step(struct render_slot *slot) {
                 nested_cow_clear(index);
                 for(unsigned i=0;i<ELF_FD_SLOTS;i++)drop_file(&previous_task.linux_files[i]);
                 slot->active=false;slot->status=4;
+                elf_spill_retire(&previous_space);
                 elf_adopt_orphans(previous_task.pid);elf_reap_orphan_slot(slot);
                 arena_retire(old_arena,old_bytes);arena_reclaim_root_tail(NULL);
                 return;
@@ -6653,6 +6750,7 @@ static void renderer_step(struct render_slot *slot) {
     for(unsigned i=0;i<ELF_FD_SLOTS;i++) drop_file(&task->linux_files[i]);
     slot->status=ok?(task->cpu.exit_code&255u)<<8:4;
     slot->active=false;
+    elf_spill_retire(space);
     nested_cow_clear((unsigned)(slot-render_slots));
     elf_share_unmap((unsigned)(slot-render_slots));
     elf_adopt_orphans(slot->pid);
@@ -6877,6 +6975,7 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
         if(compact_low){print("ELF compact launcher low physical RAM MiB ");number(capacity>>20);print("\n");}
     }
     struct vm *child=&slot->task;*child=*parent;*space=*old;child->elf_space=space;
+    space->spill_count=0; /* private backings are copied below; shared refs pin their owner */
     child->elf_fs_sealed=guest_fs_sealed(parent);child->elf_shared_seal=NULL;child->elf_shared_cwd=NULL;
     strcopy(child->elf_cwd,guest_cwd_const(parent),sizeof(child->elf_cwd));
     child->userns=credentials;
@@ -7171,6 +7270,7 @@ static int elf_fork(struct vm *parent,uint64_t flags,uint64_t child_tid_address,
     strcopy(child.elf_cwd,guest_cwd_const(parent),sizeof(child.elf_cwd));
     child.userns=child_ns;
     child_space=*space;
+    child_space.spill_count=0;
     child.elf_space=&child_space;
     /* fork copies the calling thread only. Never schedule a parent worker in the child. */
     memset(child_space.threads,0,sizeof(child_space.threads));

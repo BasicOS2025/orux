@@ -69,6 +69,12 @@ parent_stage:
     js fail
     jz child2
     mov %rax,%r14
+#ifdef ELASTIC_COW_TEST
+    mov result_pipe(%rip),%edi
+    call get_token
+    mov result_pipe(%rip),%edi
+    call get_token
+#endif
     movb $0x66,(%r12)
     movb $0x77,4096(%r12)
     mov p1+4(%rip),%edi
@@ -93,6 +99,10 @@ parent_stage:
     call wait_one
     jmp exit_ok
 child1:
+#ifdef ELASTIC_COW_TEST
+    mov $0x81,%r15d
+    call spill_alloc
+#endif
     mov p1(%rip),%edi
     call get_token
     cmpb $0x11,(%r12)
@@ -101,10 +111,17 @@ child1:
     jne fail
     movb $0x44,(%r12)
     movb $0x55,4096(%r12)
+#ifdef ELASTIC_COW_TEST
+    call spill_verify_release
+#endif
     mov result_pipe+4(%rip),%edi
     call put_token
     jmp exit_ok
 child2:
+#ifdef ELASTIC_COW_TEST
+    mov $0x92,%r15d
+    call spill_alloc
+#endif
     mov p2(%rip),%edi
     call get_token
     cmpb $0x33,(%r12)
@@ -113,9 +130,53 @@ child2:
     jne fail
     movb $0x88,(%r12)
     movb $0x99,4096(%r12)
+#ifdef ELASTIC_COW_TEST
+    call spill_verify_release
+#endif
     mov result_pipe+4(%rip),%edi
     call put_token
     jmp exit_ok
+#ifdef ELASTIC_COW_TEST
+/* Two live children commit the same logical 80 MiB high reservation
+   beyond their initial 64 MiB private growth. Distinct endpoint bytes
+   must survive until both children have allocated their spill. */
+spill_alloc:
+    mov $9,%eax
+    xor %edi,%edi
+    mov $100663296,%esi
+    xor %edx,%edx
+    mov $0x22,%r10d
+    mov $-1,%r8d
+    xor %r9d,%r9d
+    syscall
+    test %rax,%rax
+    js fail
+    mov %rax,%rbx
+    mov %rax,%rdi
+    mov $83886080,%esi
+    mov $3,%edx
+    mov $10,%eax
+    syscall
+    test %rax,%rax
+    jne fail
+    mov %r15b,(%rbx)
+    mov %r15b,83886079(%rbx)
+    mov result_pipe+4(%rip),%edi
+    call put_token
+    ret
+spill_verify_release:
+    cmp %r15b,(%rbx)
+    jne fail
+    cmp %r15b,83886079(%rbx)
+    jne fail
+    mov $11,%eax
+    mov %rbx,%rdi
+    mov $100663296,%esi
+    syscall
+    test %rax,%rax
+    jne fail
+    ret
+#endif
 fork:
     mov $56,%eax
     xor %esi,%esi
@@ -174,9 +235,17 @@ exit:
 .section .rodata
 self:.asciz "/proc/self/exe"
 mode:.asciz "parent"
+#ifdef ELASTIC_COW_TEST
+success:.ascii "ELASTIC_COW_ISOLATION_OK\n"
+#else
 success:.ascii "MULTI_SPLIT_COW_ISOLATION_OK\n"
+#endif
 success_end:
+#ifdef ELASTIC_COW_TEST
+failure:.ascii "ELASTIC_COW_ISOLATION_FAIL\n"
+#else
 failure:.ascii "MULTI_SPLIT_COW_ISOLATION_FAIL\n"
+#endif
 failure_end:
 token:.byte 1
 .balign 4096
