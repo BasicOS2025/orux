@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 /* A native, bounded Wayland v1 SHM compositor. No Linux server or libraries. */
-enum { ORUX_WL_OBJECTS=128, ORUX_WL_WIRE=4096 };
+enum { ORUX_WL_OBJECTS=128, ORUX_WL_WIRE=4096, ORUX_WL_FDS=16 };
 typedef bool (*orux_wl_emit_fd)(void *);
 struct orux_wl_object {
     uint32_t id, parent, attached, callback, offset, width, height, stride;
@@ -17,6 +17,7 @@ struct orux_wl_object {
     size_t capacity;
     char title[96];
 };
+struct orux_wl_fd { const uint8_t *pixels; size_t size; };
 struct orux_wl {
     struct orux_wl_object objects[ORUX_WL_OBJECTS];
     uint8_t pending[ORUX_WL_WIRE];
@@ -27,8 +28,8 @@ struct orux_wl {
     orux_wl_emit_fd keymap_fd;
     unsigned error_object,error_type,error_opcode,error_size;
     uint32_t frame_surface,frame_layer;
-    const uint8_t *fd_pixels;
-    size_t fd_size;
+    struct orux_wl_fd fds[ORUX_WL_FDS];
+    unsigned fd_count;
     bool failed;
     char frame_title[96];
 };
@@ -42,6 +43,8 @@ bool orux_wl_key(struct orux_wl *,unsigned,bool,uint32_t,orux_wl_emit,void *);
 bool orux_wl_pointer(struct orux_wl *,int,int,bool,unsigned,uint32_t,orux_wl_emit,void *);
 bool orux_wl_pointer_surface(struct orux_wl *,uint32_t,int,int,bool,unsigned,uint32_t,orux_wl_emit,void *);
 bool orux_wl_layer_keyboard(struct orux_wl *,uint32_t);
+bool orux_wl_feed_fds(struct orux_wl *,const uint8_t *,size_t,
+                       const struct orux_wl_fd *,unsigned,orux_wl_emit,orux_wl_frame,void *);
 bool orux_wl_feed(struct orux_wl *,const uint8_t *,size_t,
                   const uint8_t *,size_t,orux_wl_emit,orux_wl_frame,void *);
 #endif

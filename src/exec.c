@@ -524,8 +524,9 @@ static void elf_wayland_frame(void *context,const uint8_t *pixels,unsigned width
     print("Wayland SHM frame ready\n");
 }
 static unsigned wayland_request_trace;
-static int elf_wayland_send(struct elf_socket *socket,const uint8_t *data,size_t size,
-                           const uint8_t *pixels,size_t capacity) {
+static int elf_wayland_send_fds(struct elf_socket *socket,const uint8_t *data,size_t size,
+                                const struct orux_wl_fd *fds,unsigned count) {
+    size_t capacity=count?fds[0].size:0;
     if (!socket->wayland||size>ORUX_WL_WIRE) return -90;
     struct orux_wl *trace=&wayland_connections[socket->wayland-1].state;
     if(!trace->length){
@@ -540,15 +541,20 @@ static int elf_wayland_send(struct elf_socket *socket,const uint8_t *data,size_t
             ++wayland_request_trace;off+=bytes;
         }
     }
-    if (!orux_wl_feed(&wayland_connections[socket->wayland-1].state,data,size,
-                      pixels,capacity,elf_wayland_emit,elf_wayland_frame,socket)) {
+    if (!orux_wl_feed_fds(&wayland_connections[socket->wayland-1].state,data,size,
+                      fds,count,elf_wayland_emit,elf_wayland_frame,socket)) {
         struct orux_wl *state=&wayland_connections[socket->wayland-1].state;
         print("Wayland rejected wire request object=");number(state->error_object);
         print(" type=");number(state->error_type);print(" opcode=");number(state->error_opcode);
-        print(" size=");number(state->error_size);print(" fd bytes=");number((uint32_t)state->fd_size);
+        print(" size=");number(state->error_size);print(" pending fds=");number(state->fd_count);
         print("\n");return -71;
     }
     return (int)size;
+}
+static int elf_wayland_send(struct elf_socket *socket,const uint8_t *data,size_t size,
+                           const uint8_t *pixels,size_t capacity) {
+    struct orux_wl_fd fd={pixels,capacity};
+    return elf_wayland_send_fds(socket,data,size,pixels?&fd:NULL,pixels?1:0);
 }
 enum { ELF_TMP_FILES=1024, ELF_TMP_PATH=256, ELF_TMP_CAPACITY=16384 };
 struct elf_tmp_file { char path[ELF_TMP_PATH]; uint8_t local[ELF_TMP_CAPACITY],*data; size_t length,capacity; unsigned refs; uint32_t inode; bool used,symlink,mapped,guest_owned; };
@@ -2958,23 +2964,36 @@ static int elf_message(struct vm *vm,uint64_t fd,uint64_t ptr,unsigned flags,boo
             if (n) memcpy(packet+total,data,n);
             total+=(unsigned)n;
         }
-        const uint8_t *pixels=NULL; size_t size=0;
-        if (capacity) {
+        struct orux_wl_fd fds[ORUX_WL_FDS];unsigned fd_count=0;
+        if(capacity){
+            if(capacity>ORUX_WL_FDS*24u)return -90;
             const uint8_t *c=read_memory(vm,control,capacity);
-            if (!c) return -14;
-            if (capacity<20||disk_le64(c)!=20||le32(c+8)!=1||le32(c+12)!=1) return -22;
-            unsigned from=le32(c+16);
-            if (from<3||from>=ELF_FD_LIMIT||!vm->linux_files[from-3].open) return -9;
-            const struct elf_file *file=&vm->linux_files[from-3];
-            if(file->memfd&&file->mem_data&&file->mem_size){
-                pixels=file->mem_data;size=(size_t)file->mem_size;
-            }else if(file->temporary){
-                struct elf_tmp_file *tmp=&elf_tmp_files[file->temp_slot-1];
-                if(!tmp->length||!elf_tmp_reserve(vm,tmp,tmp->length,true))return -12;
-                tmp->mapped=true;pixels=tmp->data;size=tmp->length;
-            }else return -95;
+            if(!c)return -14;
+            for(size_t off=0;off<capacity;){
+                size_t left=(size_t)capacity-off;
+                if(left<16)return -22;
+                uint64_t len=disk_le64(c+off);
+                if(len<20||len>left||(len-16)%4||le32(c+off+8)!=1||le32(c+off+12)!=1)return -22;
+                unsigned num=(unsigned)((len-16)/4);
+                if(num>ORUX_WL_FDS-fd_count)return -90;
+                for(unsigned j=0;j<num;j++){
+                    unsigned from=le32(c+off+16+j*4);
+                    if(from<3||from>=ELF_FD_LIMIT||!vm->linux_files[from-3].open)return -9;
+                    const struct elf_file *file=&vm->linux_files[from-3];
+                    if(file->memfd&&file->mem_data&&file->mem_size){
+                        fds[fd_count++]=(struct orux_wl_fd){file->mem_data,(size_t)file->mem_size};
+                    }else if(file->temporary){
+                        struct elf_tmp_file *tmp=&elf_tmp_files[file->temp_slot-1];
+                        if(!tmp->length||!elf_tmp_reserve(vm,tmp,tmp->length,true))return -12;
+                        tmp->mapped=true;fds[fd_count++]=(struct orux_wl_fd){tmp->data,tmp->length};
+                    }else return -95;
+                }
+                size_t span=((size_t)len+7u)&~(size_t)7u;
+                off+=span>left?left:span;
+            }
         }
-        return elf_wayland_send(s,packet,total,pixels,size);
+        if(fd_count>1){print("Wayland SCM_RIGHTS batch ");number(fd_count);print("\n");}
+        return elf_wayland_send_fds(s,packet,total,fds,fd_count);
     }
     if (send) {
         if (!s->peer) return -32;
@@ -5785,7 +5804,7 @@ static bool arena_range_pinned(const struct retired_arena_range *range,const str
         }
     for(unsigned i=0;i<ORUX_WL_CONNECTIONS;i++)if(wayland_connections[i].used){
         const struct orux_wl *w=&wayland_connections[i].state;
-        if(arena_overlap(range,w->fd_pixels,w->fd_size))return true;
+        for(unsigned j=0;j<w->fd_count;j++)if(arena_overlap(range,w->fds[j].pixels,w->fds[j].size))return true;
         for(unsigned j=0;j<ORUX_WL_OBJECTS;j++)
             if(w->objects[j].id&&arena_overlap(range,w->objects[j].pixels,w->objects[j].capacity))return true;
     }
@@ -11520,6 +11539,23 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     if(vm->elf_child_process){renderer_yield=true;return true;}
                     for(unsigned k=0;k<RENDER_SLOTS;k++)if(render_slots[k].active)renderer_step(&render_slots[k]);
                     continue;
+                }
+                if(vm->elf_path&&(eq(vm->elf_path,"/usr/bin/lxqt-panel")||
+                   eq(vm->elf_path,"/usr/bin/pcmanfm-qt"))&&
+                   (int64_t)r[AX]<0&&(int64_t)r[AX]!=-11&&
+                   ((sid&&elf_sockets[sid-1].wayland)||
+                    fd_trace_nr==7||fd_trace_nr==46||fd_trace_nr==47||fd_trace_nr==58||
+                    fd_trace_nr==72||fd_trace_nr==231||fd_trace_nr==232||fd_trace_nr==233||
+                    fd_trace_nr==271||fd_trace_nr==281)){
+                    static unsigned lxqt_io_errors;
+                    if(lxqt_io_errors++<200){
+                        print("LXQt I/O error pid ");number(vm->pid);
+                        print(" nr ");number((uint32_t)fd_trace_nr);
+                        print(" a0 ");print_guest_address(fd_trace_a0);
+                        print(" a1 ");print_guest_address(fd_trace_a1);
+                        print(" errno ");number((uint32_t)-(int64_t)r[AX]);
+                        print(" socket ");number(sid);print("\n");
+                    }
                 }
                 if(vm->elf_path&&eq(vm->elf_path,"/opt/google/chrome/chrome")&&
                    (fd_trace_nr==9||fd_trace_nr==10||fd_trace_nr==11||fd_trace_nr==28)&&

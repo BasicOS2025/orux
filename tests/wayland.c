@@ -67,6 +67,20 @@ int main(void){
     assert(orux_wl_pointer_surface(&w,14,20,2,true,1,104,emit,0)&&w.pointer_focus==14&&w.focused==6);
     assert(orux_wl_pointer_surface(&w,6,25,2,true,0,105,emit,0)&&w.pointer_focus==14&&w.buttons==0);
     assert(orux_wl_pointer_surface(&w,6,25,2,true,0,106,emit,0)&&w.pointer_focus==6);
+    /* Multi-SCM_RIGHTS stream: first complete pool request, then a fragmented
+       second request. The unconsumed descriptor survives the next write. */
+    uint8_t second[64],batch[32];memset(second,0x7a,sizeof second);
+    put(batch,4);put(batch+4,16u<<16);put(batch+8,23);put(batch+12,sizeof pixels);
+    put(batch+16,4);put(batch+20,16u<<16);put(batch+24,24);put(batch+28,sizeof second);
+    struct orux_wl_fd fds[2]={{pixels,sizeof pixels},{second,sizeof second}};
+    assert(orux_wl_feed_fds(&w,batch,21,fds,2,emit,frame,0)&&w.fd_count==1&&w.fds[0].pixels==second);
+    assert(orux_wl_feed(&w,batch+21,11,0,0,emit,frame,0)&&w.fd_count==0);
+    bool first_pool=false,second_pool=false;
+    for(unsigned i=0;i<ORUX_WL_OBJECTS;i++){
+        if(w.objects[i].id==23)first_pool=w.objects[i].pixels==pixels&&w.objects[i].capacity==sizeof pixels;
+        if(w.objects[i].id==24)second_pool=w.objects[i].pixels==second&&w.objects[i].capacity==sizeof second;
+    }
+    assert(first_pool&&second_pool);puts("WAYLAND_FD_BATCH_OK");
     uint32_t invalid[]={16,60,4,4,16,1};assert(!request(9,0,invalid,6,0,0));
     assert(w.failed);puts("WAYLAND_SHM_OK");
 }

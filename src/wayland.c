@@ -182,9 +182,11 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
         return (op==1||op==2)&&argc==16;
     } else if(o->type==SHM&&op==0&&argc==8) {
         unsigned size=u32(a+4);
-        if(!w->fd_pixels||!size||size>w->fd_size) return false;
+        if(!w->fd_count||!w->fds[0].pixels||!size||size>w->fds[0].size) return false;
         struct orux_wl_object *pool=create(w,id,POOL); if(!pool) return false;
-        pool->pixels=w->fd_pixels;pool->capacity=size;w->fd_pixels=0;w->fd_size=0;return true;
+        pool->pixels=w->fds[0].pixels;pool->capacity=size;
+        for(unsigned i=1;i<w->fd_count;i++)w->fds[i-1]=w->fds[i];
+        --w->fd_count;w->fds[w->fd_count]=(struct orux_wl_fd){0};return true;
     } else if(o->type==POOL) {
         if(op==1&&!argc) return destroy(o,emit,ctx);
         if(op==0&&argc==24) {
@@ -313,10 +315,13 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
     }
     return false;
 }
-bool orux_wl_feed(struct orux_wl *w,const uint8_t *data,size_t size,
-                  const uint8_t *fd,size_t fd_size,orux_wl_emit emit,orux_wl_frame frame,void *ctx) {
-    if(w->failed||size>ORUX_WL_WIRE-w->length||(fd&&w->fd_pixels)) return false;
-    if(fd) {w->fd_pixels=fd;w->fd_size=fd_size;}
+bool orux_wl_feed_fds(struct orux_wl *w,const uint8_t *data,size_t size,
+                       const struct orux_wl_fd *fds,unsigned count,orux_wl_emit emit,orux_wl_frame frame,void *ctx) {
+    /* Stream ancillary descriptors are ordered independently of message byte
+       boundaries; a single sendmsg may supply several future pool requests. */
+    if(w->failed||size>ORUX_WL_WIRE-w->length||count>ORUX_WL_FDS-w->fd_count||(count&&!fds)) return false;
+    for(unsigned i=0;i<count;i++)if(!fds[i].pixels||!fds[i].size)return false;
+    for(unsigned i=0;i<count;i++)w->fds[w->fd_count++]=fds[i];
     bytes(w->pending+w->length,data,size);w->length+=(unsigned)size;
     while(w->length>=8) {
         unsigned n=u32(w->pending+4)>>16;
@@ -331,4 +336,10 @@ bool orux_wl_feed(struct orux_wl *w,const uint8_t *data,size_t size,
         w->length-=n;bytes(w->pending,w->pending+n,w->length);
     }
     return true;
+}
+
+bool orux_wl_feed(struct orux_wl *w,const uint8_t *data,size_t size,
+                  const uint8_t *fd,size_t fd_size,orux_wl_emit emit,orux_wl_frame frame,void *ctx) {
+    struct orux_wl_fd one={fd,fd_size};
+    return orux_wl_feed_fds(w,data,size,fd?&one:0,fd?1:0,emit,frame,ctx);
 }
