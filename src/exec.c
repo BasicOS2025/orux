@@ -736,7 +736,7 @@ static int elf_split_backing(struct vm *vm,uint64_t address) {
         if (address<=span->start||address>=span->end) continue;
         if (vm->elf_space->backing_count==sizeof(vm->elf_space->backing)/sizeof(*vm->elf_space->backing)) return -12;
         vm->elf_space->backing[vm->elf_space->backing_count++]=(struct elf_backing){
-            address,span->end,span->bytes+(size_t)(address-span->start),span->protection,span->readonly,span->shared
+            address,span->end,span->bytes?span->bytes+(size_t)(address-span->start):NULL,span->protection,span->readonly,span->shared
         };
         span->end=address;
         break;
@@ -765,7 +765,7 @@ static int elf_discard_high(struct vm *vm,uint64_t start,uint64_t length) {
     }
     for(unsigned i=0;i<space->backing_count;i++) {
         struct elf_backing *b=&space->backing[i];
-        if(b->shared||b->end<=start||b->start>=end)continue;
+        if(b->shared||!b->bytes||b->end<=start||b->start>=end)continue;
         uint64_t from=b->start>start?b->start:start;
         uint64_t to=b->end<end?b->end:end;
         memset(b->bytes+(size_t)(from-b->start),0,(size_t)(to-from));
@@ -783,7 +783,7 @@ static bool elf_data_growth_allowed(const struct vm *vm,uint64_t extra){
     uint64_t used=vm->elf_map_next-vm->base;
     for(unsigned i=0;i<vm->elf_space->backing_count;i++){
         const struct elf_backing *b=&vm->elf_space->backing[i];
-        if(!b->shared){
+        if(!b->shared&&b->bytes){
             uint64_t n=b->end-b->start;
             if(n>UINT64_MAX-used)return false;
             used+=n;
@@ -793,7 +793,6 @@ static bool elf_data_growth_allowed(const struct vm *vm,uint64_t extra){
 }
 static int elf_protect_high(struct vm *vm,uint64_t start,uint64_t length,uint64_t protection) {
     if ((start&4095)||length>UINT64_MAX-4095||(protection&~UINT64_C(7))) return -22;
-    if (protection&4) return -95;
     uint64_t size=(length+4095)&~UINT64_C(4095);
     if (!size) return 0;
     if (size>UINT64_MAX-start) return -22;
@@ -828,12 +827,22 @@ static int elf_protect_high(struct vm *vm,uint64_t start,uint64_t length,uint64_
             }
             if (protection) {
                 uint64_t bytes=next-cursor;
-                if (!pass) { needed+=bytes; ++gaps; }
+                /* A guest executable reservation is demand-zero, not host
+                   executable memory. V8 may protect an entire sparse code
+                   range before touching a single page. Keep the requested
+                   permissions, commit physical pages only on first access. */
+                bool lazy=(protection&4)!=0;
+                if (!pass) { if(!lazy)needed+=bytes; ++gaps; }
                 else {
-                    vm->elf_map_limit-=bytes;
-                    size_t offset=(size_t)(vm->elf_map_limit-vm->base);
-                    uint8_t *storage=vm->elf_space->storage+offset;
-                    memset(storage,0,(size_t)bytes);
+                    uint8_t *storage=NULL;
+                    if(lazy){
+                        print("ELF high executable lazy MiB ");number(bytes>>20);print("\n");
+                    }else{
+                        vm->elf_map_limit-=bytes;
+                        size_t offset=(size_t)(vm->elf_map_limit-vm->base);
+                        storage=vm->elf_space->storage+offset;
+                        memset(storage,0,(size_t)bytes);
+                    }
                     vm->elf_space->backing[vm->elf_space->backing_count++]=(struct elf_backing){
                         cursor,next,storage,(unsigned)protection,false,false
                     };
@@ -935,26 +944,45 @@ static int elf_dup(struct vm *vm,uint64_t fd,uint64_t minimum,bool cloexec) {
 static bool range(size_t start,size_t length,size_t maximum) {
     return start<=maximum && length<=maximum-start;
 }
+/* Materialize at most the touched aligned 64KiB chunks, or a larger
+   contiguous request where necessary. All physical allocation remains in
+   this VM's private, bounded arena; no host executable mapping exists. */
+static uint8_t *elf_high_access(struct vm *vm,uint64_t addr,size_t length,unsigned permission,size_t *available){
+    struct elf_address_space *space=vm->elf_space;
+    unsigned key=((addr>>12)^(addr>>24))&4095;
+    unsigned i=space->page_hint[key];
+    if (i>=space->backing_count||addr<space->backing[i].start||addr>=space->backing[i].end) {
+        for (i=0;i<space->backing_count;i++)
+            if (addr>=space->backing[i].start&&addr<space->backing[i].end) break;
+        if (i==space->backing_count) return NULL;
+    }
+    struct elf_backing *span=&space->backing[i];
+    if (!(span->protection&permission)||length>span->end-addr) return NULL;
+    if(!span->bytes){
+        const uint64_t chunk=UINT64_C(65536);
+        uint64_t begin=addr&~(chunk-1),end=(addr+(length?length:1)+chunk-1)&~(chunk-1);
+        if(begin<span->start)begin=span->start;
+        if(end>span->end)end=span->end;
+        uint64_t bytes=end-begin;
+        unsigned splits=(begin>span->start)+(end<span->end);
+        if(!bytes||vm->elf_map_limit<vm->elf_map_next||bytes>vm->elf_map_limit-vm->elf_map_next||
+           !elf_data_growth_allowed(vm,bytes)||splits>sizeof(space->backing)/sizeof(space->backing[0])-space->backing_count)return NULL;
+        if(elf_split_backing(vm,begin)||elf_split_backing(vm,end))return NULL;
+        for(i=0;i<space->backing_count;i++)if(space->backing[i].start==begin&&space->backing[i].end==end)break;
+        if(i==space->backing_count)return NULL;
+        span=&space->backing[i];
+        vm->elf_map_limit-=bytes;
+        span->bytes=space->storage+(size_t)(vm->elf_map_limit-vm->base);
+        memset(span->bytes,0,(size_t)bytes);
+    }
+    space->page_hint[key]=i;
+    if(available)*available=(size_t)(span->end-addr);
+    return span->bytes+(size_t)(addr-span->start);
+}
 static uint8_t *memory_access(struct vm *vm,uint64_t addr,size_t length,bool write,size_t *available) {
     uint8_t *storage=vm->elf_space?vm->elf_space->storage:arena;
     size_t size=vm->elf_space?vm->elf_space->size:ARENA;
-    if (vm->elf_dynamic&&addr>=UINT64_C(1)<<32) {
-        /* Cache only a candidate index. Splits, unmaps and permission changes
-         * cannot leave a usable stale translation because each hit is checked. */
-        struct elf_address_space *space=vm->elf_space;
-        unsigned key=((addr>>12)^(addr>>24))&4095;
-        unsigned i=space->page_hint[key];
-        if (i>=space->backing_count||addr<space->backing[i].start||addr>=space->backing[i].end) {
-            for (i=0;i<space->backing_count;i++)
-                if (addr>=space->backing[i].start&&addr<space->backing[i].end) break;
-            if (i==space->backing_count) return NULL;
-            space->page_hint[key]=i;
-        }
-        struct elf_backing *span=&space->backing[i];
-        if (!(span->protection&(write?2:3))||length>span->end-addr) return NULL;
-        if (available) *available=(size_t)(span->end-addr);
-        return span->bytes+(size_t)(addr-span->start);
-    }
+    if(vm->elf_dynamic&&addr>=UINT64_C(1)<<32)return elf_high_access(vm,addr,length,write?2:3,available);
     if (addr>=vm->base&&addr-vm->base<size) {
         size_t offset=(size_t)(addr-vm->base), left=size-offset;
         if (vm->windows&&vm->maps_ready&&offset<=UINT32_MAX) {
@@ -1215,11 +1243,30 @@ static bool win_gate(const struct vm *vm,uint64_t address) {
 static bool executable_address(const struct vm *vm,uint64_t address) {
     if (win_gate(vm,address)) return true;
     if (vm->windows&&win_virtual_code(address,1)) return true;
+    if(vm->elf_dynamic&&address>=UINT64_C(1)<<32){
+        for(unsigned i=0;i<vm->elf_space->backing_count;i++){
+            const struct elf_backing *b=&vm->elf_space->backing[i];
+            if(address>=b->start&&address<b->end)return (b->protection&4)!=0;
+        }
+        return false;
+    }
     for (unsigned i=0;i<vm->code_count;++i)
         if (address>=vm->code[i].start&&address<vm->code[i].end) return true;
     return false;
 }
 static bool fetch(struct vm *vm,unsigned len,uint32_t *out) {
+    if(vm->elf_dynamic&&vm->cpu.ip>=UINT64_C(1)<<32){
+        /* Check execute permission on every fetch, even after mprotect or
+           munmap. Instructions spanning two adjacent committed chunks are
+           read bytewise; no native jump to untrusted guest bytes. */
+        uint32_t value=0;
+        for(unsigned i=0;i<len;i++){
+            uint8_t *p=elf_high_access(vm,vm->cpu.ip+i,1,4,NULL);
+            if(!p)return false;
+            value|=(uint32_t)*p<<(8*i);
+        }
+        vm->cpu.ip+=len;*out=value;return true;
+    }
     if (vm->elf_dynamic&&(vm->cpu.ip<vm->cpu.code_start||vm->cpu.ip>=vm->cpu.code_end)&&
         vm->cpu.ip>=vm->elf_main_code_start&&vm->cpu.ip<vm->elf_main_code_end) {
         vm->cpu.code_start=vm->elf_main_code_start;
@@ -5227,7 +5274,7 @@ static int elf_proc_info(struct vm *viewer,unsigned pid,unsigned kind){
     }
     for(unsigned i=0;i<task->elf_space->backing_count;i++){
         const struct elf_backing *b=&task->elf_space->backing[i];
-        if(b->end-b->start<=UINT64_MAX-rss)rss+=b->end-b->start;
+        if(b->bytes&&b->end-b->start<=UINT64_MAX-rss)rss+=b->end-b->start;
     }
     unsigned slot=0;while(slot<ELF_TMP_FILES&&elf_tmp_files[slot].used)++slot;
     if(slot==ELF_TMP_FILES)return 0;
@@ -5633,7 +5680,7 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
     if(!root||root==parent||!root->elf_space||!parent->elf_space)return -11;
     struct elf_address_space *old=parent->elf_space,*space=&render_spaces[index];
     size_t used=(size_t)(parent->elf_map_next-parent->base),high=ELF_STACK_BYTES;
-    for(unsigned i=0;i<old->backing_count;i++)if(!old->backing[i].shared){
+    for(unsigned i=0;i<old->backing_count;i++)if(!old->backing[i].shared&&old->backing[i].bytes){
         size_t count=(size_t)(old->backing[i].end-old->backing[i].start);
         if(count>SIZE_MAX-high)return -12;
         high+=count;
@@ -5725,7 +5772,7 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
     memcpy(space->storage,old->storage,used);memcpy(space->stack,old->stack,ELF_STACK_BYTES);
     uint8_t *next=space->stack+ELF_STACK_BYTES;
     for(unsigned i=0;i<space->backing_count;i++){
-        struct elf_backing *b=&space->backing[i];if(b->shared)continue;
+        struct elf_backing *b=&space->backing[i];if(b->shared||!b->bytes)continue;
         size_t count=(size_t)(b->end-b->start);memcpy(next,b->bytes,count);b->bytes=next;next+=count;
     }
     if(flags&0x1000000u){uint8_t *at=memory(child,child_tid,4);if(!at){
@@ -5805,7 +5852,7 @@ static int elf_fork(struct vm *parent,uint64_t flags,uint64_t child_tid_address,
     struct elf_address_space *space=parent->elf_space;
     for (unsigned i=0;i<space->backing_count;++i) {
         const struct elf_backing *span=&space->backing[i];
-        if (!span->shared) private_bytes+=(size_t)(span->end-span->start);
+        if (!span->shared&&span->bytes) private_bytes+=(size_t)(span->end-span->start);
     }
     if ((flags&set_tid)&&!memory(parent,child_tid_address,4)) return -14;
     /* A synchronous pre-exec fork still requires a complete distinct copy.
@@ -5888,7 +5935,7 @@ static int elf_fork(struct vm *parent,uint64_t flags,uint64_t child_tid_address,
     uint8_t *private_storage=scratch_private?scratch_private:child_space.stack+ELF_STACK_BYTES;
     for (unsigned i=0;i<child_space.backing_count;++i) {
         struct elf_backing *span=&child_space.backing[i];
-        if (span->shared) continue;
+        if (span->shared||!span->bytes) continue;
         size_t size=(size_t)(span->end-span->start);
         memcpy(private_storage,span->bytes,size);
         span->bytes=private_storage;
@@ -10046,7 +10093,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         if (!result) {
                             for (unsigned i=0;i<vm->elf_space->backing_count;i++) {
                                 struct elf_backing *b=&vm->elf_space->backing[i];
-                                if (b->start>=requested&&b->end<=requested+size&&!b->shared)
+                                if (b->start>=requested&&b->end<=requested+size&&!b->shared&&b->bytes)
                                     memset(b->bytes,0,b->end-b->start);
                             }
                         }
