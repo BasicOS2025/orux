@@ -106,6 +106,9 @@ runtime:.asciz "XDG_RUNTIME_DIR=/tmp/orux-runtime"
 bus:.asciz "DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/basicos-session-bus"
 fontfile:.asciz "FONTCONFIG_FILE=/etc/fonts/fonts.conf"
 fontpath:.asciz "FONTCONFIG_PATH=/etc/fonts"
+cursor_theme:.asciz "XCURSOR_THEME=Adwaita"
+cursor_size:.asciz "XCURSOR_SIZE=24"
+cursor_path:.asciz "XCURSOR_PATH=/usr/share/icons"
 error:.ascii "BasicOS LXQt: Chrome exec failed\n"
 error_end:
 .section .data
@@ -117,5 +120,5 @@ lockrec:.short 1,0
 status:.long 0
 .balign 8
 argv:.quad chrome,ui,qt,ozone,gpu,shm,background,update,first,noapps,limit,site,spare,quic,http2,timeout,logging,url,0
-envp:.quad path,home,lang,wayland,qpa,plugins,platform,session_type,desktop,config,data,runtime,bus,fontfile,fontpath,0
+envp:.quad path,home,lang,wayland,qpa,plugins,platform,session_type,desktop,config,data,runtime,bus,fontfile,fontpath,cursor_theme,cursor_size,cursor_path,0
 .section .note.GNU-stack,"",@progbits

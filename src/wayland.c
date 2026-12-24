@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "wayland.h"
-enum { DISPLAY=1,REGISTRY,COMPOSITOR,SURFACE,REGION,SHM,POOL,BUFFER,CALLBACK,XDG_BASE,XDG_SURFACE,TOPLEVEL,OUTPUT,LAYER_SHELL,LAYER_SURFACE,SEAT,POINTER,KEYBOARD,XDG_POSITIONER,XDG_POPUP,SUBCOMPOSITOR,SUBSURFACE };
+enum { DISPLAY=1,REGISTRY,COMPOSITOR,SURFACE,REGION,SHM,POOL,BUFFER,CALLBACK,XDG_BASE,XDG_SURFACE,TOPLEVEL,OUTPUT,LAYER_SHELL,LAYER_SURFACE,SEAT,POINTER,KEYBOARD,XDG_POSITIONER,XDG_POPUP,SUBCOMPOSITOR,SUBSURFACE,DECORATION_MANAGER,DECORATION };
 static void bytes(uint8_t *d,const uint8_t *s,size_t n) {while(n--) *d++=*s++;}
 static void clear(void *p,size_t n) {uint8_t *d=p;while(n--) *d++=0;}
 static uint32_t u32(const uint8_t *p) {return (uint32_t)p[0]|(uint32_t)p[1]<<8|(uint32_t)p[2]<<16|(uint32_t)p[3]<<24;}
@@ -33,12 +33,12 @@ static bool destroy(struct orux_wl_object *obj,orux_wl_emit emit,void *ctx) {
     uint32_t id=obj->id; clear(obj,sizeof(*obj)); return value(emit,ctx,1,1,id);
 }
 /* Core Wayland XML and wlr-layer-shell-unstable-v1.xml, versioned to implemented requests. */
-static const char *const globals[]={"wl_compositor","wl_shm","xdg_wm_base","wl_output","zwlr_layer_shell_v1","wl_seat","wl_subcompositor"};
-static const unsigned types[]={COMPOSITOR,SHM,XDG_BASE,OUTPUT,LAYER_SHELL,SEAT,SUBCOMPOSITOR};
-static const unsigned versions[]={4,1,1,2,4,4,1};
+static const char *const globals[]={"wl_compositor","wl_shm","xdg_wm_base","wl_output","zwlr_layer_shell_v1","wl_seat","wl_subcompositor","zxdg_decoration_manager_v1"};
+static const unsigned types[]={COMPOSITOR,SHM,XDG_BASE,OUTPUT,LAYER_SHELL,SEAT,SUBCOMPOSITOR,DECORATION_MANAGER};
+static const unsigned versions[]={4,1,1,2,4,4,1,1};
 static bool output_info(struct orux_wl_object *o,orux_wl_emit emit,void *ctx) {
     uint8_t g[48]={0},mode[16]={0};
-    put(g+8,280);put(g+12,210);put(g+20,5);bytes(g+24,(const uint8_t *)"Orux",5);
+    put(g+8,280);put(g+12,210);put(g+20,8);bytes(g+24,(const uint8_t *)"BasicOS",8);
     put(g+32,8);bytes(g+36,(const uint8_t *)"Virtual",8);
     put(mode,3);put(mode+4,800);put(mode+8,600);put(mode+12,60000);
     return event(emit,ctx,o->id,0,g,48)&&event(emit,ctx,o->id,1,mode,16)&&
@@ -49,6 +49,19 @@ static unsigned placement(int value,unsigned max) {
     if(value<0)return 0;
     if((unsigned)value>max)return max;
     return (unsigned)value;
+}
+
+/* xdg-decoration v1: a real negotiated server frame is opt-in.
+   Mode takes effect only when the matching configure is acked and committed. */
+static bool configure_toplevel(struct orux_wl *w,struct orux_wl_object *xdg,
+                                struct orux_wl_object *top,orux_wl_emit emit,void *ctx){
+    uint8_t cfg[12]={0};put(cfg,800);put(cfg+4,600);
+    bool decoration_changed=top->decoration_id&&top->decoration_requested!=top->decoration_sent;
+    uint32_t serial=++w->serial;
+    if(decoration_changed&&!value(emit,ctx,top->decoration_id,0,top->decoration_requested))return false;
+    if(!event(emit,ctx,top->id,0,cfg,12)||!value(emit,ctx,xdg->id,0,serial))return false;
+    if(decoration_changed){top->decoration_sent=top->decoration_requested;top->decoration_serial=serial;}
+    return true;
 }
 
 /* xdg-shell v1 positioning: anchor and gravity are directional enums,
@@ -445,10 +458,13 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
                     if(o->attached||!popup_configure(w,role,xdg_child,emit,ctx))return false;
                 } else {
                     if(role->type!=XDG_SURFACE||!role->parent||!xdg_child||xdg_child->type!=TOPLEVEL)return false;
-                    put(cfg,800);put(cfg+4,600);
-                    if(!event(emit,ctx,role->parent,0,cfg,12)||!value(emit,ctx,role->id,0,++w->serial)) return false;
+                    if(!configure_toplevel(w,role,xdg_child,emit,ctx))return false;
                 }
                 o->configured=1;
+            }
+            if(xdg_child&&xdg_child->type==TOPLEVEL&&xdg_child->decoration_acked){
+                xdg_child->decoration_effective=xdg_child->decoration_acked;
+                xdg_child->decoration_acked=0;
             }
             if(o->attached) {
                 struct orux_wl_object *b=find(w,o->attached);if(!b||b->type!=BUFFER) return false;
@@ -471,9 +487,12 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
                         xdg_child->mapped=true;
                     }
                     clear(w->frame_title,sizeof(w->frame_title));
+                    w->frame_decoration=ORUX_WL_CSD;
                     if(!layer&&!popup&&role&&role->type==XDG_SURFACE){
                         struct orux_wl_object *top=find(w,role->parent);
-                        if(top)bytes((uint8_t *)w->frame_title,(const uint8_t *)top->title,sizeof(w->frame_title));
+                        if(top){bytes((uint8_t *)w->frame_title,(const uint8_t *)top->title,sizeof(w->frame_title));
+                            if(top->decoration_effective==ORUX_WL_SSD)w->frame_decoration=ORUX_WL_SSD;
+                        }
                     }
                     if(!layer&&!popup&&role&&role->type==XDG_SURFACE&&!o->mapped){
                         if(!orux_wl_focus(w,o->id,emit,ctx))return false;
@@ -539,6 +558,34 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
         if(op==8&&argc==4&&o->version>=2&&id<=3){o->layer=id;surface->configured=0;return true;}
         if(op==6&&argc==4)return id&&id==o->callback;
         if(op==7&&!argc){surface->parent=0;return destroy(o,emit,ctx);}
+    } else if(o->type==DECORATION_MANAGER) {
+        if(op==0&&!argc)return destroy(o,emit,ctx);
+        if(op==1&&argc==8){
+            struct orux_wl_object *top=find(w,u32(a+4));
+            struct orux_wl_object *xdg=top&&top->type==TOPLEVEL?find(w,top->parent):NULL;
+            struct orux_wl_object *s=xdg?find(w,xdg->attached):NULL;
+            if(!s||top->decoration_id||s->mapped||s->attached)return false;
+            struct orux_wl_object *d=create(w,id,DECORATION);if(!d)return false;
+            d->parent=top->id;top->decoration_id=id;top->decoration_requested=ORUX_WL_CSD;
+            if(s->configured)return configure_toplevel(w,xdg,top,emit,ctx);
+            return true;
+        }
+    } else if(o->type==DECORATION){
+        struct orux_wl_object *top=find(w,o->parent);
+        struct orux_wl_object *xdg=top&&top->type==TOPLEVEL?find(w,top->parent):NULL;
+        struct orux_wl_object *s=xdg?find(w,xdg->attached):NULL;
+        if(!s||top->decoration_id!=o->id)return false;
+        if(op==0&&!argc){
+            top->decoration_id=0;top->decoration_sent=0;top->decoration_serial=0;
+            top->decoration_requested=top->decoration_acked=ORUX_WL_CSD;
+            return destroy(o,emit,ctx);
+        }
+        if((op==1&&argc==4&&(id==ORUX_WL_CSD||id==ORUX_WL_SSD))||(op==2&&!argc)){
+            unsigned mode=op==1?id:ORUX_WL_CSD;
+            if(top->decoration_requested==mode)return true;
+            top->decoration_requested=(uint8_t)mode;
+            return !s->configured||configure_toplevel(w,xdg,top,emit,ctx);
+        }
     } else if(o->type==XDG_BASE) {
         if(op==0&&!argc) return destroy(o,emit,ctx);
         if(op==1&&argc==4)return create(w,id,XDG_POSITIONER)!=NULL;
@@ -564,7 +611,7 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
             o->position.ox=ox;o->position.oy=oy;return true;}
     } else if(o->type==XDG_SURFACE) {
         if(op==0&&!argc) {struct orux_wl_object *s=find(w,o->attached);if(s)s->parent=0;return destroy(o,emit,ctx);}
-        if(op==1&&argc==4&&!o->parent) {struct orux_wl_object *t=create(w,id,TOPLEVEL);if(!t)return false;t->parent=o->id;o->parent=id;return true;}
+        if(op==1&&argc==4&&!o->parent) {struct orux_wl_object *t=create(w,id,TOPLEVEL);if(!t)return false;t->parent=o->id;t->decoration_effective=ORUX_WL_CSD;o->parent=id;return true;}
         if(op==2&&argc==12&&!o->parent){
             struct orux_wl_object *parent=find(w,u32(a+4)),*pos=find(w,u32(a+8));
             if((u32(a+4)&&(!parent||parent->type!=XDG_SURFACE||!parent->parent||parent==o))||
@@ -577,7 +624,13 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
             int32_t x=(int32_t)id,y=(int32_t)u32(a+4),width=(int32_t)u32(a+8),height=(int32_t)u32(a+12);
             if(x< -4096||x>4096||y< -4096||y>4096||width<=0||height<=0)return false;
             o->geometry_x=x;o->geometry_y=y;return true;}
-        if(op==4&&argc==4) return id&&id<=w->serial;
+        if(op==4&&argc==4&&id&&id<=w->serial){
+            struct orux_wl_object *top=find(w,o->parent);
+            if(top&&top->type==TOPLEVEL&&top->decoration_serial&&id==top->decoration_serial){
+                top->decoration_acked=top->decoration_sent;top->decoration_serial=0;
+            }
+            return true;
+        }
     } else if(o->type==XDG_POPUP){
         struct orux_wl_object *xdg=find(w,o->parent);
         if(op==0&&!argc){popup_hide(w,o,frame,ctx);if(xdg)xdg->parent=0;
@@ -587,7 +640,7 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
             if(!seat||seat->type!=SEAT||!serial||serial>w->serial)return false;
             o->popup_grab=true;return true;}
     } else if(o->type==TOPLEVEL) {
-        if(op==0&&!argc) {struct orux_wl_object *xdg=find(w,o->parent);if(xdg){toplevel_hide(w,find(w,xdg->attached),frame,ctx);xdg->parent=0;}return destroy(o,emit,ctx);}
+        if(op==0&&!argc) {if(o->decoration_id)return false;struct orux_wl_object *xdg=find(w,o->parent);if(xdg){toplevel_hide(w,find(w,xdg->attached),frame,ctx);xdg->parent=0;}return destroy(o,emit,ctx);}
         if((op==2||op==3)&&argc>=8) {
             unsigned sl=id;if(!sl||sl>argc-4||argc!=4+((sl+3)&~3u)||a[4+sl-1])return false;
             if(op==2){unsigned count=sl-1;if(count>=sizeof(o->title))count=sizeof(o->title)-1;

@@ -1,0 +1,5 @@
+QWidget { color: #222326; }
+QLineEdit { background: #fcfbf9; color: #222326; border: 1px solid #cdced0; padding: 8px; border-radius: 6px; selection-background-color: #404145; selection-color: white; }
+QAbstractItemView { background: #fcfbf9; color: #222326; border: 1px solid #dedee0; selection-background-color: #3e3f42; selection-color: white; }
+QToolButton { border: 1px solid transparent; border-radius: 5px; padding: 3px; }
+QToolButton:hover { background: #ececee; }

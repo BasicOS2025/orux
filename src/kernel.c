@@ -554,6 +554,7 @@ bool guest_cancel_requested(void) {
        while an ELF session is running instead of one byte per scheduler poll. */
     for(unsigned i=0;i<16&&(inb(0x64)&1);i++)input_poll();
     usb_poll();
+    ui_lxqt_boot_tick();
     reading_console=false;
     /* Ordinary keyboard Escape/Ctrl+C must not close the default graphical session.
        Serial Ctrl+C above remains an explicit recovery action. */
@@ -637,6 +638,7 @@ void kernel_main(uintptr_t mb, uint32_t magic) {
         }
         input_poll();
         usb_poll();
+        ui_lxqt_boot_tick();
         ui_draw();
         relax();
     }

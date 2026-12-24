@@ -1,0 +1,5 @@
+Notification { color: #f4f4f3; background: #252629; border: 1px solid #56575a; border-radius: 9px; margin: 5px; }
+QLabel { color: #f4f4f3; }
+#appLabel { font-weight: bold; }
+#closeButton { border: 1px solid transparent; padding: 4px; border-radius: 4px; }
+#closeButton:hover { background: #4b4c4e; border-color: #77787a; }

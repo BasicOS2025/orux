@@ -23,8 +23,11 @@ static void frame(void *ctx,const uint8_t *p,unsigned width,unsigned height,unsi
         ++sub_frames;return;}
     assert(p==pixels&&width==4&&height==4&&stride==16&&p[0]==0x20);
     if(layer&&w.frame_layer==3){assert(w.frame_surface==26&&x==30&&y==576&&dw==40&&dh==20);++popup_frames;}
+
+    else if(layer&&w.frame_surface==50){assert(w.frame_layer==2&&x==0&&y==0&&dw==800&&dh==28);++layers;}
+    else if(layer&&w.frame_surface==52){assert(w.frame_layer==2&&x==284&&y==552&&dw==232&&dh==48);++layers;}
     else if(layer){assert(x==0&&y==596&&dw==800&&dh==4);assert(w.frame_surface==14&&w.frame_layer==2);++layers;}
-    else assert(w.frame_surface==6);
+    else {assert(w.frame_surface==6);assert(x==0&&y==0&&dw==800&&dh==600);}
     ++frames;
 }
 static bool request(uint32_t obj,unsigned op,const uint32_t *args,unsigned words,const uint8_t *fd,size_t size) {
@@ -57,7 +60,7 @@ int main(void){
     uint32_t buffer[]={10,0,4,4,16,1};assert(request(9,0,buffer,6,0,0));
     uint32_t attach[]={10,0,0};assert(request(6,1,attach,3,0,0));
     uint32_t callback[]={11};assert(request(6,3,callback,1,0,0));
-    assert(request(6,6,0,0,0,0)&&frames==1);
+    assert(request(6,6,0,0,0,0)&&frames==1&&w.frame_decoration==ORUX_WL_CSD);
     assert(w.focused==6);assert(orux_wl_key(&w,30,true,100,emit,0));assert(w.keys[30]);
     assert(orux_wl_key(&w,30,false,101,emit,0)&&!w.keys[30]);
     assert(orux_wl_pointer(&w,20,30,true,1,102,emit,0)&&w.buttons==1);
@@ -126,6 +129,50 @@ int main(void){
     assert(event_len==before+8&&events[before]==8&&events[before+4]==1&&events[before+6]==8);
     assert(request(8,0,0,0,0,0)&&toplevel_drops==1);
     puts("WAYLAND_TOPLEVEL_FOCUS_CLOSE_OK");
+    unsigned previous_layers=layers;
+    uint32_t top_bar[]={50},top_role[]={51,50,12,2,5,0,0};
+    memcpy((uint8_t*)&top_role[5],"dock",5);
+    uint32_t top_size[]={800,28},top_anchor[]={13},top_zone[]={28};
+    assert(request(3,0,top_bar,1,0,0));assert(request(13,0,top_role,7,0,0));
+    assert(request(51,0,top_size,2,0,0));assert(request(51,1,top_anchor,1,0,0));assert(request(51,2,top_zone,1,0,0));
+    assert(request(50,6,0,0,0,0));uint32_t layer_ack2[]={w.serial};assert(request(51,6,layer_ack2,1,0,0));
+    assert(request(50,1,attach_layer,3,0,0));assert(request(50,6,0,0,0,0)&&layers==previous_layers+1);
+    uint32_t centered_dock[]={52},dock_role[]={53,52,12,2,5,0,0};memcpy((uint8_t*)&dock_role[5],"dock",5);
+    uint32_t dock_size[]={232,48},dock_anchor[]={2},dock_zone[]={48};
+    assert(request(3,0,centered_dock,1,0,0));assert(request(13,0,dock_role,7,0,0));
+    assert(request(53,0,dock_size,2,0,0));assert(request(53,1,dock_anchor,1,0,0));assert(request(53,2,dock_zone,1,0,0));
+    assert(request(52,6,0,0,0,0));layer_ack2[0]=w.serial;assert(request(53,6,layer_ack2,1,0,0));
+    assert(request(52,1,attach_layer,3,0,0));assert(request(52,6,0,0,0,0)&&layers==previous_layers+2);
+    assert(orux_wl_pointer_surface(&w,52,116,24,true,1,110,emit,0)&&w.pointer_focus==52);
+    assert(orux_wl_pointer_surface(&w,52,116,24,true,0,111,emit,0));
+    puts("WAYLAND_CENTERED_DOCK_OK");
     uint32_t invalid[]={16,60,4,4,16,1};assert(!request(9,0,invalid,6,0,0));
     assert(w.failed);puts("WAYLAND_SHM_OK");
+    /* New connection: actual negotiated server decoration, then client
+       decoration, and destruction. A configure is not active before ack+commit. */
+    orux_wl_init(&w);event_len=frames=0;
+    assert(orux_wl_feed(&w,first,sizeof first,0,0,emit,frame,0));
+    bind(1,"wl_compositor",3);bind(2,"wl_shm",4);bind(3,"xdg_wm_base",5);
+    bind(8,"zxdg_decoration_manager_v1",40);
+    assert(request(3,0,surface,1,0,0));assert(request(5,2,xdg,2,0,0));
+    assert(request(7,1,top,1,0,0));
+    uint32_t deco[]={41,8},ssd[]={ORUX_WL_SSD},csd[]={ORUX_WL_CSD};
+    assert(request(40,1,deco,2,0,0));assert(request(41,1,ssd,1,0,0));
+    size_t configured=event_len;assert(request(6,6,0,0,0,0));
+    assert(events[configured]==41&&events[configured+4]==0&&events[configured+6]==12&&events[configured+8]==ORUX_WL_SSD);
+    ack[0]=w.serial;assert(request(7,4,ack,1,0,0));
+    assert(request(4,0,pool,2,pixels,sizeof pixels));assert(request(9,0,buffer,6,0,0));
+    assert(request(6,1,attach,3,0,0));assert(request(6,6,0,0,0,0)&&w.frame_decoration==ORUX_WL_SSD);
+    configured=event_len;assert(request(41,1,csd,1,0,0));
+    assert(events[configured]==41&&events[configured+8]==ORUX_WL_CSD);
+    uint32_t newer=w.serial;
+    assert(request(6,1,attach,3,0,0));assert(request(6,6,0,0,0,0)&&w.frame_decoration==ORUX_WL_SSD);
+    ack[0]=newer;assert(request(7,4,ack,1,0,0));
+    assert(request(6,1,attach,3,0,0));assert(request(6,6,0,0,0,0)&&w.frame_decoration==ORUX_WL_CSD);
+    assert(request(41,1,ssd,1,0,0));ack[0]=w.serial;assert(request(7,4,ack,1,0,0));
+    assert(request(6,1,attach,3,0,0));assert(request(6,6,0,0,0,0)&&w.frame_decoration==ORUX_WL_SSD);
+    assert(request(41,0,0,0,0,0));
+    assert(request(6,1,attach,3,0,0));assert(request(6,6,0,0,0,0)&&w.frame_decoration==ORUX_WL_CSD);
+    assert(request(40,0,0,0,0,0));assert(request(8,0,0,0,0,0));
+    puts("WAYLAND_XDG_DECORATION_OK");
 }

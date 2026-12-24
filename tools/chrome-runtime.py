@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -205,6 +206,7 @@ def main():
             xdg_lxqt=target/"etc/xdg/lxqt/lxqt.conf"
             xdg_lxqt.parent.mkdir(parents=True,exist_ok=True)
             xdg_lxqt.write_text(content)
+        subprocess.run([sys.executable,str(Path(__file__).resolve().parent/'basicos-lxqt-theme.py'),str(target)],check=True)
     certs = sorted((target/"usr/share/ca-certificates").rglob("*.crt"))
     if certs:
         bundle = target/"etc/ssl/certs/ca-certificates.crt"

@@ -1,0 +1,25 @@
+LXQtPanel #BackgroundWidget { background-color: rgba(20,21,23,244); border: 1px solid rgba(255,255,255,34); border-radius: 9px; }
+Plugin, LXQtPanelPlugin { padding: 0px; spacing: 3px; qproperty-moveMarkerColor: #bcbdbf; }
+Plugin > QWidget, Plugin > QWidget > QWidget { color: #f3f3f1; }
+Plugin > QToolButton, Plugin > QWidget > QToolButton, LXQtPanelPlugin > QToolButton { border: 1px solid transparent; padding: 2px; margin: 1px; color: #f3f3f1; border-radius: 6px; }
+Plugin > QToolButton:hover, Plugin > QWidget > QToolButton:hover, LXQtPanelPlugin > QToolButton:hover { background: #3a3b3e; border-color: #4c4d50; }
+#MainMenu, #FancyMenu { qproperty-icon: url(mainmenu.png); color: #f7f7f5; font-weight: 600; padding-left: 7px; padding-right: 10px; }
+#MainMenu QLineEdit, #FancyMenu QLineEdit { background: #f4f3f0; color: #232426; border: 1px solid #d9dadb; border-radius: 5px; padding: 6px; selection-background-color: #45464a; selection-color: white; }
+#MainMenu ActionView, #FancyMenu #AppView { border: none; background: #f8f7f5; color: #222326; }
+#MainMenu ActionView::item, #FancyMenu QListView::item { color: #222326; padding: 5px 8px; border-radius: 3px; }
+#MainMenu ActionView::item:hover, #MainMenu ActionView::item:selected, #FancyMenu QListView::item:hover, #FancyMenu QListView::item:selected { color: #ffffff; background: #414246; }
+#QuickLaunch QToolButton { border: 1px solid transparent; margin: 1px; padding: 2px; border-radius: 7px; }
+#QuickLaunch QToolButton:hover { border-color: #555659; background: #303134; }
+#QuickLaunchPlaceHolder { color: #b6b7b9; }
+#TaskBar QToolButton { margin: 1px; padding: 4px; border: 1px solid transparent; border-radius: 5px; color: #f3f3f1; }
+#TaskBar QToolButton:on { border-bottom: 2px solid #e4e4e4; background: #343537; }
+#TaskBar QToolButton:hover { background: #3c3d40; }
+#StatusNotifier QToolButton, #WorldClock QToolButton { color: #f3f3f1; padding: 3px; }
+#Clock QLabel, #WorldClock QLabel, #WorldClockContent { color: #e8e8e8; margin-left: 4px; margin-right: 4px; }
+QMenu { background: #fcfbf9; color: #222326; border: 1px solid #ceced0; padding: 4px; border-radius: 7px; }
+QMenu::item { color: #222326; padding: 6px 25px 6px 8px; border-radius: 4px; }
+QMenu::item:selected { background: #3d3e41; color: white; }
+QMenu::item:disabled { color: #999b9e; }
+QMenu::separator { height: 1px; background: #dedee0; margin: 4px 6px; }
+QToolTip { background: #28292b; color: #f4f4f1; padding: 5px; border: 1px solid #56575a; border-radius: 4px; }
+QCalendarWidget QAbstractItemView { background: #faf9f6; color: #262729; selection-background-color: #38393c; selection-color: white; }

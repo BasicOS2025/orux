@@ -661,7 +661,7 @@ static void elf_wayland_frame(void *context,const uint8_t *pixels,unsigned width
             wayland_guest_focus(id,w->frame_surface);
         }
         ui_guest_title(w->frame_title[0]?w->frame_title:sock->client_title);
-        ui_guest_wayland_frame(pixels,width,height,stride,opaque,id);
+        ui_guest_wayland_frame(pixels,width,height,stride,opaque,id,w->frame_decoration==ORUX_WL_SSD);
     }
     /* Log an actual first layer/toplevel, not every identical repaint. */
     bool *seen=layer?&wayland_connections[sock->wayland-1].layer_seen:&wayland_connections[sock->wayland-1].toplevel_seen;
@@ -3032,6 +3032,13 @@ static bool elf_monotonic_time(uint64_t *seconds,uint64_t *nanoseconds) {
     *seconds=elapsed/frequency;
     *nanoseconds=(elapsed%frequency)*UINT64_C(1000000000)/frequency;
     return true;
+}
+
+/* Share the already calibrated guest monotonic clock with the boot UI. */
+bool guest_monotonic_ms(uint64_t *ms){
+    uint64_t sec,ns;
+    if(!ms||!elf_monotonic_time(&sec,&ns)||sec>UINT64_MAX/1000)return false;
+    *ms=sec*1000+ns/1000000;return true;
 }
 
 /* Kernel C is built with SSE disabled. These blocks own the scratch XMM registers. */

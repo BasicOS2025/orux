@@ -71,10 +71,13 @@ runtime: .asciz "XDG_RUNTIME_DIR=/tmp/orux-runtime"
 bus_address: .asciz "DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/basicos-session-bus"
 theme: .asciz "QT_QPA_PLATFORMTHEME=lxqt"
 menu_prefix: .asciz "XDG_MENU_PREFIX=lxqt-"
+cursor_theme: .asciz "XCURSOR_THEME=Adwaita"
+cursor_size: .asciz "XCURSOR_SIZE=24"
+cursor_path: .asciz "XCURSOR_PATH=/usr/share/icons"
 .section .data
 .balign 8
 bus_argv: .quad dbus,session_flag,nofork,address_arg,nopid,print_address,0
 session_argv: .quad lxqt,0
-envp: .quad path,home,lang,wayland,qpa,plugins,platform,session_type,desktop,config,data,runtime,bus_address,theme,menu_prefix,0
+envp: .quad path,home,lang,wayland,qpa,plugins,platform,session_type,desktop,config,data,runtime,bus_address,theme,menu_prefix,cursor_theme,cursor_size,cursor_path,0
 delay: .quad 1,0
 status: .long 0

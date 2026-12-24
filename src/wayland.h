@@ -6,6 +6,7 @@
 #include <stdint.h>
 /* A native, bounded Wayland v1 SHM compositor. No Linux server or libraries. */
 enum { ORUX_WL_OBJECTS=128, ORUX_WL_WIRE=4096, ORUX_WL_FDS=16 };
+enum { ORUX_WL_CSD=1, ORUX_WL_SSD=2 };
 typedef bool (*orux_wl_emit_fd)(void *);
 struct orux_wl_position { int32_t ax,ay,aw,ah,ox,oy; uint32_t anchor,gravity,constraint; };
 struct orux_wl_object {
@@ -16,6 +17,8 @@ struct orux_wl_object {
     struct orux_wl_position position;
     int32_t popup_x,popup_y,geometry_x,geometry_y;
     unsigned popup_parent;
+    uint32_t decoration_id, decoration_serial;
+    uint8_t decoration_requested, decoration_sent, decoration_acked, decoration_effective;
     bool pending_attach,mapped,popup_grab;
     int32_t sub_x,sub_y,sub_next_x,sub_next_y;
     uint32_t sub_buffer;
@@ -36,6 +39,7 @@ struct orux_wl {
     orux_wl_emit_fd keymap_fd;
     unsigned error_object,error_type,error_opcode,error_size;
     uint32_t frame_surface,frame_layer;
+    uint8_t frame_decoration;
     struct orux_wl_fd fds[ORUX_WL_FDS];
     unsigned fd_count;
     bool failed;
