@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "os.h"
+#include "exec_reuse.h"
 #include "ramzip.h"
 #include "wayland.h"
 #include "va_range.h"
@@ -6893,9 +6894,26 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
     }
     bool reuse=false;
 #ifdef __x86_64__
-    if(capacity<minimum&&consumed&&old_physical&&old_bytes>=minimum&&same_node&&shared&&
-       old_bytes<=ELF_SHARE_BYTES-shared&&forked->elf_space&&
-       nested_cow[slot-render_slots].active&&nested_cow[slot-render_slots].suspended){
+    size_t capped_old=old_bytes<target_physical?old_bytes:target_physical;
+    size_t reuse_capacity=elf_exec_reuse_capacity(capped_old,shared,ELF_SHARE_BYTES,minimum);
+    unsigned reuse_index=(unsigned)(slot-render_slots);
+    struct elf_address_space *reuse_space=forked->elf_space;
+    bool suspended_cow=nested_cow[reuse_index].active&&nested_cow[reuse_index].suspended;
+    /* Ordinary immutable-prefix forks already own the entire private
+     * physical tail; unlike a borrowed COW snapshot they have no active
+     * nested COW record. The old alias has been unmapped by renderer_step.
+     * Prove direct ownership before allowing the same-image reuse path. */
+    bool direct_private=reuse_space&&!nested_cow[reuse_index].active&&
+        !reuse_space->borrowed_tail&&reuse_space->shared_size==shared&&
+        reuse_space->shared_first==shared&&reuse_space->physical_tail==old_physical;
+    if(capacity<minimum&&consumed&&old_physical&&shared){
+        print("ELF exec reuse candidate old MiB ");number(old_bytes>>20);
+        print(" reusable MiB ");number(reuse_capacity>>20);
+        print(" same node ");number(same_node);
+        print(" direct ");number(direct_private);print(" COW ");number(suspended_cow);print("\n");
+    }
+    if(capacity<minimum&&consumed&&old_physical&&reuse_capacity&&same_node&&shared&&
+       forked->elf_space&&(suspended_cow||direct_private)){
         struct retired_arena_range old_range={old_physical,old_bytes};
         struct elf_address_space *old_space=forked->elf_space;
         uint8_t *prefix=old_space->shared_prefix;
@@ -6908,8 +6926,12 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
             if(f->open&&arena_overlap(&old_range,f->mem_data,(size_t)f->mem_size))pinned=true;
         }
         if(!pinned){
-            reuse=true;capacity=old_bytes;upper=false;retired=-1;
-            print("ELF exec reusing COW reservation MiB ");number(capacity>>20);print("\n");
+            /* Fit the reusable prefix into the verified immutable-image
+             * alias window even when the fork had a larger private arena.
+             * The unneeded physical tail is retired after exec commits. */
+            reuse=true;capacity=reuse_capacity;upper=false;retired=-1;
+            print("ELF exec reusing COW reservation MiB ");number(capacity>>20);
+            print(" from old MiB ");number(old_bytes>>20);print(" total MiB ");number((capacity+shared)>>20);print("\n");
         }else print("ELF exec old reservation pinned; preserving rollback\n");
     }
 #endif
@@ -7122,6 +7144,11 @@ static void renderer_step(struct render_slot *slot) {
             elf_spill_retire(&previous_space);
             elf_watch_clear_space(&previous_space);
             if(!consumed)arena_retire(old_arena,old_bytes);
+            else if(slot->arena_storage==old_arena&&slot->arena_bytes<old_bytes){
+                size_t tail=old_bytes-slot->arena_bytes;
+                arena_retire(old_arena+slot->arena_bytes,tail);
+                print("ELF exec COW tail retired MiB ");number(tail>>20);print("\n");
+            }
             arena_reclaim_root_tail(NULL);
         }else if(consumed){
             /* The old reservation was genuinely replaced and zeroed.

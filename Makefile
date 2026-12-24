@@ -169,6 +169,8 @@ verify-native:
 	build/check/ramzip-test
 	$(CC) -O2 -std=c11 -Wall -Wextra -Werror tests/native-bytes.c -o build/check/native-bytes-test
 	build/check/native-bytes-test
+	$(CC) -O2 -std=c11 -Wall -Wextra -Werror tests/exec-reuse.c -o build/check/exec-reuse-test
+	build/check/exec-reuse-test
 	$(CC) -std=c11 -Wall -Wextra -Werror src/wayland.c tests/wayland.c -o build/check/wayland-test
 	build/check/wayland-test
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/ui-scale.c -o build/check/ui-scale-test
