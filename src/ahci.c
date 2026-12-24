@@ -2,7 +2,7 @@
 #include "storage.h"
 
 enum {
-    PORT_COUNT=32, READ_AHEAD_SECTORS=512, LEGACY_READ_AHEAD_SECTORS=256, P_CLB=0, P_FB=2, P_IS=4, P_IE=5, P_CMD=6, P_TFD=8,
+    PORT_COUNT=32, READ_AHEAD_SECTORS=4096, LEGACY_READ_AHEAD_SECTORS=256, P_CLB=0, P_FB=2, P_IS=4, P_IE=5, P_CMD=6, P_TFD=8,
     P_SIG=9, P_SSTS=10, P_SERR=12, P_SACT=13, P_CI=14
 };
 struct command_header {
@@ -16,9 +16,13 @@ struct ahci_dma {
     struct command_header headers[32] __attribute__((aligned(1024)));
     uint8_t fis[256] __attribute__((aligned(256)));
     struct command_table table __attribute__((aligned(128)));
-    uint8_t sector[READ_AHEAD_SECTORS*DISK_SECTOR] __attribute__((aligned(512)));
 };
 static struct ahci_dma dma[PORT_COUNT];
+/* Commands are synchronous; one shared 2 MiB DMA data area avoids reserving
+ * 64 MiB across all 32 possible ports. The previous port's read-ahead
+ * cache is invalidated before DMA can overwrite the buffer. */
+static uint8_t ahci_data[READ_AHEAD_SECTORS*DISK_SECTOR] __attribute__((aligned(4096)));
+static unsigned dma_owner=UINT32_MAX;
 static struct { uint64_t sectors,start; unsigned count; } cache[PORT_COUNT];
 static volatile uint32_t *hba;
 static uint32_t active_ports;
@@ -73,10 +77,18 @@ static bool ahci_issue(unsigned index,uint8_t op,uint64_t lba,void *sector,bool 
     }
     uint32_t flags=5|(write?1u<<6:0);
     if (sector) {
+        /* A timed-out command on another port may still own the shared
+         * DMA area. Never reuse it until that controller reports idle. */
+        if(dma_owner<PORT_COUNT&&dma_owner!=index){
+            volatile uint32_t *previous=port_regs(dma_owner);
+            if(previous[P_CI]||previous[P_SACT])return false;
+        }
         flags|=1u<<16;
-        table->data=(uint32_t)(uintptr_t)buffer->sector;
+        if(dma_owner<PORT_COUNT)cache[dma_owner].count=0;
+        dma_owner=index;
+        table->data=(uint32_t)(uintptr_t)ahci_data;
         table->count=count*DISK_SECTOR-1;
-        if (write) memcpy(buffer->sector,sector,DISK_SECTOR);
+        if (write) memcpy(ahci_data,sector,DISK_SECTOR);
     }
     buffer->headers[0]=(struct command_header){.flags=flags,.table=(uint32_t)(uintptr_t)table};
     p[P_IS]=UINT32_MAX;
@@ -89,7 +101,7 @@ static bool ahci_issue(unsigned index,uint8_t op,uint64_t lba,void *sector,bool 
             if (p[P_CI]&1) continue;
             __atomic_thread_fence(__ATOMIC_ACQUIRE);
             if ((p[P_IS]&(1u<<30))||(p[P_TFD]&1)) return false;
-            if (sector&&!write) memcpy(sector,buffer->sector,DISK_SECTOR);
+            if (sector&&!write) memcpy(sector,ahci_data,DISK_SECTOR);
             return true;
         }
         hardware_delay(1);
@@ -100,15 +112,17 @@ static bool ahci_transfer(unsigned index,uint64_t lba,void *sector,bool write) {
     uint8_t command=extended[index]?(write?0x35:0x25):(write?0xca:0xc8);
     if (lba>=cache[index].sectors) return false;
     uint64_t offset=lba-cache[index].start;
-    if (!write&&offset<cache[index].count) {
-        memcpy(sector,dma[index].sector+offset*DISK_SECTOR,DISK_SECTOR);
+    if (!write&&dma_owner==index&&offset<cache[index].count) {
+        memcpy(sector,ahci_data+offset*DISK_SECTOR,DISK_SECTOR);
         return true;
     }
     /* Reuse the port DMA buffer only until the next transfer. */
     unsigned count=1;
-    if (!write&&cache[index].count&&offset==cache[index].count) {
+    if (!write&&dma_owner==index&&cache[index].count&&offset==cache[index].count) {
         uint64_t remaining=cache[index].sectors-lba;
         unsigned limit=ahci_read_limit(index);
+        /* Metadata single-sector misses need only modest readahead. */
+        if(limit>512)limit=512;
         count=remaining<limit?(unsigned)remaining:limit;
     }
     cache[index].count=0;
@@ -122,19 +136,22 @@ static bool ahci_transfer(unsigned index,uint64_t lba,void *sector,bool write) {
 static bool ahci_read_many(unsigned index,uint64_t lba,void *out,unsigned count){
     if(!count||count>ahci_read_limit(index)||lba>=cache[index].sectors||count>cache[index].sectors-lba)return false;
     uint64_t offset=lba-cache[index].start;
-    if(offset<cache[index].count&&count<=cache[index].count-offset){
-        memcpy(out,dma[index].sector+offset*DISK_SECTOR,(size_t)count*DISK_SECTOR);return true;
+    if(dma_owner==index&&offset<cache[index].count&&count<=cache[index].count-offset){
+        memcpy(out,ahci_data+offset*DISK_SECTOR,(size_t)count*DISK_SECTOR);return true;
     }
     unsigned fetch=count;
-    if(cache[index].count&&offset==cache[index].count){
+    if(dma_owner==index&&cache[index].count&&offset==cache[index].count){
         uint64_t remaining=cache[index].sectors-lba;
         unsigned limit=ahci_read_limit(index);
+        /* Small sequential reads retain 256 KiB prefetch; large requests
+         * may coalesce the full 2 MiB without speculative metadata I/O. */
+        if(count<=512&&limit>512)limit=512;
         fetch=remaining<limit?(unsigned)remaining:limit;
     }
     cache[index].count=0;
     if(!ahci_issue(index,extended[index]?0x25:0xc8,lba,out,false,fetch))return false;
     cache[index].start=lba;cache[index].count=fetch;
-    memcpy(out,dma[index].sector,(size_t)count*DISK_SECTOR);return true;
+    memcpy(out,ahci_data,(size_t)count*DISK_SECTOR);return true;
 }
 static bool ahci_flush(unsigned index) {
     return ahci_issue(index,extended[index]?0xea:0xe7,0,NULL,false,1);
