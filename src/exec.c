@@ -344,7 +344,7 @@ struct elf_address_space {
     struct linux_thread_state threads[ELF_THREADS];
     bool epoll[ELF_FD_SLOTS];
     uint16_t watch_limit[ELF_FD_SLOTS]; /* upper bound of registered descriptors */
-    struct elf_watch watches[ELF_FD_SLOTS][ELF_FD_LIMIT];
+    uint16_t watch_row[ELF_FD_SLOTS]; /* zero until a registration is made */
     uint8_t *storage, *stack;
     /* An optional supervisor-only contiguous view of immutable ELF pages
        and a disjoint private physical tail. Guest writable pages are never
@@ -367,6 +367,71 @@ struct elf_address_space {
     uint16_t page_hint[4096];
     uint8_t signal_actions[64][32];
 };
+/* Allocate real epoll rows only for descriptors with registrations.
+   1024 active rows across the system preserve the full 515-FD target
+   space per epoll descriptor, without 512 dense rows in every process. */
+enum { ELF_EPOLL_ROWS=1024 };
+static struct elf_epoll_row { bool used; struct elf_watch watch[ELF_FD_LIMIT]; } elf_epoll_rows[ELF_EPOLL_ROWS];
+static struct elf_watch *elf_watch_row(const struct elf_address_space *space,unsigned slot){
+    unsigned id=space->watch_row[slot];
+    return id&&id<=ELF_EPOLL_ROWS&&elf_epoll_rows[id-1].used?elf_epoll_rows[id-1].watch:NULL;
+}
+static unsigned elf_watch_alloc(void){
+    for(unsigned i=0;i<ELF_EPOLL_ROWS;i++)if(!elf_epoll_rows[i].used){
+        elf_epoll_rows[i].used=true;memset(elf_epoll_rows[i].watch,0,sizeof(elf_epoll_rows[i].watch));return i+1;
+    }
+    return 0;
+}
+static void elf_watch_release(struct elf_address_space *space,unsigned slot){
+    unsigned id=space->watch_row[slot];
+    if(id&&id<=ELF_EPOLL_ROWS)elf_epoll_rows[id-1].used=false;
+    space->watch_row[slot]=0;space->watch_limit[slot]=0;
+}
+static void elf_watch_clear_space(struct elf_address_space *space){
+    if(!space)return;
+    for(unsigned i=0;i<ELF_FD_SLOTS;i++){elf_watch_release(space,i);space->epoll[i]=false;}
+}
+static bool elf_watch_can_copy(const struct elf_address_space *source){
+    if(!source)return true;
+    unsigned need=0,free=0;
+    for(unsigned i=0;i<ELF_FD_SLOTS;i++)need+=source->watch_row[i]!=0;
+    if(!need)return true;
+    for(unsigned i=0;i<ELF_EPOLL_ROWS;i++)free+=!elf_epoll_rows[i].used;
+    return need<=free;
+}
+static bool elf_watch_copy_slot(struct elf_address_space *dest,unsigned to,
+                                const struct elf_address_space *source,unsigned from){
+    if(dest==source&&to==from)return true;
+    bool ep=source&&source->epoll[from];
+    unsigned bound=ep?source->watch_limit[from]:0,id=0;
+    const struct elf_watch *old=ep?elf_watch_row(source,from):NULL;
+    if(old){
+        id=elf_watch_alloc();
+        if(!id)return false;
+        memcpy(elf_epoll_rows[id-1].watch,old,sizeof(elf_epoll_rows[id-1].watch));
+    }
+    elf_watch_release(dest,to);
+    dest->epoll[to]=ep;dest->watch_limit[to]=(uint16_t)bound;dest->watch_row[to]=(uint16_t)id;
+    return true;
+}
+static bool elf_watch_copy_space(struct elf_address_space *dest,const struct elf_address_space *source){
+    /* The caller has copied other address-space metadata, but these row
+       identifiers still belong to source until deliberately cloned. */
+    memset(dest->watch_row,0,sizeof(dest->watch_row));
+    for(unsigned i=0;i<ELF_FD_SLOTS;i++)
+        if(!elf_watch_copy_slot(dest,i,source,i)){elf_watch_clear_space(dest);return false;}
+    return true;
+}
+static void elf_watch_forget_fd(struct elf_address_space *space,unsigned fd){
+    if(fd>=3){elf_watch_release(space,fd-3);space->epoll[fd-3]=false;}
+    for(unsigned i=0;i<ELF_FD_SLOTS;i++){
+        struct elf_watch *row=elf_watch_row(space,i);
+        if(!row||fd>=space->watch_limit[i])continue;
+        row[fd].active=false;
+        while(space->watch_limit[i]&&!row[space->watch_limit[i]-1].active)--space->watch_limit[i];
+        if(!space->watch_limit[i])elf_watch_release(space,i);
+    }
+}
 static uint8_t *elf_spill_allocate(struct vm *,size_t);
 static void elf_spill_trim(struct vm *);
 static uint8_t *elf_low_physical(const struct elf_address_space *space,size_t offset){
@@ -408,7 +473,10 @@ enum { STATIC_MEMFD_SLOTS=4, STATIC_MEMFD_BYTES=64*1024 };
 static uint8_t static_memfd[STATIC_MEMFD_SLOTS][STATIC_MEMFD_BYTES];
 static unsigned static_memfd_count;
 #ifdef __x86_64__
-enum { RENDER_SLOTS=24 };
+/* 32 simultaneous scheduled address spaces fit the 32-bit snapshot
+ * mask and the reserved 64 GiB supervisor alias window. */
+enum { RENDER_SLOTS=32 };
+_Static_assert(RENDER_SLOTS<=32,"COW snapshot mask capacity");
 #else
 enum { RENDER_SLOTS=8 };
 #endif
@@ -1203,6 +1271,7 @@ static int elf_dup(struct vm *vm,uint64_t fd,uint64_t minimum,bool cloexec) {
     unsigned slot=minimum>3?(unsigned)minimum-3:0;
     while (slot<ELF_FD_SLOTS&&vm->linux_files[slot].open) ++slot;
     if (slot==ELF_FD_SLOTS) return -24;
+    if(vm->elf_space&&!elf_watch_copy_slot(vm->elf_space,slot,valid_file?vm->elf_space:NULL,valid_file?(unsigned)fd-3:0))return -12;
     memset(&vm->linux_files[slot],0,sizeof(vm->linux_files[slot]));
     if (valid_file) {
         vm->linux_files[slot]=vm->linux_files[fd-3];
@@ -1214,14 +1283,7 @@ static int elf_dup(struct vm *vm,uint64_t fd,uint64_t minimum,bool cloexec) {
     vm->linux_files[slot].socket=socket;
     vm->linux_files[slot].descriptor_flags=cloexec;
     if (socket) ++elf_sockets[socket-1].references;
-    if (vm->elf_space) {
-        bool epoll=valid_file&&vm->elf_space->epoll[fd-3];
-        vm->elf_space->epoll[slot]=epoll;
-        vm->elf_space->watch_limit[slot]=epoll?vm->elf_space->watch_limit[fd-3]:0;
-        if (epoll) memcpy(vm->elf_space->watches[slot],vm->elf_space->watches[fd-3],
-                          sizeof(vm->elf_space->watches[slot]));
-        else memset(vm->elf_space->watches[slot],0,sizeof(vm->elf_space->watches[slot]));
-    }
+
     return (int)slot+3;
 }
 
@@ -6311,6 +6373,7 @@ static const struct executable *running_elf;
 #define ELF_SHARE_PDPT 320u
 #define ELF_SHARE_BASE (UINT64_C(320)<<30)
 #define ELF_SHARE_BYTES (UINT64_C(2)<<30)
+_Static_assert(ELF_SHARE_PDPT+RENDER_SLOTS*2<=384u,"ELF supervisor alias window capacity");
 static uint64_t elf_share_pd[RENDER_SLOTS][2][512] __attribute__((aligned(4096)));
 static uint64_t elf_share_pt[RENDER_SLOTS][1024][512] __attribute__((aligned(4096)));
 static bool elf_share_active[RENDER_SLOTS];
@@ -6572,6 +6635,7 @@ static void elf_spill_trim(struct vm *vm){
 static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_slot *slot,
                             uint8_t *old_physical,size_t old_bytes,bool *consumed) {
     if(consumed)*consumed=false;
+    if(!elf_watch_can_copy(forked->elf_space))return false;
 #ifndef __x86_64__
     (void)old_bytes;
 #endif
@@ -6585,12 +6649,23 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
     bool compact_exec=!exec_same_image&&!large_target&&small_static_exec(&exec_target_node);
     /* The shipped Crashpad helper is a measured ~2 MiB ELF with only
        libc/libm/libgcc dependencies and ~5 MiB initial private use.
-       Give it 64 MiB, not the generic Qt service's 144 MiB arena.
+       Give it 32 MiB, not the generic Qt service's 144 MiB arena.
        It remains a genuine, independent process with normal crash IPC. */
     bool compact_helper=!exec_same_image&&!large_target&&exec_target_node.length<=(4u<<20)&&
         (eq(exec_target,"/opt/google/chrome/chrome_crashpad_handler")||
          eq(exec_target,"/usr/bin/dbus-daemon")||
          eq(exec_target,"/usr/bin/dbus-update-activation-environment"));
+    /* Measured resident service budgets from real LXQt:
+       dbus-daemon ~7 MiB, Crashpad ~5 MiB, static launcher <1 MiB.
+       Four background Qt services used 108-112 MiB. Preserve at least
+       16 MiB headroom and keep the panel/file manager at the larger
+       generic size; no component is disabled. */
+    bool small_service=compact_helper||(compact_exec&&eq(exec_target,"/usr/bin/basicos-chrome-launch"));
+    bool compact_qt=!exec_same_image&&!large_target&&
+        (eq(exec_target,"/usr/bin/lxqt-session")||
+         eq(exec_target,"/usr/bin/lxqt-notificationd")||
+         eq(exec_target,"/usr/bin/lxqt-policykit-agent")||
+         eq(exec_target,"/usr/bin/lxqt-runner"));
     /* An exec of the same verified on-disk child executable can reuse the
        already loaded immutable prefix even when the root is LXQt. Never
        infer image identity from the path alone. */
@@ -6617,6 +6692,11 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
         shared=provider->elf_space->immutable_prefix;
 #endif
     bool same_layout=exec_same_image||shared!=0;
+    /* A same-image tiny static executable does not need Chromium's
+       448/512 MiB private arena. The existing verified ELF layout and
+       absence of a dynamic interpreter bound this compact case. */
+    bool compact_same=same_layout&&provider&&!provider->elf_interp_base&&
+        image_bytes<=(8u<<20)&&!shared;
     unsigned active=0;
     for (unsigned i=0;i<RENDER_SLOTS;i++) active+=render_slots[i].pid!=0;
     /* Reserve enough for the ELF image, resources and initial heap when
@@ -6625,15 +6705,23 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
     /* A large fresh interactive executable needs a genuine contiguous
        runtime/heap arena, not the small generic service exec allocation.
        Re-exec of the same large image uses the smaller child budget. */
-    size_t physical_floor=same_layout?((448u<<20)>shared?(448u<<20)-shared:64u<<20):
-        large_fresh?(512u<<20):large_target?(448u<<20):(compact_exec||compact_helper)?(64u<<20):(128u<<20);
+    size_t physical_floor=compact_same?(64u<<20):same_layout?((448u<<20)>shared?(448u<<20)-shared:64u<<20):
+        large_fresh?(512u<<20):large_target?(448u<<20):small_service?(32u<<20):compact_exec?(64u<<20):(128u<<20);
     if(capacity<physical_floor&&room>=physical_floor*2)capacity=physical_floor;
     if(shared&&capacity>(512u<<20)-shared)capacity=(512u<<20)-shared;
     capacity&=~(size_t)4095;
     /* Allocate from actual >4GiB usable RAM when available. Each arena is
        disjoint, and remains reserved until the entire root execution ends. */
-    size_t target_physical=same_layout?((512u<<20)-shared):
-        large_fresh?(1536u<<20):large_target?(512u<<20):(compact_exec||compact_helper)?(64u<<20):(144u<<20);
+    /* In the measured LXQt workload Chrome's browser process has at most
+       ~1282 MiB committed including its low image and private backings.
+       Leave >180 MiB browser growth rather than keeping an extra 64 MiB
+       idle while the independent network process cannot exec. The direct
+       shell and other applications retain the larger default. */
+    bool integrated_browser=large_fresh&&parent->elf_path&&
+        eq(parent->elf_path,"/usr/bin/basicos-lxqt-session")&&
+        eq(exec_target,"/opt/google/chrome/chrome");
+    size_t target_physical=compact_same?(64u<<20):same_layout?((512u<<20)-shared):
+        large_fresh?((integrated_browser?1472u:1536u)<<20):large_target?(512u<<20):small_service?(32u<<20):compact_exec?(64u<<20):compact_qt?(128u<<20):(144u<<20);
     size_t high_slice=(high_remaining<target_physical?high_remaining:target_physical)&~(size_t)4095;
     size_t minimum=ELF_STACK_BYTES+image_bytes-shared;
     if(minimum<physical_floor)minimum=physical_floor;
@@ -6659,7 +6747,7 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
     else {
         if(room<=reserve)capacity=0;
         else{
-            if(large_target||(!same_layout&&capacity>target_physical))capacity=target_physical;
+            if(large_target||((!same_layout||compact_same)&&capacity>target_physical))capacity=target_physical;
             if(capacity>room-reserve)capacity=(room-reserve)&~(size_t)4095;
         }
     }
@@ -6686,7 +6774,19 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
     }
 #endif
     if(capacity<minimum){print("ELF exec insufficient capacity MiB ");number(capacity>>20);print(" minimum MiB ");number(minimum>>20);print("\n");return false;}
-    if(large_fresh){print("ELF large application exec target MiB ");number(target_physical>>20);print("\n");}
+    if(large_fresh){
+        print("ELF large application exec target MiB ");number(target_physical>>20);print("\n");
+        /* Measure real resident services, not their nominal arena sizes. */
+        for(unsigned i=0;i<RENDER_SLOTS;i++)if(render_slots[i].active){
+            const struct render_slot *resident=&render_slots[i];
+            const struct vm *t=&resident->task;
+            if(!t->elf_space||t->elf_map_limit<t->elf_map_next)continue;
+            print("ELF resident budget ");number(t->pid);print(" ");print(t->elf_path?t->elf_path:"?");
+            print(" arena MiB ");number(resident->arena_bytes>>20);
+            print(" low used MiB ");number((t->elf_map_next-t->base)>>20);
+            print(" low free MiB ");number((t->elf_map_limit-t->elf_map_next)>>20);print("\n");
+        }
+    }
     print("ELF child ");number(forked->pid);print(" capacity MiB ");number((capacity+shared)>>20);
     if(shared){print(" immutable shared MiB ");number(shared>>20);print(" private physical MiB ");number(capacity>>20);}
     if(upper)print(retired>=0&&!arena_is_high(retired_arena[retired].base)?" (reclaimed low physical RAM)":" (high physical RAM)");
@@ -6752,6 +6852,13 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
     struct executable target_source={.file=&target_file,.node=&exec_target_node};
     bool ok=elf_load(exec_same_image?running_elf:&target_source,task)&&task->elf_dynamic;
     elf_load_shared=0;elf_load_prefix=elf_load_private=NULL;
+    if(ok&&forked->elf_space){
+        for(unsigned i=0;i<ELF_FD_SLOTS;i++){
+            const struct elf_file *f=&forked->linux_files[i];
+            if(f->open&&!f->descriptor_flags&&forked->elf_space->epoll[i]&&
+               !elf_watch_copy_slot(task->elf_space,i,forked->elf_space,i)){ok=false;break;}
+        }
+    }
     if (ok) {
         if(!exec_same_image){task->elf_image_node=exec_target_node;task->elf_image_node_valid=true;}
         else if(running_elf&&running_elf->node){task->elf_image_node=*running_elf->node;task->elf_image_node_valid=true;}
@@ -6771,22 +6878,9 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
             task->data_hard_limit=forked->data_hard_limit;
             task->userns=forked->userns;
             task->elf_space->seccomp=forked->elf_space->seccomp;
-            memset(task->elf_space->epoll,0,sizeof(task->elf_space->epoll));
-            memset(task->elf_space->watch_limit,0,sizeof(task->elf_space->watch_limit));
-            memset(task->elf_space->watches,0,sizeof(task->elf_space->watches));
-            for (unsigned i=0;i<ELF_FD_SLOTS;i++) {
-                /* Descriptor ownership was already transferred to task.
-                   Keep only watches of inherited open descriptors; a closed
-                   CLOEXEC entry must never attach to a reused descriptor. */
-                const struct elf_file *f=&task->linux_files[i];
-                if (!f->open||!forked->elf_space->epoll[i]) continue;
-                task->elf_space->epoll[i]=true;
-                task->elf_space->watch_limit[i]=forked->elf_space->watch_limit[i];
-                memcpy(task->elf_space->watches[i],forked->elf_space->watches[i],
-                       sizeof(task->elf_space->watches[i]));
-                for(unsigned fd=3;fd<ELF_FD_LIMIT;fd++)
-                    if(!task->linux_files[fd-3].open)task->elf_space->watches[i][fd].active=false;
-            }
+            /* Keep only registrations on inherited descriptors. */
+            for(unsigned fd=3;fd<ELF_FD_LIMIT;fd++)
+                if(!task->linux_files[fd-3].open)elf_watch_forget_fd(task->elf_space,fd);
         }
         uint64_t *stack=(uint64_t *)(void *)(space->stack+ELF_STACK_BYTES-24576);
         uint64_t base=task->base+space->size-24576;
@@ -6806,6 +6900,7 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
         slot->stack=task->cpu.r[SP]=base;
         print("ELF renderer launched\n");print("ELF exec path ");print(task->elf_path);print("\n");
     } else {
+        elf_watch_clear_space(task->elf_space);
         if(shared)elf_share_unmap((unsigned)(slot-render_slots));
         if(retired>=0)arena_retire(slot->arena_storage,slot->arena_bytes);
         slot->arena_storage=NULL;slot->arena_bytes=0;
@@ -6869,6 +6964,8 @@ static void renderer_step(struct render_slot *slot) {
         uint64_t old_stack=slot->stack;
         char old_path[GUEST_PATH_MAX];strcopy(old_path,slot->exec_path,sizeof(old_path));
         previous_task=*task;previous_space=*space;previous_task.elf_space=&previous_space;
+        /* Previous snapshot owns its rows until exec commits or rolls back. */
+        memset(space->watch_row,0,sizeof(space->watch_row));
         unsigned index=(unsigned)(slot-render_slots);
         bool old_shared=previous_space.shared_size!=0;
 #ifdef __x86_64__
@@ -6883,6 +6980,7 @@ static void renderer_step(struct render_slot *slot) {
             nested_cow_clear(index);
             for(unsigned i=0;i<ELF_FD_SLOTS;i++)drop_file(&previous_task.linux_files[i]);
             elf_spill_retire(&previous_space);
+            elf_watch_clear_space(&previous_space);
             if(!consumed)arena_retire(old_arena,old_bytes);
             arena_reclaim_root_tail(NULL);
         }else if(consumed){
@@ -6892,6 +6990,7 @@ static void renderer_step(struct render_slot *slot) {
             nested_cow_clear(index);
             for(unsigned i=0;i<ELF_FD_SLOTS;i++)drop_file(&previous_task.linux_files[i]);
             elf_spill_retire(&previous_space);
+            elf_watch_clear_space(&previous_space);
             slot->active=false;slot->status=9;slot->arena_storage=NULL;slot->arena_bytes=0;
             arena_retire(old_arena,old_bytes);
             elf_adopt_orphans(previous_task.pid);elf_reap_orphan_slot(slot);
@@ -6907,6 +7006,7 @@ static void renderer_step(struct render_slot *slot) {
                 for(unsigned i=0;i<ELF_FD_SLOTS;i++)drop_file(&previous_task.linux_files[i]);
                 slot->active=false;slot->status=4;
                 elf_spill_retire(&previous_space);
+                elf_watch_clear_space(&previous_space);
                 elf_adopt_orphans(previous_task.pid);elf_reap_orphan_slot(slot);
                 arena_retire(old_arena,old_bytes);arena_reclaim_root_tail(NULL);
                 return;
@@ -6929,6 +7029,7 @@ static void renderer_step(struct render_slot *slot) {
     for(unsigned i=0;i<ELF_FD_SLOTS;i++) drop_file(&task->linux_files[i]);
     slot->status=ok?(task->cpu.exit_code&255u)<<8:4;
     slot->active=false;
+    elf_watch_clear_space(space);
     elf_spill_retire(space);
     nested_cow_clear((unsigned)(slot-render_slots));
     elf_share_unmap((unsigned)(slot-render_slots));
@@ -6991,6 +7092,7 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
     struct vm *root=elf_process_root;
     if(!root||root==parent||!root->elf_space||!parent->elf_space)return -11;
     struct elf_address_space *old=parent->elf_space,*space=&render_spaces[index];
+    if(!elf_watch_can_copy(old))return -12;
     size_t used=(size_t)(parent->elf_map_next-parent->base),high=ELF_STACK_BYTES;
     size_t shared=0;
 #ifdef __x86_64__
@@ -7216,6 +7318,12 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
         if(retired>=0)arena_retire(slot->arena_storage,slot->arena_bytes);
         slot->arena_storage=NULL;slot->arena_bytes=0;
         root->elf_map_limit=prior_limit;high_remaining=prior_high;return -14;}put_u32(at,child->cpu.tid);}
+    if(!elf_watch_copy_space(space,old)){
+        nested_cow_clear(index);elf_share_unmap(index);
+        if(retired>=0)arena_retire(slot->arena_storage,slot->arena_bytes);
+        slot->arena_storage=NULL;slot->arena_bytes=0;
+        root->elf_map_limit=prior_limit;high_remaining=prior_high;return -12;
+    }
     for(unsigned i=0;i<ELF_FD_SLOTS;i++){
         struct elf_file *f=&child->linux_files[i];if(!f->open)continue;
         if(f->socket)++elf_sockets[f->socket-1].references;
@@ -7306,6 +7414,7 @@ static int elf_fork(struct vm *parent,uint64_t flags,uint64_t child_tid_address,
     size_t room=(size_t)(parent->elf_map_limit-parent->elf_map_next);
     size_t private_bytes=ELF_STACK_BYTES;
     struct elf_address_space *space=parent->elf_space;
+    if(!elf_watch_can_copy(space))return -12;
     for (unsigned i=0;i<space->backing_count;++i) {
         const struct elf_backing *span=&space->backing[i];
         if (!span->shared&&span->bytes) private_bytes+=(size_t)(span->end-span->start);
@@ -7488,6 +7597,12 @@ static int elf_fork(struct vm *parent,uint64_t flags,uint64_t child_tid_address,
         }
         put_u32(target,child.cpu.tid);
     }
+    if(!elf_watch_copy_space(&child_space,space)){
+        if(scratch_is_alias)(void)scratch_alias_release(NULL);
+        else if(scratch_storage)arena_retire(scratch_storage,scratch_room);
+        if(scratch_private)arena_retire(scratch_private,scratch_private_room);
+        arena_reclaim_root_tail(NULL);return -12;
+    }
     for (unsigned i=0;i<ELF_FD_SLOTS;++i)
         if (child.linux_files[i].open&&child.linux_files[i].socket)
             ++elf_sockets[child.linux_files[i].socket-1].references;
@@ -7512,7 +7627,9 @@ static int elf_fork(struct vm *parent,uint64_t flags,uint64_t child_tid_address,
            the old address space itself is gone. */
         arena_reclaim_root_tail(&child);
     }
-    slot->active=exec_pending&&launch_renderer(parent,&child,slot,NULL,0,NULL);
+    bool did_exec=exec_pending;
+    slot->active=did_exec&&launch_renderer(parent,&child,slot,NULL,0,NULL);
+    elf_watch_clear_space(&child_space);
     exec_pending=false;
     if(!slot->active)tmp_unlock_owner(child.pid,0);
     for (unsigned i=0;i<ELF_FD_SLOTS;++i)
@@ -7524,7 +7641,9 @@ static int elf_fork(struct vm *parent,uint64_t flags,uint64_t child_tid_address,
         if (child.linux_files[i].open&&child.linux_files[i].socket)
             elf_socket_close(child.linux_files[i].socket);
     slot->pid=child.pid;slot->parent_pid=parent->pid;slot->pid_for_parent=child.pid;
-    slot->status=exited?(child.cpu.exit_code&255u)<<8:4;
+    /* The synchronous pre-exec image has been abandoned. A failed
+       replacement must never report exit 0 to its waiting parent. */
+    slot->status=did_exec&&!slot->active?(127u<<8):exited?(child.cpu.exit_code&255u)<<8:4;
     /* A descriptor or compositor reference can outlive the scratch child;
        the retired registry will pin such physical data until safe reuse. */
     if(scratch_storage&&!scratch_is_alias)arena_retire(scratch_storage,scratch_room);
@@ -10261,21 +10380,16 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     else {
                         struct elf_file copy=from<3?(struct elf_file){.open=true,.stdio=elf_stdio(vm,from)}:vm->linux_files[from-3];
                         struct elf_file *dest=&vm->linux_files[to-3];
-                        bool source_epoll=from>=3&&vm->elf_space&&vm->elf_space->epoll[from-3];
+                        if(vm->elf_space&&!elf_watch_copy_slot(vm->elf_space,(unsigned)to-3,from>=3?vm->elf_space:NULL,from>=3?(unsigned)from-3:0)){
+                            r[AX]=(uint64_t)(int64_t)-12;continue;
+                        }
                         if (copy.socket) ++elf_sockets[copy.socket-1].references;
                         if (copy.temporary) ++elf_tmp_files[copy.temp_slot-1].refs;
                         if (dest->open&&dest->socket) elf_socket_close(dest->socket);
                         if(dest->open&&dest->temporary){tmp_close_lock(vm,dest);elf_tmp_release(dest->temp_slot);}
                         copy.descriptor_flags=r[AX]==292&&r[DX]!=0;
                         *dest=copy;
-                        if (vm->elf_space) {
-                            vm->elf_space->epoll[to-3]=source_epoll;
-                            vm->elf_space->watch_limit[to-3]=source_epoll?vm->elf_space->watch_limit[from-3]:0;
-                            if (source_epoll) memcpy(vm->elf_space->watches[to-3],
-                                vm->elf_space->watches[from-3],sizeof(vm->elf_space->watches[to-3]));
-                            else memset(vm->elf_space->watches[to-3],0,
-                                        sizeof(vm->elf_space->watches[to-3]));
-                        }
+
                         r[AX]=to;
                     }
                 } else if (r[AX]==32) {
@@ -10830,11 +10944,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             elf_tmp_release(slot);
                         }
                         vm->linux_files[fd-3].open=false;
-                        if (vm->elf_space) {
-                            vm->elf_space->epoll[fd-3]=false;
-                            vm->elf_space->watch_limit[fd-3]=0;
-                            for (unsigned i=0;i<ELF_FD_SLOTS;i++) vm->elf_space->watches[i][fd].active=false;
-                        }
+                        if(vm->elf_space)elf_watch_forget_fd(vm->elf_space,(unsigned)fd);
                         r[AX]=0;
                     }
                 } else if (r[AX]==0||r[AX]==17||(r[AX]==45&&!r[8]&&!(r[10]&2))) {
@@ -12013,9 +12123,8 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         memset(&vm->linux_files[slot],0,sizeof(vm->linux_files[slot]));
                         vm->linux_files[slot].open=true;
                         vm->linux_files[slot].descriptor_flags=!!r[DI];
+                        elf_watch_release(vm->elf_space,slot);
                         vm->elf_space->epoll[slot]=true;
-                        vm->elf_space->watch_limit[slot]=0;
-                        memset(vm->elf_space->watches[slot],0,sizeof(vm->elf_space->watches[slot]));
                         r[AX]=slot+3;
                     }
                 } else if (r[AX]==233&&vm->elf_space) {
@@ -12024,19 +12133,28 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         fd>=ELF_FD_LIMIT||(fd>=3&&!vm->linux_files[fd-3].open)) r[AX]=(uint64_t)(int64_t)-9;
                     else if (ep==fd||!vm->elf_space->epoll[ep-3]||op<1||op>3) r[AX]=(uint64_t)(int64_t)-22;
                     else {
-                        struct elf_watch *w=&vm->elf_space->watches[ep-3][fd];
+                        unsigned slot=(unsigned)ep-3;
+                        struct elf_watch *row=elf_watch_row(vm->elf_space,slot);
+                        struct elf_watch *w=row?&row[fd]:NULL;
                         const uint8_t *event=op==2?NULL:read_memory(vm,r[10],12);
                         if (op!=2&&!event) r[AX]=(uint64_t)(int64_t)-14;
-                        else if (op==1&&w->active) r[AX]=(uint64_t)(int64_t)-17;
-                        else if (op!=1&&!w->active) r[AX]=(uint64_t)(int64_t)-2;
+                        else if (op==1&&w&&w->active) r[AX]=(uint64_t)(int64_t)-17;
+                        else if (op!=1&&(!w||!w->active)) r[AX]=(uint64_t)(int64_t)-2;
                         else {
+                            if(!row){
+                                unsigned id=elf_watch_alloc();
+                                if(!id){r[AX]=(uint64_t)(int64_t)-12;continue;}
+                                vm->elf_space->watch_row[slot]=(uint16_t)id;
+                                row=elf_epoll_rows[id-1].watch;w=&row[fd];
+                            }
                             if (op==2) {
                                 w->active=false;
-                                uint16_t *bound=&vm->elf_space->watch_limit[ep-3];
-                                while(*bound&&!vm->elf_space->watches[ep-3][*bound-1].active)--*bound;
+                                uint16_t *bound=&vm->elf_space->watch_limit[slot];
+                                while(*bound&&!row[*bound-1].active)--*bound;
+                                if(!*bound)elf_watch_release(vm->elf_space,slot);
                             } else {
                                 *w=(struct elf_watch){.active=true,.events=le32(event),.data=read_pointer(event+4,8)};
-                                if(fd>=vm->elf_space->watch_limit[ep-3])vm->elf_space->watch_limit[ep-3]=(uint16_t)(fd+1);
+                                if(fd>=vm->elf_space->watch_limit[slot])vm->elf_space->watch_limit[slot]=(uint16_t)(fd+1);
                             }
                             r[AX]=0;
                         }
@@ -12068,9 +12186,10 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         unsigned ready=0;
                         /* Real descriptor registrations bound this scan. Empty
                            slots above the last registration cannot be ready. */
-                        unsigned scan=epoll?vm->elf_space->watch_limit[r[DI]-3]:(unsigned)n;
+                        struct elf_watch *row=epoll?elf_watch_row(vm->elf_space,(unsigned)r[DI]-3):NULL;
+                        unsigned scan=epoll?(row?vm->elf_space->watch_limit[r[DI]-3]:0):(unsigned)n;
                         for (unsigned i=0;i<scan&&ready<limit;i++) {
-                            struct elf_watch *w=epoll?&vm->elf_space->watches[r[DI]-3][i]:NULL;
+                            struct elf_watch *w=epoll?&row[i]:NULL;
                             if (w&&(!w->active||w->disabled)) continue;
                             uint8_t *entry=fds+(epoll?ready*12:i*8);
                             int fd=epoll?(int)i:(int32_t)le32(entry);
@@ -13198,6 +13317,7 @@ static void execute_source(const struct executable *source) {
     for(unsigned i=0;i<RENDER_SLOTS;i++){nested_cow_clear(i);elf_share_unmap(i);}
     running_elf=source; scheduled_exec_slot=NULL;exec_pending=false; high_remaining=high_capacity; next_guest_tid=1024; memset(render_slots,0,sizeof(render_slots));memset(retired_arena,0,sizeof(retired_arena));
     static_memfd_count=0;
+    for(unsigned i=0;i<ELF_EPOLL_ROWS;i++)elf_epoll_rows[i].used=false;
     memset(elf_sockets,0,sizeof(elf_sockets));
     memset(wayland_connections,0,sizeof(wayland_connections));
 #ifdef ORUX_TRACE_ELF
