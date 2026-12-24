@@ -8270,6 +8270,9 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
         if (vm->long_mode&&op==0xf3) {
             uint32_t prefix;
             if (!fetch(vm,1,&prefix)) break;
+            /* F3 C3 is the architectural near RET with the REP hint.
+               Use the normal RET path (stack, callbacks and exit semantics). */
+            if(prefix==0xc3){op=prefix;goto repeat_prefix_done;}
             if (prefix==0x90) {
                 if (vm->linux_thread_count>1) (void)elf_thread_schedule(vm);
                 continue;
@@ -8500,6 +8503,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
             r[CX]=0;
             continue;
         }
+        repeat_prefix_done:
         if (vm->long_mode&&op==0x66) {
             uint32_t next,modrm;
             if (!fetch(vm,1,&next)) break;

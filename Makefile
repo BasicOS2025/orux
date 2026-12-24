@@ -183,6 +183,8 @@ verify-native:
 	build/check/tcp-tx-test
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/apt-plan.c -o build/check/apt-plan-test
 	build/check/apt-plan-test
+	$(CC) -nostdlib -static -no-pie tests/rep-ret.S -o build/check/rep-ret-test
+	build/check/rep-ret-test
 	$(PYTHON) tests/disk-image-layout.py
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/va-range.c -o build/check/va-range-test
 	build/check/va-range-test
