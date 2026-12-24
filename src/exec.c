@@ -6375,8 +6375,36 @@ static const struct executable *running_elf;
 #define ELF_SHARE_BYTES (UINT64_C(2)<<30)
 _Static_assert(ELF_SHARE_PDPT+RENDER_SLOTS*2<=384u,"ELF supervisor alias window capacity");
 static uint64_t elf_share_pd[RENDER_SLOTS][2][512] __attribute__((aligned(4096)));
-static uint64_t elf_share_pt[RENDER_SLOTS][1024][512] __attribute__((aligned(4096)));
+/* Each populated table covers 2 MiB. Most live applications reserve
+   far less than a full 2 GiB alias. Allocate table rows only for actual
+   mappings rather than reserving 128 MiB of kernel BSS for all 32
+   slots. 12288 rows permit 24 GiB of simultaneous alias mappings. */
+enum { ELF_SHARE_PT_ROWS=12288 };
+_Static_assert(ELF_SHARE_PT_ROWS<=UINT16_MAX,"alias page table row index");
+static uint64_t elf_share_pt_pool[ELF_SHARE_PT_ROWS][512] __attribute__((aligned(4096)));
+static bool elf_share_pt_used[ELF_SHARE_PT_ROWS];
+static uint16_t elf_share_pt_id[RENDER_SLOTS][1024];
 static bool elf_share_active[RENDER_SLOTS];
+static uint64_t *elf_share_pt_row(unsigned slot,unsigned table){
+    return elf_share_pt_pool[elf_share_pt_id[slot][table]-1u];
+}
+static void elf_share_pt_release(unsigned slot){
+    for(unsigned i=0;i<1024;i++){
+        uint16_t id=elf_share_pt_id[slot][i];
+        if(id){elf_share_pt_used[id-1u]=false;elf_share_pt_id[slot][i]=0;}
+    }
+}
+static bool elf_share_pt_reserve(unsigned slot,unsigned tables){
+    unsigned got=0;
+    for(unsigned i=0;i<ELF_SHARE_PT_ROWS&&got<tables;i++)
+        if(!elf_share_pt_used[i]){
+            elf_share_pt_used[i]=true;
+            elf_share_pt_id[slot][got++]=(uint16_t)(i+1u);
+        }
+    if(got==tables)return true;
+    elf_share_pt_release(slot);
+    return false;
+}
 /* Each scheduled child may take its own bounded physical COW pool.
    A parent write snapshots every live child that still borrows that page.
    The PTE itself identifies the borrowed physical page even if the parent
@@ -6401,7 +6429,7 @@ static void nested_cow_restore(unsigned slot){
     if(!cow->active)return;
     for(size_t i=0;i<cow->used/4096u;i++){
         size_t page=cow->page[i];
-        elf_share_pt[slot][page>>9][page&511]=(uintptr_t)(cow->pool+i*4096u)|3u;
+        elf_share_pt_row(slot,page>>9)[page&511]=(uintptr_t)(cow->pool+i*4096u)|3u;
     }
     cow->suspended=false;scratch_alias_flush();
 }
@@ -6427,7 +6455,7 @@ static bool nested_cow_prepare(struct vm *vm,size_t offset,size_t length){
         if(!elf_share_active[slot])return false;
         size_t end=length>cow->borrowed-offset?cow->borrowed:offset+length;
         size_t first=offset>>12,last=(end-1)>>12,count=0;
-        for(size_t i=first;i<=last;i++)if(!(elf_share_pt[slot][i>>9][i&511]&2u))++count;
+        for(size_t i=first;i<=last;i++)if(!(elf_share_pt_row(slot,i>>9)[i&511]&2u))++count;
         if(count>(cow->pool_capacity-cow->used)/4096u)return false;
     }
     for(uint32_t mask=watched;mask;mask&=mask-1){
@@ -6438,7 +6466,7 @@ static bool nested_cow_prepare(struct vm *vm,size_t offset,size_t length){
         size_t first=offset>>12,last=(end-1)>>12;
         uintptr_t view=(uintptr_t)(ELF_SHARE_BASE+((uint64_t)slot<<31));
         for(size_t i=first;i<=last;i++){
-            uint64_t *pte=&elf_share_pt[slot][i>>9][i&511];
+            uint64_t *pte=&elf_share_pt_row(slot,i>>9)[i&511];
             if(*pte&2u)continue;
             uint8_t *physical=cow->pool+cow->used;
             const uint8_t *source=(const uint8_t *)(uintptr_t)(*pte&UINT64_C(0x000ffffffffff000));
@@ -6456,6 +6484,7 @@ static void elf_share_unmap(unsigned slot){
     scratch_alias_pdpt()[ELF_SHARE_PDPT+slot*2]=0;
     scratch_alias_pdpt()[ELF_SHARE_PDPT+slot*2+1]=0;
     elf_share_active[slot]=false;scratch_alias_flush();
+    elf_share_pt_release(slot);
 }
 static uint8_t *elf_share_map_split(unsigned slot,uint8_t *prefix,size_t shared,
                                     size_t first,uint8_t *borrowed_tail,uint8_t *tail,size_t private_size){
@@ -6467,15 +6496,17 @@ static uint8_t *elf_share_map_split(unsigned slot,uint8_t *prefix,size_t shared,
     if(pdpt[ELF_SHARE_PDPT+slot*2]||pdpt[ELF_SHARE_PDPT+slot*2+1])return NULL;
     size_t total=shared+private_size,pages=total>>12;
     unsigned tables=(unsigned)((pages+511)/512);
+    if(!elf_share_pt_reserve(slot,tables))return NULL;
     for(unsigned i=0;i<tables;i++){
-        memset(elf_share_pt[slot][i],0,sizeof(elf_share_pt[slot][i]));
-        elf_share_pd[slot][i>>9][i&511]=(uint64_t)(uintptr_t)elf_share_pt[slot][i]|3u;
+        uint64_t *row=elf_share_pt_row(slot,i);
+        memset(row,0,4096);
+        elf_share_pd[slot][i>>9][i&511]=(uint64_t)(uintptr_t)row|3u;
     }
     for(unsigned i=tables;i<1024;i++)elf_share_pd[slot][i>>9][i&511]=0;
     for(size_t page=0;page<pages;page++){
         size_t off=page<<12;
         uint8_t *physical=off>=shared?tail+off-shared:off<first?prefix+off:borrowed_tail+off-first;
-        elf_share_pt[slot][page>>9][page&511]=(uint64_t)(uintptr_t)physical|(off<shared?1u:3u);
+        elf_share_pt_row(slot,page>>9)[page&511]=(uint64_t)(uintptr_t)physical|(off<shared?1u:3u);
     }
     pdpt[ELF_SHARE_PDPT+slot*2]=(uint64_t)(uintptr_t)elf_share_pd[slot][0]|3u;
     if(tables>512)pdpt[ELF_SHARE_PDPT+slot*2+1]=(uint64_t)(uintptr_t)elf_share_pd[slot][1]|3u;
@@ -7184,8 +7215,14 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
         for(unsigned pass=0;pass<3&&!cow_pool;pass++){
             /* Third pass is the bounded emergency COW allocation, not
                permission to share mutable memory without a private copy. */
-            size_t growth=pass==2?(16u<<20):pass?(32u<<20):compact_snapshot?(64u<<20):(96u<<20);
-            size_t pool=pass==2?(16u<<20):wanted_pool;
+            /* Under the measured isolated renderer emergency case,
+               16 MiB of low growth is exhausted while fewer than 167 COW
+               pages (<1 MiB) are copied. Keep a real bounded 4 MiB private
+               COW pool, and make the remaining 28 MiB actual growth
+               available without increasing physical reservation. Generic
+               pressure snapshots keep their original 16+16 allocation. */
+            size_t growth=pass==2?((compact_snapshot?28u:16u)<<20):pass?(32u<<20):compact_snapshot?(64u<<20):(96u<<20);
+            size_t pool=pass==2?((compact_snapshot?4u:16u)<<20):wanted_pool;
             size_t mapped=(high+growth+4095u)&~(size_t)4095;
             size_t target=mapped+pool;
             int small=arena_find_retired(target,parent);
