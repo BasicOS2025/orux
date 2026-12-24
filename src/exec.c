@@ -1305,6 +1305,24 @@ static uint64_t elf_map_readonly_file(struct vm *vm,const struct elf_file *file,
     }
     return start;
 }
+/* A non-fixed private tmpfs mapping is an owned snapshot. It never aliases
+   the file, survives close/unlink, and releases its backing on munmap. */
+static uint64_t elf_map_private_tmp(struct vm *vm,const struct elf_tmp_file *file,
+                                    uint64_t hint,uint64_t size,uint64_t offset,unsigned protection) {
+    struct elf_address_space *space=vm->elf_space;
+    if(!size||size>SIZE_MAX||space->backing_count==sizeof(space->backing)/sizeof(space->backing[0])||
+       !elf_data_growth_allowed(vm,size))return (uint64_t)(int64_t)-12;
+    uint64_t start=elf_reserve(vm,hint,size);
+    if((int64_t)start<0)return start;
+    uint8_t *storage=elf_private_backing_allocate(vm,(size_t)size);
+    if(!storage){(void)elf_unreserve(vm,start,size);return (uint64_t)(int64_t)-12;}
+    uint64_t available=offset<file->length?file->length-offset:0;
+    if(available>size)available=size;
+    if(available)memcpy(storage,file->data+(size_t)offset,(size_t)available);
+    memset(storage+(size_t)available,0,(size_t)(size-available));
+    space->backing[space->backing_count++]=(struct elf_backing){start,start+size,storage,protection,false,false};
+    return start;
+}
 static unsigned elf_stdio(const struct vm *vm,uint64_t fd) {
     fd=(uint32_t)fd;
     if (fd<3&&(vm->null_stdio&(1u<<fd))) return 4;
@@ -12694,7 +12712,16 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     struct elf_tmp_file *shared=NULL;
                     if (!anonymous&&fd>=3&&fd<ELF_FD_LIMIT&&vm->linux_files[fd-3].open&&vm->linux_files[fd-3].temporary)
                         shared=&elf_tmp_files[vm->linux_files[fd-3].temp_slot-1];
-                    if (memfd||shared) {
+                    if(shared&&(flags&3)==2){
+                        uint64_t rounded=((uint64_t)shared->length+4095)&~UINT64_C(4095);
+                        if(!size||(offset&4095)||offset>rounded||size>rounded-offset||(r[DX]&~UINT64_C(3)))
+                            r[AX]=(uint64_t)(int64_t)-22;
+                        else if((vm->linux_files[fd-3].open_flags&3)==1)
+                            r[AX]=(uint64_t)(int64_t)-13;
+                        else if(flags&~UINT64_C(0x4002))
+                            r[AX]=(uint64_t)(int64_t)-95;
+                        else r[AX]=elf_map_private_tmp(vm,shared,requested,size,offset,(unsigned)r[DX]);
+                    } else if (memfd||shared) {
                         uint64_t mem_size=((shared?shared->length:vm->linux_files[fd-3].mem_size)+4095)&~UINT64_C(4095);
                         if (!size||(offset&4095)||offset>mem_size||size>mem_size-offset)
                             r[AX]=(uint64_t)(int64_t)-22;

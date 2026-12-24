@@ -32,6 +32,7 @@ bool exfat_append(struct exfat_writer *writer,const void *data,size_t bytes);
 bool exfat_finish(struct exfat_writer *writer,struct exfat_node *node);
 void exfat_abort(const struct exfat_writer *writer);
 bool exfat_attributes(const struct exfat_node *dir,const struct exfat_node *node,unsigned attrs);
+bool exfat_reserve_directory_entry(const struct exfat_node *parent,struct exfat_node *dir,const char *name);
 bool exfat_publish_from(const struct exfat_node *from,const struct exfat_node *dir,const char *name,
                         const struct exfat_node *node,struct exfat_node *created);
 bool exfat_publish(const struct exfat_node *dir,const char *name,const struct exfat_node *node,struct exfat_node *created);

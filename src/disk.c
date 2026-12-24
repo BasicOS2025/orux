@@ -1082,7 +1082,8 @@ bool disk_install_opt(const struct file *file) {
     const char *path=file->name;
     if (!exfat||(!starts(path,"opt/")&&!starts(path,"usr/")&&!starts(path,"etc/")&&
         !starts(path,"lib/")&&!starts(path,"lib64/")&&!starts(path,"bin/")&&!starts(path,"sbin/"))) return false;
-    struct exfat_node dir=*exfat_root();
+    struct exfat_node dir=*exfat_root(),parent;
+    bool have_parent=false;
     for (;;) {
         char part[64];
         unsigned n=0;
@@ -1095,7 +1096,8 @@ bool disk_install_opt(const struct file *file) {
         struct exfat_node child;
         if (!*path) {
             if (!exfat_find(&dir,part,&child))
-                return exfat_store(&dir,part,file->data,file->size,false);
+                return exfat_reserve_directory_entry(have_parent?&parent:NULL,&dir,part)&&
+                       exfat_store(&dir,part,file->data,file->size,false);
             if (child.directory||child.length!=file->size) return false;
             uint8_t block[4096];
             for (size_t off=0;off<file->size;) {
@@ -1106,9 +1108,10 @@ bool disk_install_opt(const struct file *file) {
             }
             return true;
         }
-        if (!exfat_find(&dir,part,&child)&&!exfat_mkdir(&dir,part,&child)) return false;
+        if (!exfat_find(&dir,part,&child)&&
+            (!exfat_reserve_directory_entry(have_parent?&parent:NULL,&dir,part)||!exfat_mkdir(&dir,part,&child))) return false;
         if (!child.directory) return false;
-        dir=child;
+        parent=dir;have_parent=true;dir=child;
         ++path;
     }
 }

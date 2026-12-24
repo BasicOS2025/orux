@@ -503,6 +503,55 @@ bool exfat_attributes(const struct exfat_node *dir,const struct exfat_node *node
     store(primary+2,sum,2);
     return file_write(dir,node->entry,primary,32);
 }
+/* Reserve room for a new directory entry before allocating its file.
+   Only native FAT-linked, non-root directories with a verified parent
+   entry may grow. All existing entry offsets remain unchanged. */
+bool exfat_reserve_directory_entry(const struct exfat_node *parent,struct exfat_node *dir,const char *name) {
+    uint16_t text[64];unsigned length=utf16(name,text);
+    if(!length||!dir->directory)return false;
+    unsigned need=(length+14)/15+2,slots=0;
+    uint8_t first;bool ended=false;
+    for(uint64_t position=0;position+32<=dir->length;position+=32){
+        if(!ended){if(!exfat_read(dir,position,&first,1))return false;if(!first)ended=true;}
+        if(ended||!(first&0x80)){if(++slots>=need)return true;}else slots=0;
+    }
+    uint64_t bytes=(uint64_t)volume.stride*DISK_SECTOR;
+    if(selected!=&system_volume||!parent||!parent->directory||dir->contiguous||!dir->entries||
+       dir->length!=dir->valid||!dir->length||dir->length%bytes||dir->length>UINT64_MAX-bytes||
+       dir->length/bytes>=volume.count||dir->entries<3||dir->entries>7)return false;
+    uint8_t primary[32],stream[32],old_stream[32],entry[32];
+    if(!exfat_read(parent,dir->entry,primary,32)||primary[0]!=0x85||
+       primary[1]+1u!=dir->entries||!exfat_read(parent,dir->entry+32,stream,32)||
+       stream[0]!=0xc0||(stream[1]&2)||le32(stream+20)!=dir->cluster||
+       disk_le64(stream+8)!=dir->valid||disk_le64(stream+24)!=dir->length)return false;
+    memcpy(old_stream,stream,32);
+    uint16_t old_sum=sum_entry(0,primary,true);
+    old_sum=sum_entry(old_sum,stream,false);
+    store(stream+8,dir->valid+bytes,8);store(stream+24,dir->length+bytes,8);
+    uint16_t sum=sum_entry(sum_entry(0,primary,true),stream,false);
+    for(unsigned i=2;i<dir->entries;i++){
+        if(!exfat_read(parent,dir->entry+32*i,entry,32)||entry[0]!=0xc1)return false;
+        old_sum=sum_entry(old_sum,entry,false);sum=sum_entry(sum,entry,false);
+    }
+    if(old_sum!=le16(primary+2))return false;
+    uint32_t last=dir->cluster;
+    for(uint64_t i=1;i<dir->length/bytes;i++){if(!cluster_valid(last))return false;last=next_cluster(last);}
+    if(!cluster_valid(last)||next_cluster(last)<0xfffffff8u)return false;
+    uint32_t fresh=allocate();if(!fresh)return false;
+    uint8_t zero[DISK_SECTOR]={0};
+    for(unsigned i=0;i<volume.stride;i++)if(!volume_write(data_sector(fresh)+i,zero)){(void)free_cluster(fresh);return false;}
+    if(!fat_store(last,fresh)){(void)free_cluster(fresh);return false;}
+    /* Stream metadata and checksum are a pair. On failed writes, restore
+       the original stream before unlinking/freeing the new FAT cluster. */
+    store(primary+2,sum,2);
+    if(!file_write(parent,dir->entry+32,stream,32)||!file_write(parent,dir->entry,primary,32)){
+        store(primary+2,old_sum,2);
+        if(file_write(parent,dir->entry+32,old_stream,32)&&file_write(parent,dir->entry,primary,32)&&fat_store(last,UINT32_MAX))
+            (void)free_cluster(fresh);
+        return false;
+    }
+    dir->length+=bytes;dir->valid+=bytes;return true;
+}
 bool exfat_publish_from(const struct exfat_node *from,const struct exfat_node *dir,const char *name,const struct exfat_node *node,struct exfat_node *created) {
     uint16_t text[64];
     unsigned length=utf16(name,text);

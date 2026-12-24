@@ -13,6 +13,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("directory", type=Path)
 parser.add_argument("output", type=Path)
 parser.add_argument("--system-only", action="store_true")
+parser.add_argument("--disk-gib", type=int, choices=(1, 2, 4, 8), default=1)
 parser.add_argument("--cluster-kib", type=int, choices=(4, 8, 16, 32), default=32)
 parser.add_argument("--production", action="store_true", help="Omit only padded ABI pressure-probe artifacts from image; leave staged tree intact")
 args = parser.parse_args()
@@ -31,7 +32,7 @@ PRODUCTION_EXCLUDE = {
 }
 BOOT = 2048
 SYSTEM = 18432
-DISK_SECTORS = 1024 * 2048
+DISK_SECTORS = args.disk_gib * 1024 * 2048
 VOLUME_SECTORS = DISK_SECTORS - SYSTEM
 FAT_START = 128
 FAT_LENGTH = ((VOLUME_SECTORS // PER_CLUSTER + 2) * 4 + SECTOR - 1) // SECTOR
