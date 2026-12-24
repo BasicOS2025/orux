@@ -331,7 +331,8 @@ struct elf_backing {
    exceeds its initial contiguous arena. The virtual high mappings still
    retain their normal per-address-space protections and bounds. */
 struct elf_spill_extent { uint8_t *base; size_t size,used; };
-enum { ELF_SPILL_EXTENTS=32 };
+enum { ELF_SPILL_EXTENTS=32, ELF_FREE_BACKINGS=128 };
+struct elf_free_backing { uint8_t *base; size_t size; };
 struct elf_watch {
     uint64_t data;
     uint32_t events,last;
@@ -364,6 +365,8 @@ struct elf_address_space {
     unsigned backing_count;
     struct elf_spill_extent spill[ELF_SPILL_EXTENTS];
     unsigned spill_count;
+    struct elf_free_backing free_backing[ELF_FREE_BACKINGS];
+    unsigned free_backing_count;
     uint16_t page_hint[4096];
     uint8_t signal_actions[64][32];
 };
@@ -434,6 +437,7 @@ static void elf_watch_forget_fd(struct elf_address_space *space,unsigned fd){
 }
 static uint8_t *elf_spill_allocate(struct vm *,size_t);
 static void elf_spill_trim(struct vm *);
+static bool elf_recycle_low_backing(struct vm *,uint8_t *,size_t);
 static uint8_t *elf_low_physical(const struct elf_address_space *space,size_t offset){
     if(!space->shared_size)return space->storage+offset;
     if(offset<space->shared_size){
@@ -442,6 +446,28 @@ static uint8_t *elf_low_physical(const struct elf_address_space *space,size_t of
         return space->shared_prefix+offset;
     }
     return space->physical_tail+offset-space->shared_size;
+}
+/* High virtual backing uses actual private physical extents. Reuse
+   reference-checked unmapped low-arena holes before reserving more RAM. */
+static uint8_t *elf_private_backing_allocate(struct vm *vm,size_t bytes){
+    struct elf_address_space *space=vm->elf_space;
+    if(!bytes||(bytes&4095u)||!space||vm->elf_map_limit<vm->elf_map_next)return NULL;
+    unsigned best=space->free_backing_count;
+    for(unsigned i=0;i<space->free_backing_count;i++)
+        if(space->free_backing[i].size>=bytes&&
+           (best==space->free_backing_count||space->free_backing[i].size<space->free_backing[best].size))best=i;
+    if(best<space->free_backing_count){
+        struct elf_free_backing *f=&space->free_backing[best];
+        uint8_t *data=f->base;
+        f->base+=bytes;f->size-=bytes;
+        if(!f->size)*f=space->free_backing[--space->free_backing_count];
+        return data;
+    }
+    if(bytes<=vm->elf_map_limit-vm->elf_map_next){
+        vm->elf_map_limit-=bytes;
+        return elf_low_physical(space,(size_t)(vm->elf_map_limit-vm->base));
+    }
+    return elf_spill_allocate(vm,bytes);
 }
 static unsigned proc_dir_kind_vm(const struct vm *vm,const char *path){
     unsigned kind=proc_dir_kind(path);if(kind||!path)return kind;
@@ -1177,12 +1203,7 @@ static int elf_protect_high(struct vm *vm,uint64_t start,uint64_t length,uint64_
                     if(lazy){
                         print("ELF high executable lazy MiB ");number(bytes>>20);print("\n");
                     }else{
-                        if(spill_cursor){storage=spill_cursor;spill_cursor+=(size_t)bytes;}
-                        else{
-                            vm->elf_map_limit-=bytes;
-                            size_t offset=(size_t)(vm->elf_map_limit-vm->base);
-                            storage=elf_low_physical(vm->elf_space,offset);
-                        }
+                        storage=spill_cursor;spill_cursor+=(size_t)bytes;
                         memset(storage,0,(size_t)bytes);
                     }
                     vm->elf_space->backing[vm->elf_space->backing_count++]=(struct elf_backing){
@@ -1197,8 +1218,8 @@ static int elf_protect_high(struct vm *vm,uint64_t start,uint64_t length,uint64_
                gaps>sizeof(vm->elf_space->backing)/sizeof(*vm->elf_space->backing)-vm->elf_space->backing_count)return -12;
             /* Allocate the whole outstanding eager region before changing
                any protection, so a failed commit never partially succeeds. */
-            if(needed>vm->elf_map_limit-vm->elf_map_next){
-                spill_cursor=elf_spill_allocate(vm,(size_t)needed);
+            if(needed){
+                spill_cursor=elf_private_backing_allocate(vm,(size_t)needed);
                 if(!spill_cursor)return -12;
             }
         }
@@ -1246,14 +1267,41 @@ static int elf_unreserve(struct vm *vm,uint64_t start,uint64_t length) {
         ++i;
     }
     for (unsigned i=0;i<vm->elf_space->backing_count;) {
-        if (vm->elf_space->backing[i].start>=start&&vm->elf_space->backing[i].end<=end)
+        if (vm->elf_space->backing[i].start>=start&&vm->elf_space->backing[i].end<=end){
+            struct elf_backing removed=vm->elf_space->backing[i];
             vm->elf_space->backing[i]=vm->elf_space->backing[--vm->elf_space->backing_count];
-        else ++i;
+            if(!removed.shared&&removed.bytes)
+                (void)elf_recycle_low_backing(vm,removed.bytes,(size_t)(removed.end-removed.start));
+        }else ++i;
     }
     elf_spill_trim(vm);
     return 0;
 }
 
+/* Ordinary guest system-disk files are opened read-only. Non-fixed
+ * MAP_SHARED/PROT_READ mappings can use independent immutable physical
+ * backing in high virtual memory; unlike the monotonic low arena,
+ * munmap can return that extent for subsequent font/data mappings. */
+static uint64_t elf_map_readonly_file(struct vm *vm,const struct elf_file *file,
+                                     uint64_t hint,uint64_t size,uint64_t offset) {
+    struct elf_address_space *space=vm->elf_space;
+    if(!size||size>SIZE_MAX||space->backing_count==sizeof(space->backing)/sizeof(space->backing[0])||
+       !elf_data_growth_allowed(vm,size))return (uint64_t)(int64_t)-12;
+    uint64_t start=elf_reserve(vm,hint,size);
+    if((int64_t)start<0)return start;
+    uint8_t *storage=elf_private_backing_allocate(vm,(size_t)size);
+    if(!storage){(void)elf_unreserve(vm,start,size);return (uint64_t)(int64_t)-12;}
+    space->backing[space->backing_count++]=(struct elf_backing){start,start+size,storage,1,true,false};
+    memset(storage,0,(size_t)size);
+    uint64_t available=offset<file->node.length?file->node.length-offset:0;
+    if(available>size)available=size;
+    struct exfat_node node=file->node;
+    if(available&&!exfat_read(&node,offset,storage,(size_t)available)){
+        (void)elf_unreserve(vm,start,size);
+        return (uint64_t)(int64_t)-5;
+    }
+    return start;
+}
 static unsigned elf_stdio(const struct vm *vm,uint64_t fd) {
     fd=(uint32_t)fd;
     if (fd<3&&(vm->null_stdio&(1u<<fd))) return 4;
@@ -1317,13 +1365,8 @@ static uint8_t *elf_high_access(struct vm *vm,uint64_t addr,size_t length,unsign
         for(i=0;i<space->backing_count;i++)if(space->backing[i].start==begin&&space->backing[i].end==end)break;
         if(i==space->backing_count)return NULL;
         span=&space->backing[i];
-        if(bytes<=vm->elf_map_limit-vm->elf_map_next){
-            vm->elf_map_limit-=bytes;
-            span->bytes=elf_low_physical(space,(size_t)(vm->elf_map_limit-vm->base));
-        }else{
-            span->bytes=elf_spill_allocate(vm,(size_t)bytes);
-            if(!span->bytes)return NULL;
-        }
+        span->bytes=elf_private_backing_allocate(vm,(size_t)bytes);
+        if(!span->bytes)return NULL;
         memset(span->bytes,0,(size_t)bytes);
     }
     space->page_hint[key]=i;
@@ -6146,6 +6189,35 @@ static bool arena_range_pinned_except(const struct retired_arena_range *range,co
 static bool arena_range_pinned(const struct retired_arena_range *range,const struct vm *extra){
     return arena_range_pinned_except(range,extra,NULL);
 }
+/* A freed high anonymous mapping may point to the process's own
+   downward-growing private low arena. It must be detached from the
+   backing list first. Never recycle shared, spill, stack, image or
+   externally pinned memory, and coalesce only actually freed extents. */
+static bool elf_recycle_low_backing(struct vm *vm,uint8_t *base,size_t bytes){
+    struct elf_address_space *space=vm->elf_space;
+    if(!space||!base||!bytes||((uintptr_t)base|bytes)&4095u||
+       vm->elf_map_limit<vm->elf_map_next)return false;
+    if(vm->elf_child_process&&(vm->pid<2||vm->pid>=2+RENDER_SLOTS||
+       vm!=&render_slots[vm->pid-2].task||!render_slots[vm->pid-2].active))return false;
+    uintptr_t lo=(uintptr_t)elf_low_physical(space,(size_t)(vm->elf_map_limit-vm->base));
+    uintptr_t ptr=(uintptr_t)base,hi=(uintptr_t)space->stack;
+    if(ptr<lo||ptr>=hi||bytes>hi-ptr)return false;
+    struct retired_arena_range range={base,bytes};
+    if(arena_range_pinned(&range,vm))return false;
+    for(unsigned i=0;i<space->free_backing_count;){
+        struct elf_free_backing *f=&space->free_backing[i];
+        uintptr_t a=(uintptr_t)range.base,b=(uintptr_t)f->base;
+        if(arena_overlap(&range,f->base,f->size))return false;
+        if(a+range.size==b||b+f->size==a){
+            if(b<a)range.base=f->base;
+            range.size+=f->size;
+            *f=space->free_backing[--space->free_backing_count];i=0;
+        }else ++i;
+    }
+    if(space->free_backing_count==ELF_FREE_BACKINGS)return false;
+    space->free_backing[space->free_backing_count++]=(struct elf_free_backing){range.base,range.size};
+    return true;
+}
 static void arena_retire(uint8_t *base,size_t bytes){
     if(!base||!bytes)return;
     for(unsigned i=0;i<sizeof(retired_arena)/sizeof(*retired_arena);i++)if(!retired_arena[i].base){
@@ -7064,6 +7136,16 @@ static void renderer_step(struct render_slot *slot) {
     const uint8_t *op=read_memory(task,task->instruction_start,8);
     if (!ok&&op) {print(" BYTES_LE ");print_guest_address(disk_le64(op));}
     print(" status ");number(task->cpu.exit_code);print("\n");
+    if(!ok&&task->elf_path&&eq(task->elf_path,"/opt/google/chrome/chrome")){
+        print("ELF Chrome fault pid ");number(task->pid);
+        print(" backing count ");number(space->backing_count);
+        print(" recycled ranges ");number(space->free_backing_count);
+        print(" spill extents ");number(space->spill_count);print("\n");
+        for(unsigned i=0;i<16;i++){
+            print("r");number(i);print("=");print_guest_address(task->cpu.r[i]);print(" ");
+        }
+        print("\n");
+    }
     tmp_unlock_owner(task->pid,0);
     for(unsigned i=0;i<ELF_FD_SLOTS;i++) drop_file(&task->linux_files[i]);
     slot->status=ok?(task->cpu.exit_code&255u)<<8:4;
@@ -7330,7 +7412,7 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
         if(compact_low){print("ELF compact launcher low physical RAM MiB ");number(capacity>>20);print("\n");}
     }
     struct vm *child=&slot->task;*child=*parent;*space=*old;child->elf_space=space;
-    space->spill_count=0; /* private backings are copied below; shared refs pin their owner */
+    space->spill_count=0;space->free_backing_count=0; /* private backings are copied below; shared refs pin their owner */
     child->elf_fs_sealed=guest_fs_sealed(parent);child->elf_shared_seal=NULL;child->elf_shared_cwd=NULL;
     strcopy(child->elf_cwd,guest_cwd_const(parent),sizeof(child->elf_cwd));
     child->userns=credentials;
@@ -7632,7 +7714,7 @@ static int elf_fork(struct vm *parent,uint64_t flags,uint64_t child_tid_address,
     strcopy(child.elf_cwd,guest_cwd_const(parent),sizeof(child.elf_cwd));
     child.userns=child_ns;
     child_space=*space;
-    child_space.spill_count=0;
+    child_space.spill_count=0;child_space.free_backing_count=0;
     child.elf_space=&child_space;
     /* fork copies the calling thread only. Never schedule a parent worker in the child. */
     memset(child_space.threads,0,sizeof(child_space.threads));
@@ -9787,8 +9869,33 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
             else {
                 uint64_t address;
                 if (!operand_address(vm,modrm,rex,&address)) break;
-                const uint8_t *source=read_memory(vm,address,4);
-                if (!source) break;
+                if(fs_override)address+=vm->linux_fs_base;
+                /* MOVSXD may read a dword crossing separate committed
+                   high-VA chunks (Chromium JIT code at ...fffd). Use the
+                   same permission-checked fragmented operand as other
+                   scalar instructions, not a contiguous host pointer. */
+                struct guest_memory_operand fragmented;
+                const uint8_t *source=guest_operand_begin(vm,address,4,false,&fragmented);
+                if (!source){
+                    if(vm->elf_dynamic){
+                        print("ELF MOVSXD read fault pid ");number(vm->pid);
+                        print(" addr ");print_guest_address(address);
+                        print(" ip ");print_guest_address(vm->instruction_start);
+                        print(" free KiB ");number((vm->elf_map_limit-vm->elf_map_next)>>10);
+                        print(" recycled ranges ");number(vm->elf_space->free_backing_count);
+                        print(" spill extents ");number(vm->elf_space->spill_count);print("\n");
+                        for(unsigned i=0;i<vm->elf_space->backing_count;i++){
+                            const struct elf_backing *b=&vm->elf_space->backing[i];
+                            if(address>=b->start&&address<b->end){
+                                print("ELF fault backing ");print_guest_address(b->start);
+                                print(" -> ");print_guest_address(b->end);
+                                print(" protection ");number(b->protection);
+                                print(" materialized ");number(b->bytes!=NULL);print("\n");break;
+                            }
+                        }
+                    }
+                    break;
+                }
                 value=le32(source);
             }
             r[dest]=(uint64_t)(int64_t)(int32_t)value;
@@ -12388,6 +12495,16 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                                     vm->linux_files[fd-3].readonly,true
                                 };
                         }
+                    } else if (vm->long_mode&&vm->elf_dynamic&&!anonymous&&!fixed&&flags==1&&r[DX]==1&&
+                        size&&!(offset&4095)&&fd>=3&&fd<ELF_FD_LIMIT&&vm->linux_files[fd-3].open&&
+                        vm->linux_files[fd-3].readonly&&!vm->linux_files[fd-3].socket&&!vm->linux_files[fd-3].stdio&&
+                        !vm->linux_files[fd-3].proc_memory&&!vm->linux_files[fd-3].proc_map_kind&&
+                        !vm->linux_files[fd-3].pidfd_slot&&!vm->linux_files[fd-3].ramzip&&!vm->linux_files[fd-3].random_device&&
+                        !vm->linux_files[fd-3].node.directory&&vm->linux_files[fd-3].node.cluster>=2&&
+                        vm->linux_files[fd-3].node.length<=UINT64_MAX-4095&&
+                        offset<=((vm->linux_files[fd-3].node.length+4095)&~UINT64_C(4095))&&
+                        size<=((vm->linux_files[fd-3].node.length+4095)&~UINT64_C(4095))-offset) {
+                        r[AX]=elf_map_readonly_file(vm,&vm->linux_files[fd-3],requested,size,offset);
                     } else if (anonymous&&fixed&&requested>=UINT64_C(1)<<32&&size&&vm->elf_dynamic) {
                         int result=elf_protect_high(vm,requested,size,r[DX]);
                         if (!result) {
