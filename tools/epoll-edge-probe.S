@@ -41,13 +41,22 @@ _start:
     test %rax,%rax
     jne fail
     call wait_write
+    /* Fill until actual EAGAIN; the stream capacity may change. */
+    mov $256,%r14d
+fill_socket:
     mov $1,%eax
     mov pair(%rip),%edi
     lea fullbuf(%rip),%rsi
     mov $4096,%edx
     syscall
-    cmp $4096,%rax
-    jne fail
+    cmp $-11,%rax
+    je full_socket
+    test %rax,%rax
+    jle fail
+    dec %r14d
+    jnz fill_socket
+    jmp fail
+full_socket:
     /* Drain the first byte only, with no polling while full. */
     call read_byte
     call wait_write
