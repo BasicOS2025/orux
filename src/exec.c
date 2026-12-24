@@ -12462,6 +12462,100 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             r[AX]=0;
                         }
                     }
+                } else if ((r[AX]==23||r[AX]==270)&&vm->elf_space) {
+                    /* select/pselect6: separate input and output masks so
+                       a blocked syscall retains the original descriptor set. */
+                    bool pselect=r[AX]==270;
+                    int nfds=(int32_t)r[DI],error=0;
+                    unsigned bytes=nfds>=0&&nfds<=ELF_FD_LIMIT?((unsigned)nfds+63)/64*8:0;
+                    uint8_t *sets[3]={NULL,NULL,NULL};
+                    uint8_t ready_sets[3][((ELF_FD_LIMIT+63)/64)*8]={{0}};
+                    uint8_t *timebuf=NULL;
+                    uint64_t duration=0,now=0,remaining=0;
+                    bool timed=r[8]!=0,clock_ok=false;
+                    struct linux_thread_state *thread=&vm->elf_space->threads[vm->linux_current_thread];
+                    if(nfds<0||nfds>ELF_FD_LIMIT)error=-22;
+                    for(unsigned i=0;i<3&&!error;i++)if(r[i==0?SI:i==1?DX:10]&&bytes){
+                        sets[i]=memory(vm,r[i==0?SI:i==1?DX:10],bytes);
+                        if(!sets[i])error=-14;
+                    }
+                    if(!error&&pselect&&r[9]){
+                        const uint8_t *arg=read_memory(vm,r[9],16);
+                        if(!arg)error=-14;
+                        else if(disk_le64(arg)){
+                            if(disk_le64(arg+8)!=8)error=-22;
+                            else{
+                                const uint8_t *mask=read_memory(vm,disk_le64(arg),8);
+                                if(!mask)error=-14;
+                                /* Atomic mask replacement on a blocking wait
+                                   needs pending-signal restart integration. */
+                                else if((disk_le64(mask)&~((UINT64_C(1)<<8)|(UINT64_C(1)<<18)))!=vm->elf_signal_mask)
+                                    error=-38;
+                            }
+                        }
+                    }
+                    if(!error&&timed){
+                        timebuf=memory(vm,r[8],16);
+                        if(!timebuf)error=-14;
+                        else {
+                            uint64_t sec=disk_le64(timebuf),fraction=disk_le64(timebuf+8);
+                            unsigned unit=pselect?1000000000u:1000000u;
+                            if((int64_t)sec<0||fraction>=unit)error=-22;
+                            else duration=sec>2147482?2147483647:sec*1000+(fraction+(unit/1000)-1)/(unit/1000);
+                        }
+                    }
+                    unsigned ready=0;
+                    for(int fd=0;fd<nfds&&!error;fd++){
+                        unsigned byte=(unsigned)fd/8,bit=1u<<((unsigned)fd&7),wanted=0;
+                        for(unsigned i=0;i<3;i++)if(sets[i]&&(sets[i][byte]&bit))wanted|=1u<<i;
+                        if(!wanted)continue;
+                        if(fd<3?!elf_stdio(vm,fd):!vm->linux_files[fd-3].open){error=-9;break;}
+                        unsigned events=0;
+                        if(fd>=3&&vm->linux_files[fd-3].socket){
+                            struct elf_socket *s=&elf_sockets[vm->linux_files[fd-3].socket-1];
+                            if(s->network)events=inet_ready(&s->endpoint);
+                            else if(s->netlink)events=s->length>s->offset?1:4;
+                            else if(s->listening||s->notify)events=s->pending_count||s->length?1:0;
+                            else if(s->event)events=(s->counter?1:0)|(s->counter<UINT64_MAX-1?4:0);
+                            else events=(s->length||!s->peer?1:0)|(!s->peer?16:elf_sockets[s->peer-1].length<sizeof(s->data)?4:0);
+                        }else if(fd>=3&&vm->linux_files[fd-3].pidfd_slot){
+                            events=elf_pidfd_exited(&vm->linux_files[fd-3])?1:0;
+                        }else if(fd==0)events=elf_stdio(vm,fd)==4?5:0;
+                        else events=fd<3?4:5;
+                        unsigned matched=((events&(1|8|16))?1:0)|((events&(4|8))?2:0)|((events&2)?4:0);
+                        matched&=wanted;
+                        for(unsigned i=0;i<3;i++)if(matched&(1u<<i)){
+                            ready_sets[i][byte]|=bit;++ready;
+                        }
+                    }
+                    if(!error&&timed&&duration){
+                        uint64_t sec,ns;
+                        if(elf_monotonic_time(&sec,&ns)){
+                            now=sec*1000+ns/1000000;clock_ok=true;
+                            if(!thread->poll_deadline)thread->poll_deadline=now+duration;
+                            remaining=thread->poll_deadline>now?thread->poll_deadline-now:0;
+                        }else error=-5;
+                    }
+                    if(!error&&!ready&&(!timed||(clock_ok&&remaining))){
+                        vm->cpu.ip-=2;
+                        if(++poll_retries>=32){
+                            poll_retries=0;
+                            if(vm->linux_thread_count>1)(void)elf_thread_schedule(vm);
+                            if(vm->elf_child_process&&vm->pid>=2&&vm->pid<2+RENDER_SLOTS&&
+                               vm==&render_slots[vm->pid-2].task){renderer_yield=true;return true;}
+                            if(!vm->elf_child_process&&!elf_schedule_peers(vm))return true;
+                            continue;
+                        }
+                    }else{
+                        thread->poll_deadline=0;
+                        if(error)r[AX]=(int64_t)error;
+                        else{
+                            for(unsigned i=0;i<3;i++)if(sets[i])memcpy(sets[i],ready_sets[i],bytes);
+                            if(timebuf){put_pointer(timebuf,remaining/1000,8);
+                                put_pointer(timebuf+8,(remaining%1000)*(pselect?1000000u:1000u),8);}
+                            r[AX]=ready;
+                        }
+                    }
                 } else if ((r[AX]==7||r[AX]==271||r[AX]==232||r[AX]==281)&&vm->elf_space) {
                     struct linux_thread_state *thread=&vm->elf_space->threads[vm->linux_current_thread];
                     bool epoll=r[AX]!=7&&r[AX]!=271;
