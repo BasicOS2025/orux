@@ -1675,7 +1675,7 @@ static bool executable_address(const struct vm *vm,uint64_t address) {
         if (address>=vm->code[i].start&&address<vm->code[i].end) return true;
     return false;
 }
-static bool fetch(struct vm *vm,unsigned len,uint32_t *out) {
+static bool fetch_slow(struct vm *vm,unsigned len,uint32_t *out) {
     if(vm->elf_dynamic&&vm->cpu.ip>=UINT64_C(1)<<32){
         /* Check execute permission on every fetch, even after mprotect or
            munmap. Instructions spanning two adjacent committed chunks are
@@ -1715,6 +1715,22 @@ static bool fetch(struct vm *vm,unsigned len,uint32_t *out) {
     *out=len==1?*p:len==2?le16(p):le32(p);
     vm->cpu.ip+=len;
     return true;
+}
+/* Hot interpreted ELF instructions normally remain inside the already
+ * validated executable span. The fast path repeats the exact low-address,
+ * code-range and storage-range checks of fetch_slow; high VA and all
+ * cross-range accesses retain the original permission-aware path. */
+static inline bool fetch(struct vm *vm,unsigned len,uint32_t *out){
+#ifdef __x86_64__
+    uint64_t ip=vm->cpu.ip;
+    if(vm->elf_dynamic&&ip<(UINT64_C(1)<<32)&&ip>=vm->cpu.code_start&&
+       ip<vm->cpu.code_end&&len<=vm->cpu.code_end-ip&&ip>=vm->base&&
+       ip<vm->elf_map_limit&&len<=vm->elf_map_limit-ip){
+        const uint8_t *p=vm->elf_space->storage+(size_t)(ip-vm->base);
+        *out=len==1?*p:len==2?le16(p):le32(p);vm->cpu.ip=ip+len;return true;
+    }
+#endif
+    return fetch_slow(vm,len,out);
 }
 static bool arena_string(struct vm *vm,uint64_t addr,const char *text,bool ignore_case) {
     size_t size=strlen(text)+1;
@@ -7190,6 +7206,14 @@ static bool elf_schedule_peers(struct vm *root){
                     ++runnable;
         unsigned quanta=1+runnable/4;
         if(quanta>4)quanta=4;
+        /* Prioritize the actual LXQt critical path, but never starve the
+         * notification daemon, polkit or runner. Revert once both real
+         * desktop and panel have presented their first frame. */
+        if(ui_lxqt_boot_loading()&&slot->task.elf_path){
+            const char *path=slot->task.elf_path;
+            if(eq(path,"/usr/bin/lxqt-session")||eq(path,"/usr/bin/dbus-daemon")||
+               eq(path,"/usr/bin/pcmanfm-qt")||eq(path,"/usr/bin/lxqt-panel"))quanta=4;
+        }
         if(slot->task.net_io_credit){
             if(quanta<4)quanta=4;
             if(slot->task.net_thread_credit)quanta=8;
@@ -7977,7 +8001,11 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
            or browser doing expensive interpreted JIT work must not park
            the network service for an entire oversized 64K-instruction
            quantum. Every process still executes on actual guest time. */
-        if (vm->elf_dynamic&&fuel&&!(fuel&4095)) {
+        /* Start-up can batch four scheduler slices before a real desktop
+           becomes interactive. Restore the normal 4096 instruction quantum
+           immediately after PCManFM and LXQt panel both present frames. */
+        if (vm->elf_dynamic&&fuel&&!(fuel&4095)&&
+            (!(fuel&16383)||!ui_lxqt_boot_loading())) {
             if (vm->linux_thread_count>1) (void)elf_thread_schedule(vm);
             if (vm->elf_child_process&&vm->pid>=2&&vm->pid<2+RENDER_SLOTS&&vm==&render_slots[vm->pid-2].task) { renderer_yield=true; return true; }
             if (!vm->elf_child_process&&!elf_schedule_peers(vm))return true;

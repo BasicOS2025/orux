@@ -173,6 +173,7 @@ struct framebuffer gpu_init(struct framebuffer display);
 void ui_init(struct framebuffer fb);
 void ui_lxqt_default(bool enabled);
 void ui_lxqt_boot_tick(void);
+bool ui_lxqt_boot_loading(void);
 bool guest_monotonic_ms(uint64_t *);
 void ui_draw(void);
 void ui_show(enum app app);

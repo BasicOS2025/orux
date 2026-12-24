@@ -611,6 +611,7 @@ void ui_lxqt_default(bool enabled){
     }
     lxqt_default_mode=enabled;dirty=true;
 }
+bool ui_lxqt_boot_loading(void){return lxqt_default_mode&&!lxqt_boot_ready_reported;}
 static char guest_title[96]="Guest application";
 void ui_guest_title(const char *title){const char *next=title&&*title?title:tr("Uygulama","Application");if(!eq(guest_title,next)){strcopy(guest_title,next,sizeof(guest_title));dirty=true;}}
 void ui_guest_wayland_hide(void){guest_visible=guest_window_grab=false;dirty=true;ui_draw();}

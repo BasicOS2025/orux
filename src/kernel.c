@@ -546,6 +546,19 @@ static void input_poll(void) {
     if (ps2_keyboard) scan_code(&ps2_scan,key);
 }
 bool guest_cancel_requested(void) {
+#ifdef __x86_64__
+    /* Boot has no interactive application yet. Limit expensive emulated
+     * port I/O to once per two milliseconds while preserving input and
+     * serial recovery; restore the normal poll cadence after real LXQt. */
+    static uint64_t next_boot_poll;
+    if(ui_lxqt_boot_loading()){
+        uint64_t now;
+        if(guest_monotonic_ms(&now)){
+            if(next_boot_poll&&now<next_boot_poll)return false;
+            next_boot_poll=now+2;
+        }
+    }else next_boot_poll=0;
+#endif
     uint8_t status=inb(COM1+5);
     if (status!=0xff&&(status&1)&&inb(COM1)==3) return true;
     reading_console=true;
