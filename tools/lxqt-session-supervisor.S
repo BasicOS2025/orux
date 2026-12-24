@@ -58,6 +58,7 @@ nopid: .asciz "--nopidfile"
 print_address: .asciz "--print-address"
 path: .asciz "PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 home: .asciz "HOME=/tmp"
+shell: .asciz "SHELL=/bin/sh"
 lang: .asciz "LANG=C.UTF-8"
 wayland: .asciz "WAYLAND_DISPLAY=/tmp/orux-wayland-0"
 qpa: .asciz "QT_QPA_PLATFORM=wayland"
@@ -81,6 +82,6 @@ fontdir: .asciz "QT_QPA_FONTDIR=/usr/share/fonts"
 .balign 8
 bus_argv: .quad dbus,session_flag,nofork,address_arg,nopid,print_address,0
 session_argv: .quad lxqt,0
-envp: .quad path,home,lang,wayland,qpa,plugins,platform,session_type,desktop,config,data,runtime,bus_address,theme,menu_prefix,cursor_theme,cursor_size,cursor_path,fontfile,fontpath,fontdir,0
+envp: .quad path,home,shell,lang,wayland,qpa,plugins,platform,session_type,desktop,config,data,runtime,bus_address,theme,menu_prefix,cursor_theme,cursor_size,cursor_path,fontfile,fontpath,fontdir,0
 delay: .quad 1,0
 status: .long 0

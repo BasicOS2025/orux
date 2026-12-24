@@ -14,6 +14,37 @@ import sys
 import tempfile
 from pathlib import Path
 
+def stage_lxqt_shell(source, target, resolve_guest, safe_copy):
+    """Stage the real default shell from trusted extracted busybox-static.
+    Preserve a real ELF shell already installed in the guest. Do not source
+    anything from the host's /bin or use a fake shell stub.
+    """
+    def x86_64_elf(path):
+        if not path.is_file() or path.is_symlink():
+            return False
+        with path.open("rb") as f:
+            h=f.read(20)
+        return len(h)==20 and h[:6]==b"\x7fELF\x02\x01" and h[18:20]==b"\x3e\x00" and h[16:18] in (b"\x02\x00",b"\x03\x00")
+    shell=target/"bin/sh"
+    if shell.exists() or shell.is_symlink():
+        if not shell.parent.resolve().is_relative_to(target) or not x86_64_elf(shell):
+            raise ValueError("Existing guest /bin/sh is not a safe x86_64 ELF.")
+        return
+    for relative in ("usr/bin/busybox","bin/busybox"):
+        candidate=source/relative
+        if candidate.is_file():
+            binary=resolve_guest(candidate)
+            if not x86_64_elf(binary):
+                continue
+            headers=subprocess.check_output(["readelf","-l",str(binary)],text=True)
+            if any(line.split()[:1]==["INTERP"] for line in headers.splitlines()):
+                continue
+            safe_copy(binary,Path("usr/bin/busybox"))
+            safe_copy(binary,Path("bin/sh"))
+            print("BASICOS_SHELL: trusted extracted BusyBox static ELF staged")
+            return
+    raise SystemExit("LXQt requires trusted Debian busybox-static extracted into deps_root (or an existing real guest /bin/sh).")
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("deps_root", type=Path, help="Directory containing extracted Debian dependency packages")
@@ -67,6 +98,7 @@ def main():
         if p.is_file() and (p.name in ("chrome", "chrome_crashpad_handler", "chrome-sandbox") or p.name.startswith("lib") and ".so" in p.name):
             queue.extend(needed(p))
     if a.lxqt:
+        stage_lxqt_shell(source,target,resolve_guest,safe_copy)
         for name in ("lxqt-session","lxqt-panel","lxqt-config","lxqt-runner","lxqt-notificationd",
                      "lxqt-globalkeysd","lxqt-policykit-agent","lxqt-leave","pcmanfm-qt","qterminal",
                      "dbus-daemon","dbus-send","dbus-update-activation-environment"):

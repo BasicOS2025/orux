@@ -213,7 +213,7 @@ struct vm {
     unsigned null_stdio,elf_closed_stdio,elf_stdio_cloexec, linux_thread_serial;
     unsigned elf_stdio_pty[3];
     unsigned linux_thread_count, linux_current_thread;
-    bool elf_child_process,elf_chrome_zygote;
+    bool elf_child_process,elf_chrome_zygote,elf_execed_since_fork;
     uint64_t process_retired,elf_start_ticks;
     /* Bounded I/O response credits; never alter wall-clock time. */
     unsigned net_io_credit,net_thread_credit,net_preferred_tid;
@@ -1451,7 +1451,6 @@ static uint64_t elf_map_private_tmp(struct vm *vm,const struct elf_tmp_file *fil
     return start;
 }
 static unsigned elf_fd_socket(const struct vm *vm,uint64_t fd){
-    fd=(uint32_t)fd;
     return fd<3?vm->elf_stdio_pty[fd]:
         fd<ELF_FD_LIMIT&&vm->linux_files[fd-3].open?vm->linux_files[fd-3].socket:0;
 }
@@ -3838,6 +3837,7 @@ static __attribute__((unused)) unsigned elf_pty_ready(struct elf_socket *s){
     return events;
 }
 static const struct vm *elf_find_proc(const struct vm *,unsigned,bool *);
+static unsigned elf_group_resolve(const struct vm *,unsigned,unsigned);
 static int elf_pty_ioctl(struct vm *vm,struct elf_socket *s,unsigned req,uint64_t arg){
     struct elf_pty *p=&elf_ptys[s->pty-1];bool master=elf_pty_master(s,p);
     unsigned size=0;bool set=false;uint8_t *field=NULL;
@@ -3873,11 +3873,9 @@ static int elf_pty_ioctl(struct vm *vm,struct elf_socket *s,unsigned req,uint64_
         if(master||elf_pty_controlling(vm)!=s->pty)return -25;
         const uint8_t *in=read_memory(vm,arg,4);if(!in)return -14;
         unsigned id=le32(in);if(!id||id>INT32_MAX)return -22;
-        bool zombie=false;const struct vm *target=elf_find_proc(vm,id,&zombie);
-        if(!target||zombie)return -3;
-        if(target->elf_session_id!=p->session_id||target->elf_process_group!=target->pid||
-           target->pid_namespace!=p->session_pidns)return -1;
-        p->foreground_group=target->elf_process_group;return 0;
+        unsigned group=elf_group_resolve(vm,id,p->session_id);
+        if(!group)return -1;
+        p->foreground_group=group;return 0;
     }
     case 0x541b: { /* FIONREAD */
         uint8_t *out=memory(vm,arg,4);if(!out)return -14;put_u32(out,s->length);return 0;
@@ -6348,7 +6346,7 @@ static bool interpret(struct vm *vm) {
 static struct render_slot {
     struct vm task;
     uint64_t stack;
-    unsigned pid,status,parent_pid,pid_for_parent;
+    unsigned pid,status,parent_pid,pid_for_parent,wait_group;
     uint64_t generation;
     bool active;
     uint8_t *arena_storage;
@@ -6401,6 +6399,49 @@ static const struct vm *elf_find_proc(const struct vm *viewer,unsigned pid,bool 
         }
     }
     return NULL;
+}
+/* Process group identifiers are actual live guest group identities. Resolve
+   only groups in the caller's PID namespace and specified session; retaining
+   a group after its leader reaps is valid while another member is alive. */
+static unsigned elf_group_resolve(const struct vm *viewer,unsigned id,unsigned session){
+    if(!id)return 0;
+    bool zombie=false;
+    const struct vm *leader=elf_find_proc(viewer,id,&zombie);
+    if(leader&&leader->pid_namespace==viewer->pid_namespace&&leader->elf_session_id==session&&
+       leader->elf_process_group==leader->pid)return leader->pid;
+    if(viewer->elf_session_id==session&&viewer->elf_process_group==id)return id;
+    if(elf_process_root&&elf_process_root->pid_namespace==viewer->pid_namespace&&
+       elf_process_root->elf_session_id==session&&elf_process_root->elf_process_group==id)return id;
+    for(unsigned i=0;i<RENDER_SLOTS;i++){
+        const struct render_slot *slot=&render_slots[i];
+        const struct vm *member=&slot->task;
+        if(slot->pid&&slot->active&&member->pid_namespace==viewer->pid_namespace&&
+           member->elf_session_id==session&&member->elf_process_group==id)return id;
+    }
+    return 0;
+}
+static __attribute__((unused)) int elf_setpgid(struct vm *vm,uint64_t raw_pid,uint64_t raw_group){
+    int32_t pid=(int32_t)raw_pid,pgid=(int32_t)raw_group;
+    if(pid<0||pgid<0)return -22;
+    struct vm *target=vm;
+    if(pid&&pid!=(int32_t)guest_pid(vm)){
+        bool zombie=false;
+        const struct vm *found=elf_find_proc(vm,(unsigned)pid,&zombie);
+        if(!found||zombie||found->parent_pid!=vm->pid||found->pid_namespace!=vm->pid_namespace)return -3;
+        if(found->elf_execed_since_fork)return -13;
+        target=(struct vm *)found; /* validated live direct child */
+    }
+    if(target->elf_session_id!=vm->elf_session_id||target->elf_session_id==target->pid)return -1;
+    unsigned group;
+    if(!pgid||pgid==(int32_t)guest_pid(target))group=target->pid;
+    else group=elf_group_resolve(vm,(unsigned)pgid,vm->elf_session_id);
+    if(!group)return -1;
+    target->elf_process_group=group;
+    if(target->pid>=2&&target->pid<2+RENDER_SLOTS){
+        struct render_slot *slot=&render_slots[target->pid-2];
+        if(slot->pid==target->pid&& &slot->task==target)slot->wait_group=group;
+    }
+    return 0;
 }
 #ifdef __x86_64__
 static bool elf_sched_target(const struct vm *vm,uint64_t id,bool own){
@@ -7402,7 +7443,7 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
     strcopy(task->elf_cwd,guest_cwd_const(forked),sizeof(task->elf_cwd));
     task->elf_fs_sealed=guest_fs_sealed(forked);
     task->linux_thread_serial=task->pid-1;
-    task->elf_child_process=true;task->elf_chrome_zygote=chrome_zygote;
+    task->elf_child_process=true;task->elf_chrome_zygote=chrome_zygote;task->elf_execed_since_fork=true;
     task->userns=forked->userns;
     strcopy(slot->exec_path,exec_target,sizeof(slot->exec_path));
     task->elf_path=slot->exec_path;
@@ -7483,7 +7524,7 @@ static void elf_reap_orphan_slot(struct render_slot *slot){
     print("ELF orphan reaped pid ");number(slot->pid);print("\n");
     arena_retire(slot->arena_storage,slot->arena_bytes);
     slot->arena_storage=NULL;slot->arena_bytes=0;
-    slot->pid=slot->parent_pid=slot->pid_for_parent=0;
+    slot->pid=slot->parent_pid=slot->pid_for_parent=slot->wait_group=0;
 }
 static void elf_adopt_orphans(unsigned parent){
     for(unsigned i=0;i<RENDER_SLOTS;i++){
@@ -7695,6 +7736,8 @@ static bool elf_schedule_peers(struct vm *root){
 static bool elf_pid_slot_available(unsigned index){
     if(index>=RENDER_SLOTS||render_slots[index].pid)return false;
     unsigned pid=index+2;
+    for(unsigned i=0;i<ELF_PTYS;i++)if(elf_ptys[i].used&&
+       (elf_ptys[i].session_id==pid||elf_ptys[i].foreground_group==pid))return false;
     if(elf_process_root&&(elf_process_root->elf_process_group==pid||
        elf_process_root->elf_session_id==pid))return false;
     for(unsigned i=0;i<RENDER_SLOTS;i++){
@@ -7704,7 +7747,7 @@ static bool elf_pid_slot_available(unsigned index){
     return true;
 }
 static void elf_child_identity(struct vm *child,const struct vm *parent,unsigned pid,bool newpid){
-    child->pid=pid;render_slots[pid-2].generation=++elf_process_generation;
+    child->pid=pid;child->elf_execed_since_fork=false;render_slots[pid-2].generation=++elf_process_generation;
     child->net_io_credit=child->net_thread_credit=child->net_preferred_tid=0;
     child->elf_start_ticks=elf_proc_start_ticks();child->parent_pid=parent->pid;child->parent_visible_pid=guest_pid(parent);
     if(newpid){
@@ -7976,7 +8019,7 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
         if(f->socket)++elf_sockets[f->socket-1].references;
         if(f->temporary)++elf_tmp_files[f->temp_slot-1].refs;
     }
-    slot->pid=child->pid;slot->parent_pid=parent->pid;slot->pid_for_parent=child->pid;
+    slot->pid=child->pid;slot->parent_pid=parent->pid;slot->pid_for_parent=child->pid;slot->wait_group=child->elf_process_group;
     slot->stack=child->cpu.r[SP];slot->status=0;slot->active=true;
     return (int)slot->pid_for_parent;
 }
@@ -8027,7 +8070,7 @@ static int elf_shared_vfork(struct vm *parent,uint64_t flags,uint64_t stack,uint
     for(unsigned i=0;i<ELF_FD_SLOTS;i++)drop_file(&child.linux_files[i]);
     elf_pty_stdio_drop(&child);
     if(did_exec&&!slot->active)return -12;
-    slot->pid=child.pid;slot->parent_pid=parent->pid;slot->pid_for_parent=child.pid;
+    slot->pid=child.pid;slot->parent_pid=parent->pid;slot->pid_for_parent=child.pid;slot->wait_group=child.elf_process_group;
     slot->status=exited?(child.cpu.exit_code&255u)<<8:4;
     return (int)slot->pid_for_parent;
 }
@@ -8291,7 +8334,7 @@ static int elf_fork(struct vm *parent,uint64_t flags,uint64_t child_tid_address,
         if (child.linux_files[i].open&&child.linux_files[i].socket)
             elf_socket_close(child.linux_files[i].socket);
     elf_pty_stdio_drop(&child);
-    slot->pid=child.pid;slot->parent_pid=parent->pid;slot->pid_for_parent=child.pid;
+    slot->pid=child.pid;slot->parent_pid=parent->pid;slot->pid_for_parent=child.pid;slot->wait_group=child.elf_process_group;
     /* The synchronous pre-exec image has been abandoned. A failed
        replacement must never report exit 0 to its waiting parent. */
     slot->status=did_exec&&!slot->active?(127u<<8):exited?(child.cpu.exit_code&255u)<<8:4;
@@ -11005,21 +11048,27 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             if(!(options&UINT64_C(0x01000000))){
                                 arena_retire(found->arena_storage,found->arena_bytes);
                                 found->arena_storage=NULL;found->arena_bytes=0;
-                                found->pid=0;found->parent_pid=0;found->pid_for_parent=0;
+                                found->pid=0;found->parent_pid=0;found->pid_for_parent=0;found->wait_group=0;
                                 arena_reclaim_root_tail(NULL);
                             }
                             r[AX]=0;
                         }
                     }
                 } else if (r[AX]==61&&vm->elf_space) {
-                    int64_t pid=(int64_t)r[DI];
+                    /* wait4's pid_t is signed 32-bit even on x86_64.
+                       WUNTRACED/WCONTINUED also request exits; this runtime
+                       currently has no stopped/continued state to report. */
+                    int32_t pid=(int32_t)r[DI];
                     uint8_t *result=r[SI]?memory(vm,r[SI],4):NULL;
-                    if (r[DX]&~UINT64_C(1)||r[10]) r[AX]=(uint64_t)(int64_t)-38;
+                    unsigned group=pid==0?vm->elf_process_group:pid<-1?(unsigned)-(int64_t)pid:0;
+                    if (r[DX]&~UINT64_C(11)||r[10]) r[AX]=(uint64_t)(int64_t)-38;
                     else {
                         struct render_slot *found=NULL;
                         for (unsigned k=0;k<RENDER_SLOTS;k++) {
                             struct render_slot *slot=&render_slots[k];
-                            if (slot->pid&&slot->parent_pid==vm->pid&&(pid==-1||pid==slot->pid_for_parent)) {
+                            if (slot->pid&&slot->parent_pid==vm->pid&&
+                                (pid==-1||(pid>0&&(unsigned)pid==slot->pid_for_parent)||
+                                 (pid<=0&&pid!=-1&&group==slot->wait_group))) {
                                 found=slot;
                                 if (!slot->active) break;
                             }
@@ -11043,7 +11092,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             r[AX]=found->pid_for_parent;
                             arena_retire(found->arena_storage,found->arena_bytes);
                             found->arena_storage=NULL;found->arena_bytes=0;
-                            found->pid=0;found->parent_pid=0;
+                            found->pid=0;found->parent_pid=0;found->pid_for_parent=0;found->wait_group=0;
                             arena_reclaim_root_tail(NULL);
                         }
                     }
@@ -12715,10 +12764,14 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         else {uint32_t action=le32(query);r[AX]=(action==ORUX_SC_ALLOW||action==ORUX_SC_ERRNO||
                             action==ORUX_SC_KILL_PROCESS||action==ORUX_SC_LOG)?0:(uint64_t)(int64_t)-95;}
                     }else r[AX]=(uint64_t)(int64_t)-22;
+                } else if(r[AX]==109){
+                    r[AX]=(uint64_t)(int64_t)elf_setpgid(vm,r[DI],r[SI]);
                 } else if (r[AX]==112) {
                     if(vm->elf_process_group==vm->pid)r[AX]=(uint64_t)(int64_t)-1;
                     else {
                         vm->elf_session_id=vm->pid;vm->elf_process_group=vm->pid;
+                        if(vm->pid>=2&&vm->pid<2+RENDER_SLOTS&&render_slots[vm->pid-2].pid==vm->pid&&
+                           vm==&render_slots[vm->pid-2].task)render_slots[vm->pid-2].wait_group=vm->pid;
                         r[AX]=guest_pid(vm);
                     }
                 } else if(r[AX]==111||r[AX]==121||r[AX]==124){
