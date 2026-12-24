@@ -224,7 +224,7 @@ struct inet_endpoint {
     uint16_t read_epoch; /* Incoming packet/FIN readiness generation. */
     uint32_t local_address,received_address;
     uint16_t received_port;
-    bool udp,eof,reset,datagram_ready;
+    bool udp,eof,reset,datagram_ready,receive_errors;
 };
 int inet_bind(struct inet_endpoint *,const uint8_t *);
 int inet_connect(struct inet_endpoint *,const uint8_t *);

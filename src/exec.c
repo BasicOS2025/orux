@@ -3390,7 +3390,8 @@ static int inet_call(struct vm *vm,struct inet_endpoint *e,uint64_t *r) {
                 else if (r[DX]==7||r[DX]==8) value=65536;
                 else if (r[DX]==2||r[DX]==6||r[DX]==9||r[DX]==15) value=1;
                 else return -92;
-            } else if (r[SI]==0&&(r[DX]==1||r[DX]==2||r[DX]==3||r[DX]==4||
+            } else if(r[SI]==0&&r[DX]==11&&e->udp) value=e->receive_errors; /* IP_RECVERR */
+            else if (r[SI]==0&&(r[DX]==1||r[DX]==2||r[DX]==3||r[DX]==4||
                 r[DX]==5||r[DX]==8||r[DX]==9||r[DX]==10||r[DX]==12||r[DX]==15||r[DX]==16)) {
                 value=0;
             } else return -92;
@@ -3406,6 +3407,13 @@ static int inet_call(struct vm *vm,struct inet_endpoint *e,uint64_t *r) {
         return 0;
     }
     if (op==54) {
+        if(r[SI]==0&&r[DX]==11&&e->udp){ /* IP_RECVERR option state */
+            if(r[8]<4)return -22;
+            const uint8_t *value=read_memory(vm,r[10],4);
+            if(!value)return -14;
+            e->receive_errors=le32(value)!=0;
+            return 0;
+        }
         if (!r[8]||!read_memory(vm,r[10],r[8]>16?16:r[8])) return -14;
         if (r[SI]==6&&r[DX]==1&&!e->udp) return 0; /* no Nagle buffering */
         if (r[SI]==1&&(r[DX]==2||r[DX]==3||r[DX]==4||r[DX]==5||r[DX]==6||
@@ -3445,6 +3453,10 @@ static int inet_call(struct vm *vm,struct inet_endpoint *e,uint64_t *r) {
         if(sent>0&&!e->udp)elf_net_progress(vm,false);
         return sent;
     }
+    /* The IPv4 backend currently has no ICMP error delivery. Keep the
+       error queue distinct from the normal datagram queue: never return
+       ordinary payload as an extended error. */
+    if(flags&0x2000u)return -11; /* MSG_ERRQUEUE */
     if (size>sizeof(e->buf)) size=sizeof(e->buf);
     uint8_t *p=memory(vm,addr,size);
     if (!p) return -14;
