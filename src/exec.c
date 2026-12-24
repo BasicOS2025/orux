@@ -8375,7 +8375,8 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     uint64_t address;
                     if (!operand_address(vm,modrm,rep_rex,&address)) break;
                     if (fs_override) address+=vm->linux_fs_base;
-                    const uint8_t *source=read_memory(vm,address,8);
+                    struct guest_memory_operand fragmented;
+                    const uint8_t *source=guest_operand_begin(vm,address,8,false,&fragmented);
                     if (!source) break;
                     value=read_pointer(source,8);
                 }
@@ -13211,7 +13212,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
             if (op==0x39||op==0x3b) {
                 uint64_t left=op==0x39?value_rm:r[reg],right=op==0x39?r[reg]:value_rm;
                 if (width==4) { left=(uint32_t)left; right=(uint32_t)right; }
-                if (vm->elf_dynamic&&op==0x3b&&width==8&&vm->linux_fs_base<=UINT64_MAX-0x28) {
+                if (vm->elf_dynamic&&op==0x3b&&width==8&&fs_override&&arg<0xc0&&vm->linux_fs_base<=UINT64_MAX-0x28) {
                     const uint8_t *guard=read_memory(vm,vm->linux_fs_base+0x28,8);
                     if (guard) {
                         uint64_t canary=read_pointer(guard,8);
