@@ -408,7 +408,7 @@ enum { STATIC_MEMFD_SLOTS=4, STATIC_MEMFD_BYTES=64*1024 };
 static uint8_t static_memfd[STATIC_MEMFD_SLOTS][STATIC_MEMFD_BYTES];
 static unsigned static_memfd_count;
 #ifdef __x86_64__
-enum { RENDER_SLOTS=20 };
+enum { RENDER_SLOTS=24 };
 #else
 enum { RENDER_SLOTS=8 };
 #endif
@@ -6012,10 +6012,11 @@ static bool arena_vm_pinned(const struct retired_arena_range *range,const struct
     }
     return false;
 }
-static bool arena_range_pinned(const struct retired_arena_range *range,const struct vm *extra){
+static bool arena_range_pinned_except(const struct retired_arena_range *range,const struct vm *extra,
+                                     const struct render_slot *replacing){
     if(arena_vm_pinned(range,elf_process_root)||arena_vm_pinned(range,extra))return true;
     for(unsigned i=0;i<RENDER_SLOTS;i++)
-        if(render_slots[i].active&&arena_vm_pinned(range,&render_slots[i].task))return true;
+        if(&render_slots[i]!=replacing&&render_slots[i].active&&arena_vm_pinned(range,&render_slots[i].task))return true;
     for(unsigned i=0;i<ELF_TMP_FILES;i++){
         const struct elf_tmp_file *f=&elf_tmp_files[i];
         if((f->used||f->mapped)&&arena_overlap(range,f->data,f->capacity))return true;
@@ -6032,6 +6033,9 @@ static bool arena_range_pinned(const struct retired_arena_range *range,const str
             if(w->objects[j].id&&arena_overlap(range,w->objects[j].pixels,w->objects[j].capacity))return true;
     }
     return false;
+}
+static bool arena_range_pinned(const struct retired_arena_range *range,const struct vm *extra){
+    return arena_range_pinned_except(range,extra,NULL);
 }
 static void arena_retire(uint8_t *base,size_t bytes){
     if(!base||!bytes)return;
@@ -6445,12 +6449,12 @@ static bool small_static_exec(const struct exfat_node *node){
     }
     return true;
 }
-/* The process-tree root is sometimes the small static session supervisor,
-   not the browser. Keep a conservative 128 MiB for a tiny static root that
-   uses at most 16 MiB of low memory; real dynamic/large roots retain 384. */
+/* The process-tree root is sometimes a tiny static session supervisor,
+   not the browser. Keep 64 MiB for a static root with <=16 MiB committed;
+   the dynamic/large root still retains its conservative 384 MiB cushion. */
 static size_t elf_root_reserve(const struct vm *root){
     if(root->elf_dynamic&&!root->elf_interp_base&&root->elf_map_next>=root->base&&
-       root->elf_map_next-root->base<=(16u<<20))return 128u<<20;
+       root->elf_map_next-root->base<=(16u<<20))return 64u<<20;
     return 384u<<20;
 }
 /* Grow only scheduled address spaces, from actual unassigned or
@@ -6479,7 +6483,8 @@ static uint8_t *elf_spill_allocate(struct vm *vm,size_t bytes){
             high_remaining-=count;physical=high_arena+high_remaining;
         }else{
             size_t room=(size_t)(root->elf_map_limit-root->elf_map_next);
-            const size_t reserve=128u<<20;
+            size_t reserve=elf_root_reserve(root);
+            if(reserve>(128u<<20))reserve=128u<<20;
             if(room>reserve&&count<=room-reserve){
                 root->elf_map_limit-=count;
                 physical=root->elf_space->storage+(root->elf_map_limit-root->base);
@@ -6509,7 +6514,16 @@ static void elf_spill_trim(struct vm *vm){
         *e=space->spill[--space->spill_count];
     }
 }
-static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_slot *slot) {
+/* The optional old reservation is considered only on memory pressure,
+   for a verified same-image COW re-exec. Once consumed, no rollback into
+   overwritten memory is possible: an unexpected loader failure terminates
+   the process, like an exec failure past its point of no return. */
+static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_slot *slot,
+                            uint8_t *old_physical,size_t old_bytes,bool *consumed) {
+    if(consumed)*consumed=false;
+#ifndef __x86_64__
+    (void)old_bytes;
+#endif
     struct vm *task=&slot->task;
     struct elf_address_space *space=&render_spaces[slot-render_slots];
     size_t room=parent->elf_map_limit-parent->elf_map_next;
@@ -6523,7 +6537,9 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
        Give it 64 MiB, not the generic Qt service's 144 MiB arena.
        It remains a genuine, independent process with normal crash IPC. */
     bool compact_helper=!exec_same_image&&!large_target&&exec_target_node.length<=(4u<<20)&&
-        eq(exec_target,"/opt/google/chrome/chrome_crashpad_handler");
+        (eq(exec_target,"/opt/google/chrome/chrome_crashpad_handler")||
+         eq(exec_target,"/usr/bin/dbus-daemon")||
+         eq(exec_target,"/usr/bin/dbus-update-activation-environment"));
     /* An exec of the same verified on-disk child executable can reuse the
        already loaded immutable prefix even when the root is LXQt. Never
        infer image identity from the path alone. */
@@ -6576,7 +6592,7 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
     /* A browser currently reaches about 1.25 GiB of low image plus backing.
        With a tiny root, prefer a physically available 1.28 GiB high arena
        instead of starving its children in the root's large contiguous pool. */
-    size_t high_floor=reserve==(128u<<20)?(1280u<<20):(1344u<<20);
+    size_t high_floor=reserve<=(128u<<20)?(1280u<<20):(1344u<<20);
     if(large_fresh&&retired<0&&room>reserve&&room-reserve>=minimum&&
        room-reserve>high_slice&&high_slice<high_floor)upper=false;
     if(upper){
@@ -6590,10 +6606,34 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
         }else capacity=high_slice;
     }
     else {
-        if(room<=reserve){print("ELF exec blocked root reserve MiB ");number(reserve>>20);print(" room MiB ");number(room>>20);print(" minimum MiB ");number(minimum>>20);print("\n");return false;}
-        if(large_target||(!same_layout&&capacity>target_physical))capacity=target_physical;
-        if(capacity>room-reserve)capacity=(room-reserve)&~(size_t)4095;
+        if(room<=reserve)capacity=0;
+        else{
+            if(large_target||(!same_layout&&capacity>target_physical))capacity=target_physical;
+            if(capacity>room-reserve)capacity=(room-reserve)&~(size_t)4095;
+        }
     }
+    bool reuse=false;
+#ifdef __x86_64__
+    if(capacity<minimum&&consumed&&old_physical&&old_bytes>=minimum&&same_node&&shared&&
+       old_bytes<=ELF_SHARE_BYTES-shared&&forked->elf_space&&
+       nested_cow[slot-render_slots].active&&nested_cow[slot-render_slots].suspended){
+        struct retired_arena_range old_range={old_physical,old_bytes};
+        struct elf_address_space *old_space=forked->elf_space;
+        uint8_t *prefix=old_space->shared_prefix;
+        bool pinned=!prefix||old_space->frozen_prefix<shared||
+            arena_overlap(&old_range,prefix,shared)||arena_range_pinned_except(&old_range,NULL,slot);
+        /* Replacing this address space may discard its old heap, but
+           inherited descriptors must never lose their live backing. */
+        for(unsigned i=0;i<ELF_FD_SLOTS&&!pinned;i++){
+            const struct elf_file *f=&forked->linux_files[i];
+            if(f->open&&arena_overlap(&old_range,f->mem_data,(size_t)f->mem_size))pinned=true;
+        }
+        if(!pinned){
+            reuse=true;capacity=old_bytes;upper=false;retired=-1;
+            print("ELF exec reusing COW reservation MiB ");number(capacity>>20);print("\n");
+        }else print("ELF exec old reservation pinned; preserving rollback\n");
+    }
+#endif
     if(capacity<minimum){print("ELF exec insufficient capacity MiB ");number(capacity>>20);print(" minimum MiB ");number(minimum>>20);print("\n");return false;}
     if(large_fresh){print("ELF large application exec target MiB ");number(target_physical>>20);print("\n");}
     print("ELF child ");number(forked->pid);print(" capacity MiB ");number((capacity+shared)>>20);
@@ -6605,7 +6645,9 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
     size_t previous_high=high_remaining;
     uint8_t *saved_extra=extra_arena,*saved_arena=arena;
     size_t saved_capacity=extra_capacity,saved_size=arena_size,saved_max=arena_capacity;
-    if(upper){
+    if(reuse){
+        extra_arena=old_physical;slot->arena_storage=old_physical;slot->arena_bytes=capacity;
+    }else if(upper){
         if(retired>=0)extra_arena=arena_take_retired_prefix(retired,capacity);
         else{high_remaining-=capacity;extra_arena=high_arena+high_remaining;}
         slot->arena_storage=extra_arena;slot->arena_bytes=capacity;
@@ -6632,6 +6674,13 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
         if(pages&7)source_space->write_blocked[pages>>3]|=(uint8_t)((1u<<(pages&7))-1);
         elf_load_shared=shared;elf_load_prefix=prefix;elf_load_private=physical;
         extra_arena=view;extra_capacity=capacity+shared;
+    }
+    if(reuse){
+        /* All validation, physical-reference checks and the new immutable
+           mapping succeeded. Do not resume the old image after this point. */
+        *consumed=true;
+        nested_cow_clear((unsigned)(slot-render_slots));
+        memset(old_physical,0,old_bytes);
     }
 #endif
     memset(task,0,sizeof(*task));
@@ -6777,12 +6826,24 @@ static void renderer_step(struct render_slot *slot) {
 #endif
         if(old_shared)elf_share_unmap(index);
         scheduled_exec_slot=NULL;exec_pending=false;
-        bool loaded=launch_renderer(elf_process_root,&previous_task,slot);
+        bool consumed=false;
+        bool loaded=launch_renderer(elf_process_root,&previous_task,slot,old_arena,old_bytes,&consumed);
         if(loaded){
             nested_cow_clear(index);
             for(unsigned i=0;i<ELF_FD_SLOTS;i++)drop_file(&previous_task.linux_files[i]);
             elf_spill_retire(&previous_space);
+            if(!consumed)arena_retire(old_arena,old_bytes);
+            arena_reclaim_root_tail(NULL);
+        }else if(consumed){
+            /* The old reservation was genuinely replaced and zeroed.
+               Preserve PID/wait state, never execute obsolete pointers. */
+            print("ELF exec failed after replacement; terminating child\n");
+            nested_cow_clear(index);
+            for(unsigned i=0;i<ELF_FD_SLOTS;i++)drop_file(&previous_task.linux_files[i]);
+            elf_spill_retire(&previous_space);
+            slot->active=false;slot->status=9;slot->arena_storage=NULL;slot->arena_bytes=0;
             arena_retire(old_arena,old_bytes);
+            elf_adopt_orphans(previous_task.pid);elf_reap_orphan_slot(slot);
             arena_reclaim_root_tail(NULL);
         }else{
 #ifdef __x86_64__
@@ -6967,15 +7028,18 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
            pressure forks keep the original full 64 MiB COW allowance. */
         bool compact_snapshot=isolated_child&&old->shared_size&&private_used>=(128u<<20);
         size_t wanted_pool=compact_snapshot?(16u<<20):NESTED_COW_POOL;
-        for(unsigned pass=0;pass<2&&!cow_pool;pass++){
-            size_t growth=pass?(32u<<20):compact_snapshot?(64u<<20):(96u<<20);
+        for(unsigned pass=0;pass<3&&!cow_pool;pass++){
+            /* Third pass is the bounded emergency COW allocation, not
+               permission to share mutable memory without a private copy. */
+            size_t growth=pass==2?(16u<<20):pass?(32u<<20):compact_snapshot?(64u<<20):(96u<<20);
+            size_t pool=pass==2?(16u<<20):wanted_pool;
             size_t mapped=(high+growth+4095u)&~(size_t)4095;
-            size_t target=mapped+wanted_pool;
+            size_t target=mapped+pool;
             int small=arena_find_retired(target,parent);
-            size_t low_reserve=96u<<20;
+            size_t low_reserve=reserve<(96u<<20)?reserve:(96u<<20);
             if(mapped<=ELF_SHARE_BYTES-used&&(small>=0||(high_arena&&target<=high_remaining)||
                                              (room>low_reserve&&target<=room-low_reserve))){
-                cow_pool=wanted_pool;shared=used;private_used=0;
+                cow_pool=pool;shared=used;private_used=0;
                 need=minimum=preferred=target;retired=small;reserve=low_reserve;isolated_child=false;
                 print("ELF nested COW borrowed MiB ");number(used>>20);
                 print(" private pool MiB ");number(target>>20);print("\n");
@@ -7150,7 +7214,7 @@ static int elf_shared_vfork(struct vm *parent,uint64_t flags,uint64_t stack,uint
     /* Reserve fresh physical storage from the root allocator, not the
        spawning process's private arena. Inherited credentials and file
        descriptors still originate from the actual parent/child. */
-    slot->active=did_exec&&launch_renderer(elf_process_root,&child,slot);
+    slot->active=did_exec&&launch_renderer(elf_process_root,&child,slot,NULL,0,NULL);
     exec_pending=false;
     if(!slot->active)tmp_unlock_owner(child.pid,0);
     for(unsigned i=0;i<ELF_FD_SLOTS;i++)drop_file(&child.linux_files[i]);
@@ -7397,7 +7461,7 @@ static int elf_fork(struct vm *parent,uint64_t flags,uint64_t child_tid_address,
            the old address space itself is gone. */
         arena_reclaim_root_tail(&child);
     }
-    slot->active=exec_pending&&launch_renderer(parent,&child,slot);
+    slot->active=exec_pending&&launch_renderer(parent,&child,slot,NULL,0,NULL);
     exec_pending=false;
     if(!slot->active)tmp_unlock_owner(child.pid,0);
     for (unsigned i=0;i<ELF_FD_SLOTS;++i)

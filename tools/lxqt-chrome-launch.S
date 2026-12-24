@@ -81,10 +81,11 @@ shm:.asciz "--disable-dev-shm-usage"
 background:.asciz "--disable-background-networking"
 update:.asciz "--disable-component-update"
 first:.asciz "--no-first-run"
+noapps:.asciz "--disable-default-apps"
 limit:.asciz "--renderer-process-limit=1"
 site:.asciz "--site-per-process"
 /* Speculative spare renderer is optional, not site isolation. */
-spare:.asciz "--disable-features=SpareRendererForSitePerProcess"
+spare:.asciz "--disable-features=SpareRendererForSitePerProcess,OptimizationHints,MediaRouter,OptimizationGuideOnDeviceModel,WebUIOmniboxFullPopup"
 quic:.asciz "--disable-quic"
 http2:.asciz "--disable-http2"
 timeout:.asciz "--ipc-connection-timeout=1800"
@@ -103,6 +104,8 @@ config:.asciz "XDG_CONFIG_DIRS=/etc/xdg"
 data:.asciz "XDG_DATA_DIRS=/usr/local/share:/usr/share"
 runtime:.asciz "XDG_RUNTIME_DIR=/tmp/orux-runtime"
 bus:.asciz "DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/basicos-session-bus"
+fontfile:.asciz "FONTCONFIG_FILE=/etc/fonts/fonts.conf"
+fontpath:.asciz "FONTCONFIG_PATH=/etc/fonts"
 error:.ascii "BasicOS LXQt: Chrome exec failed\n"
 error_end:
 .section .data
@@ -113,6 +116,6 @@ lockrec:.short 1,0
 .long 0,0
 status:.long 0
 .balign 8
-argv:.quad chrome,ui,qt,ozone,gpu,shm,background,update,first,limit,site,spare,quic,http2,timeout,logging,url,0
-envp:.quad path,home,lang,wayland,qpa,plugins,platform,session_type,desktop,config,data,runtime,bus,0
+argv:.quad chrome,ui,qt,ozone,gpu,shm,background,update,first,noapps,limit,site,spare,quic,http2,timeout,logging,url,0
+envp:.quad path,home,lang,wayland,qpa,plugins,platform,session_type,desktop,config,data,runtime,bus,fontfile,fontpath,0
 .section .note.GNU-stack,"",@progbits
