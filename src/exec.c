@@ -1198,6 +1198,18 @@ static void elf_tmp_root_transition(void){
     }
 }
 
+/* RAM file identities live beneath real directories. Do not fabricate a
+   file beneath a missing directory: Git relies on ENOENT to mkdir its
+   loose-object fanout before retrying open/rename. */
+static int elf_tmp_parent(const char *path){
+    size_t n=strlen(path);if(!n||n>=ELF_TMP_PATH)return -36;
+    while(n>1&&path[n-1]!='/')--n;
+    if(n>1)--n;
+    char parent[ELF_TMP_PATH];memcpy(parent,path,n);parent[n]=0;
+    struct exfat_node node;
+    if(!disk_system_stat(parent,&node))return -2;
+    return node.directory?0:-20;
+}
 static int elf_tmp_move(const char *path,const char *dest) {
     if (!path) return -14;
     if (strlen(path)<6||memcmp(path,"/tmp/",5)) return -30;
@@ -1206,6 +1218,9 @@ static int elf_tmp_move(const char *path,const char *dest) {
     if (dest) {
         if (strlen(dest)>=ELF_TMP_PATH) return -36;
         if (strlen(dest)<6||memcmp(dest,"/tmp/",5)) return -18;
+        int parent=elf_tmp_parent(dest);if(parent)return parent;
+        struct exfat_node existing;
+        if(disk_system_stat(dest,&existing)&&existing.directory)return -21;
         int old=elf_tmp_find(dest,false);
         if (old==slot) return 0;
         if (old) {
@@ -11719,7 +11734,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                                eq(path,"/etc/hosts")||eq(path,"/etc/nsswitch.conf")||eq(path,"/etc/host.conf")||
                                (strlen(path)==sizeof(watch_limit_path)-1&&!memcmp(path,watch_limit_path,sizeof(watch_limit_path))))) {
                         int temp=elf_tmp_find(path,false);
-                        bool existed=temp!=0;
+                        bool existed=temp!=0;int parent_error=0;
                         if (path[1]!='t'&&(flags&0x243u)) r[AX]=(uint64_t)(int64_t)-30;
                         else if (flags&0x10000u) r[AX]=(uint64_t)(int64_t)-20;
                         else if (existed&&(flags&0xc0u)==0xc0u) r[AX]=(uint64_t)(int64_t)-17;
@@ -11728,6 +11743,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             !elf_tmp_permits(vm,&elf_tmp_files[temp-1],(flags&3)==0?4:(flags&3)==1?2:6))
                             r[AX]=(uint64_t)(int64_t)-13;
                         else if (!existed&&!(flags&0x40u)) r[AX]=(uint64_t)(int64_t)-2;
+                        else if(!existed&&(parent_error=elf_tmp_parent(path)))r[AX]=(uint64_t)(int64_t)parent_error;
                         else if (!temp&&!(temp=elf_tmp_find(path,true))) r[AX]=(uint64_t)(int64_t)(strlen(path)>=ELF_TMP_PATH?-36:-24);
                         else {
                             unsigned fd=0;
