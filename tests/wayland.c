@@ -65,6 +65,15 @@ int main(void){
     assert(orux_wl_key(&w,30,false,101,emit,0)&&!w.keys[30]);
     assert(orux_wl_pointer(&w,20,30,true,1,102,emit,0)&&w.buttons==1);
     assert(orux_wl_pointer(&w,20,30,true,0,103,emit,0)&&w.buttons==0);
+    /* Chromium client decorations ask for interactive move during
+       first frame. Fixed geometry may ignore it, not kill the connection. */
+    size_t before_move=event_len;
+    uint32_t move[]={20,w.serial},stale_move[]={20,0};
+    uint32_t resize[]={20,w.serial,10},window_menu[]={20,w.serial,25,20};
+    assert(request(8,5,move,2,0,0));assert(request(8,5,stale_move,2,0,0));
+    assert(request(8,6,resize,3,0,0));assert(request(8,4,window_menu,4,0,0));
+    assert(!w.failed&&w.focused==6&&event_len==before_move);
+    puts("WAYLAND_TOPLEVEL_INTERACTIVE_REQUEST_OK");
     bind(4,"wl_output",12);bind(5,"zwlr_layer_shell_v1",13);
     uint32_t panel[]={14};assert(request(3,0,panel,1,0,0));
     uint32_t role[]={15,14,12,2,6,0,0};
@@ -191,4 +200,11 @@ int main(void){
     assert(request(6,1,attach,3,0,0));assert(request(6,6,0,0,0,0)&&w.frame_decoration==ORUX_WL_CSD);
     assert(request(40,0,0,0,0,0));assert(request(8,0,0,0,0,0));
     puts("WAYLAND_XDG_DECORATION_OK");
+    /* Malformed seat objects or invalid resize edges are still errors. */
+    orux_wl_init(&w);orux_wl_seat_enable(&w,32,fd);event_len=0;
+    assert(orux_wl_feed(&w,first,sizeof first,0,0,emit,frame,0));
+    bind(1,"wl_compositor",3);bind(3,"xdg_wm_base",5);bind(6,"wl_seat",20);
+    assert(request(3,0,surface,1,0,0));assert(request(5,2,xdg,2,0,0));assert(request(7,1,top,1,0,0));
+    uint32_t invalid_edge[]={20,1,7};assert(!request(8,6,invalid_edge,3,0,0)&&w.failed);
+    puts("WAYLAND_TOPLEVEL_INVALID_RESIZE_REJECTED");
 }

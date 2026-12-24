@@ -658,6 +658,18 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
             return true;
         }
         if(op==1&&argc==4) return id==0||(find(w,id)&&find(w,id)->type==TOPLEVEL);
+        /* xdg_toplevel.show_window_menu/move/resize are valid v1 requests.
+         * The fixed-size desktop policy may decline interactive geometry
+         * operations (including stale serials) without killing the client.
+         * Validate wire length, the local seat and resize edge enum; never
+         * grant focus or move another client's surface on this path. */
+        if((op==4&&argc==16)||(op==5&&argc==8)||(op==6&&argc==12)){
+            struct orux_wl_object *seat=find(w,id);
+            if(!seat||seat->type!=SEAT)return false;
+            if(op==6){unsigned edge=u32(a+8);
+                if(edge!=0&&edge!=1&&edge!=2&&edge!=4&&edge!=5&&edge!=6&&edge!=8&&edge!=9&&edge!=10)return false;}
+            return true;
+        }
         if((op==7||op==8)&&argc==8) return true;
         if((op==9||op==10||op==12||op==13)&&!argc) return true;
     }
