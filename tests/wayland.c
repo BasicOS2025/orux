@@ -106,7 +106,23 @@ int main(void){
     assert(request(15,5,parent_popup,1,0,0));assert(request(26,6,0,0,0,0));
     uint32_t popup_ack[]={w.serial};assert(request(27,4,popup_ack,1,0,0));
     assert(request(26,1,attach_layer,3,0,0));assert(request(26,6,0,0,0,0)&&popup_frames==1);
+    assert(orux_wl_pointer_surface(&w,26,10,5,true,1,107,emit,0)&&w.pointer_focus==26&&w.buttons==1);
     assert(request(28,0,0,0,0,0)&&popup_drops==1);
+    assert(request(27,0,0,0,0,0));
+    assert(request(26,0,0,0,0,0)&&w.pointer_focus==0&&w.buttons==0);
+    size_t live_enter=event_len;
+    assert(orux_wl_pointer_surface(&w,14,15,2,true,0,108,emit,0)&&w.pointer_focus==14);
+    assert(events[live_enter]==21&&events[live_enter+4]==0&&events[live_enter+12]==14);
+    /* The old popup ID must not be sent in a delayed leave/enter. */
+    live_enter=event_len;
+    assert(!orux_wl_pointer_surface(&w,26,1,1,true,0,109,emit,0));
+    assert(w.pointer_focus==0&&event_len==live_enter+16&&events[live_enter+4]==1&&events[live_enter+12]==14);
+    uint32_t temporary[]={55};assert(request(3,0,temporary,1,0,0));
+    assert(orux_wl_focus(&w,55,emit,0)&&w.focused==55);
+    live_enter=event_len;assert(request(55,0,0,0,0,0)&&w.focused==0);
+    assert(event_len==live_enter+12&&events[live_enter]==1&&events[live_enter+4]==1&&events[live_enter+8]==55);
+    assert(orux_wl_focus(&w,14,emit,0)&&w.focused==14);
+    puts("WAYLAND_SURFACE_DESTROY_FOCUS_OK");
     puts("WAYLAND_LAYER_POPUP_OK");
     /* Repainting an existing toplevel must not steal panel keyboard focus.
        The real XDG close event is delivered to its own toplevel object. */

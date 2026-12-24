@@ -166,6 +166,9 @@ static bool keyboard_enter(struct orux_wl *w,struct orux_wl_object *k,orux_wl_em
     return event(emit,ctx,k->id,1,p,12+n*4)&&keyboard_mods(w,k,emit,ctx);
 }
 bool orux_wl_focus(struct orux_wl *w,uint32_t surface,orux_wl_emit emit,void *ctx){
+    struct orux_wl_object *target=find(w,surface),*previous=find(w,w->focused);
+    if(!target||target->type!=SURFACE)surface=0;
+    if(!previous||previous->type!=SURFACE)w->focused=0;
     if(w->focused==surface)return true;
     uint32_t old=w->focused;w->focused=surface;
     if(old)for(unsigned i=0;i<ORUX_WL_OBJECTS;i++)if(w->objects[i].id&&w->objects[i].type==KEYBOARD){
@@ -297,7 +300,9 @@ static void toplevel_hide(struct orux_wl *w,struct orux_wl_object *s,orux_wl_fra
         if(frame)frame(ctx,NULL,0,0,0,0,0,0,0,false,false);}
 }
 bool orux_wl_pointer_surface(struct orux_wl *w,uint32_t surface,int x,int y,bool inside,unsigned buttons,uint32_t time,orux_wl_emit emit,void *ctx){
-    uint32_t desired=inside?surface:0;
+    struct orux_wl_object *target=find(w,surface),*previous=find(w,w->pointer_focus);
+    if(!previous||previous->type!=SURFACE){w->pointer_focus=0;w->buttons=0;}
+    uint32_t desired=inside&&target&&target->type==SURFACE?surface:0;
     if(w->buttons&&w->pointer_focus)desired=w->pointer_focus; /* implicit grab */
     for(unsigned i=0;i<ORUX_WL_OBJECTS;i++)if(w->objects[i].id&&w->objects[i].type==POINTER){
         uint32_t id=w->objects[i].id;uint8_t p[16];
@@ -428,7 +433,11 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
             if(role&&role->type==SUBSURFACE){subsurface_hide(w,role,frame,ctx);if(!subsurface_release(w,role,emit,ctx))return false;role->attached=0;}
             else toplevel_hide(w,o,frame,ctx);
             subsurface_hide_children(w,o->id,frame,ctx,0);
-            if(w->focused==o->id&&!orux_wl_focus(w,0,emit,ctx))return false;
+            /* The client initiated wl_surface.destroy. Its proxy can already
+               be gone; never queue a keyboard/pointer leave referring to that
+               dead surface after the corresponding delete_id. */
+            if(w->pointer_focus==o->id){w->pointer_focus=0;w->buttons=0;}
+            if(w->focused==o->id)w->focused=0;
             return destroy(o,emit,ctx);
         }
         if(op==1&&argc==12) {struct orux_wl_object *b=find(w,id); if(id&&(!b||b->type!=BUFFER)) return false;o->attached=id;o->pending_attach=true;return true;}

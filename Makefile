@@ -157,6 +157,9 @@ verify-native:
 	build/check/wayland-test
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/ui-scale.c -o build/check/ui-scale-test
 	build/check/ui-scale-test
+	$(CC) -O2 -std=c11 -Wall -Wextra -Werror tests/sector-codec.c -o build/check/sector-codec-test
+	build/check/sector-codec-test
+	$(PYTHON) tests/disk-image-layout.py
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/va-range.c -o build/check/va-range-test
 	build/check/va-range-test
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/x87-env.c -o build/check/x87-env-test

@@ -545,6 +545,18 @@ bool exfat_publish(const struct exfat_node *dir,const char *name,const struct ex
     return exfat_publish_from(NULL,dir,name,node,created);
 }
 bool exfat_mkdir(const struct exfat_node *dir,const char *name,struct exfat_node *created) {
+    /* Native image builds with smaller file clusters retain the former
+       32 KiB directory capacity. External volumes keep their own policy. */
+    if(selected==&system_volume&&volume.stride<64){
+        struct exfat_writer writer={0};
+        uint8_t zero[DISK_SECTOR]={0};
+        for(unsigned i=0;i<64;i++)if(!exfat_append(&writer,zero,sizeof(zero))){exfat_abort(&writer);return false;}
+        struct exfat_node node;
+        if(!exfat_finish(&writer,&node)){exfat_abort(&writer);return false;}
+        node.directory=true;
+        if(exfat_publish(dir,name,&node,created))return true;
+        exfat_release(&node);return false;
+    }
     struct exfat_node node={.cluster=allocate(),.directory=true};
     if (!node.cluster) return false;
     node.length=node.valid=(uint64_t)volume.stride*DISK_SECTOR;

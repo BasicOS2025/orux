@@ -598,13 +598,13 @@ static struct guest_layer_state {
     unsigned px,py,pw,ph;
 } guest_layers[GUEST_LAYERS];
 static unsigned guest_layer_used,layer_grab_client,layer_grab_surface;
-static bool lxqt_default_mode,lxqt_boot_finished,lxqt_boot_drawn;
+static bool lxqt_default_mode,lxqt_boot_finished,lxqt_boot_drawn,lxqt_boot_ready_reported;
 static unsigned lxqt_boot_phase;
 #ifdef __x86_64__
 static uint64_t lxqt_boot_next;
 #endif
 void ui_lxqt_default(bool enabled){
-    if(enabled&&!lxqt_default_mode){lxqt_boot_finished=lxqt_boot_drawn=false;lxqt_boot_phase=0;
+    if(enabled&&!lxqt_default_mode){lxqt_boot_finished=lxqt_boot_drawn=lxqt_boot_ready_reported=false;lxqt_boot_phase=0;
 #ifdef __x86_64__
         lxqt_boot_next=0;
 #endif
@@ -2535,7 +2535,7 @@ static void lxqt_boot_splash(void){
 void ui_draw(void) {
     if (!fb.base) return;
     if(lxqt_default_mode&&!lxqt_boot_finished&&!locked&&!in_installer()){
-        if(guest_panel_visible()||guest_visible){lxqt_boot_finished=true;dirty=true;}
+        if(guest_panel_visible()||guest_visible){lxqt_boot_finished=true;dirty=true;disk_boot_metrics("first-graphical-frame");}
         else{
             dirty=false;
             if(lxqt_boot_drawn)return;
@@ -2554,6 +2554,9 @@ void ui_draw(void) {
     else if (locked) lock_view();
     else {
         bool external_desktop=guest_desktop_visible(),external_panel=guest_panel_visible();
+        if(lxqt_default_mode&&!lxqt_boot_ready_reported&&external_desktop&&external_panel){
+            lxqt_boot_ready_reported=true;disk_boot_metrics("lxqt-desktop-ready");
+        }
         draw_guest_layers(0,1);
         if (current==DESKTOP&&!external_desktop&&!lxqt_default_mode) { widgets(); desktop_files(); }
         if (guest_visible) {

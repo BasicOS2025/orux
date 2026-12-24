@@ -670,8 +670,9 @@ static void elf_wayland_frame(void *context,const uint8_t *pixels,unsigned width
 }
 static int elf_wayland_send_fds(struct elf_socket *socket,const uint8_t *data,size_t size,
                                 const struct orux_wl_fd *fds,unsigned count) {
-    size_t capacity=count?fds[0].size:0;
     if (!socket->wayland||size>ORUX_WL_WIRE) return -90;
+#ifdef ORUX_TRACE_ELF
+    size_t capacity=count?fds[0].size:0;
     struct orux_wl *trace=&wayland_connections[socket->wayland-1].state;
     if(!trace->length){
         unsigned *count=&wayland_connections[socket->wayland-1].trace_count;
@@ -689,6 +690,7 @@ static int elf_wayland_send_fds(struct elf_socket *socket,const uint8_t *data,si
             off+=bytes;
         }
     }
+#endif
     if (!orux_wl_feed_fds(&wayland_connections[socket->wayland-1].state,data,size,
                       fds,count,elf_wayland_emit,elf_wayland_frame,socket)) {
         struct orux_wl *state=&wayland_connections[socket->wayland-1].state;
@@ -876,8 +878,8 @@ static uint32_t elf_dir_mode(uint32_t cluster) {
 }
 #ifdef ORUX_TRACE_ELF
 static unsigned elf_trace_count;
-#endif
 static unsigned chrome_syscall_trace;
+#endif
 
 static int elf_tmp_find(const char *path,bool create) {
     if (!path) return 0;
@@ -10247,6 +10249,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     r[AX]=(uint64_t)(int64_t)-38;continue;
                 }
                 uint64_t fd_trace_nr=r[AX],fd_trace_a0=r[DI],fd_trace_a1=r[SI];
+#ifdef ORUX_TRACE_ELF
                 if(vm->elf_path&&eq(vm->elf_path,"/usr/bin/lxqt-session")){
                     static unsigned session_child_trace,session_parent_trace;
                     bool child_trace=vm->pid>=4;
@@ -10263,7 +10266,6 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         print("\n");
                     }
                 }
-#ifdef ORUX_TRACE_ELF
                 if (vm->elf_dynamic&&elf_trace_count<20000) {
                     print("ELF syscall "); number((uint32_t)r[AX]);
                     if (r[AX]==56) { print(" flags "); number((uint32_t)r[DI]); }
@@ -10275,7 +10277,6 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     print(" thread "); number(vm->linux_current_thread); print("\n");
                     ++elf_trace_count;
                 }
-#endif
                 if (vm->elf_path&&eq(vm->elf_path,"/opt/google/chrome/chrome")&&
                     (fd_trace_nr==7||fd_trace_nr==56||fd_trace_nr==57||fd_trace_nr==202||
                      fd_trace_nr==232||fd_trace_nr==271||fd_trace_nr==281||fd_trace_nr==435||
@@ -10287,6 +10288,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     print(" tid="); number(vm->cpu.tid); print("\n");
                     ++chrome_syscall_trace;
                 }
+#endif
                 if (r[AX]==60||r[AX]==231) {
                     unsigned live=0;
                     if(vm->linux_thread_count&&vm->elf_space)

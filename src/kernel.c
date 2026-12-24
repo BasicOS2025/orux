@@ -621,6 +621,7 @@ void kernel_main(uintptr_t mb, uint32_t magic) {
         if(lxqt_pending&&!ui_locked()){
             lxqt_pending=false;
             print("LXQt default session starting\n");
+            disk_boot_metrics("lxqt-start");
             lxqt_autostart_active=true;
             (void)execute_system_path("/usr/bin/basicos-lxqt-session");
             lxqt_autostart_active=false;

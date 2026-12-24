@@ -1,17 +1,34 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
 """Build a FAT EFI / exFAT system disk and a compact installation payload."""
+import argparse
 import re
 import struct
-import sys
 import mmap
 import shutil
 import tempfile
 from pathlib import Path
 
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("directory", type=Path)
+parser.add_argument("output", type=Path)
+parser.add_argument("--system-only", action="store_true")
+parser.add_argument("--cluster-kib", type=int, choices=(4, 8, 16, 32), default=32)
+parser.add_argument("--production", action="store_true", help="Omit only padded ABI pressure-probe artifacts from image; leave staged tree intact")
+args = parser.parse_args()
 SECTOR = 512
-CLUSTER = 32768
+CLUSTER = args.cluster_kib * 1024
 PER_CLUSTER = CLUSTER // SECTOR
+CLUSTER_SHIFT = PER_CLUSTER.bit_length() - 1
+# The native filesystem cannot yet grow an existing directory. Preserve the
+# previous 32 KiB writable directory allocation granularity.
+DIR_GRANULE = 32768
+PRODUCTION_EXCLUDE = {
+    "apps/nested-cow-probe.elf",
+    "apps/elastic-cow-probe.elf",
+    "apps/multi-split-cow-probe.elf",
+    "apps/shared-elf-prefix-probe.elf",
+}
 BOOT = 2048
 SYSTEM = 18432
 DISK_SECTORS = 1024 * 2048
@@ -33,9 +50,12 @@ def checksum(data, width):
 
 
 class Exfat:
-    def __init__(self):
+    def __init__(self, tree):
+        self.tree = tree.resolve()
         self.heap = tempfile.TemporaryFile()
         self.heap_size = 0
+        self.file_bytes = self.file_allocated = self.dir_allocated = self.excluded_bytes = 0
+        self.excluded_count = 0
         self.fat = bytearray(FAT_LENGTH * SECTOR)
         struct.pack_into("<II", self.fat, 0, 0xfffffff8, 0xffffffff)
 
@@ -63,6 +83,8 @@ class Exfat:
     def add_file(self, path):
         size = path.stat().st_size
         start, allocated = self.reserve(size)
+        self.file_bytes += size
+        self.file_allocated += allocated
         if allocated:
             with path.open("rb") as source:
                 shutil.copyfileobj(source, self.heap, 1024 * 1024)
@@ -73,6 +95,10 @@ class Exfat:
         entries = bytearray(prefix)
         for item in sorted(path.iterdir()):
             is_dir = item.is_dir()
+            if args.production and not is_dir and item.relative_to(self.tree).as_posix() in PRODUCTION_EXCLUDE:
+                self.excluded_bytes += item.stat().st_size
+                self.excluded_count += 1
+                continue
             if is_dir:
                 start, size = self.directory(item)
             else:
@@ -86,7 +112,9 @@ class Exfat:
             struct.pack_into("<H", entry, 4, 0x10 if is_dir else 0x20)
             for stamp in (8, 12, 16):
                 struct.pack_into("<I", entry, stamp, 0x00210000)
-            entry[32:34] = b"\xc0\x01"
+            # reserve() appends every file contiguously. NoFatChain is valid
+            # only for an allocated nonempty stream. Directories keep FAT.
+            entry[32:34] = bytes((0xc0, 3 if size and not is_dir else 1))
             entry[35] = len(name)
             struct.pack_into("<H", entry, 36, checksum(name.upper().encode("utf-16le"), 16))
             struct.pack_into("<Q", entry, 40, size)
@@ -100,7 +128,8 @@ class Exfat:
             entries.extend(entry)
         # A directory spans as many linked clusters as needed. Reserve a
         # terminating zero entry even when its final live entry fills a cluster.
-        allocated = ((len(entries) + 32 + CLUSTER - 1) // CLUSTER) * CLUSTER
+        allocated = ((len(entries) + 32 + DIR_GRANULE - 1) // DIR_GRANULE) * DIR_GRANULE
+        self.dir_allocated += allocated
         return self.add(entries.ljust(allocated, b"\0")), allocated
 
     def build(self, tree, output):
@@ -127,7 +156,7 @@ class Exfat:
         boot[:11] = b"\xeb\x76\x90EXFAT   "
         struct.pack_into("<QQIIIIIIHH", boot, 64, SYSTEM, VOLUME_SECTORS, FAT_START,
                          FAT_LENGTH, HEAP, CLUSTERS, root, 0x42415349, 0x0100, 0)
-        boot[108:113] = bytes((9, 6, 1, 0x80, used * 100 // CLUSTERS))
+        boot[108:113] = bytes((9, CLUSTER_SHIFT, 1, 0x80, used * 100 // CLUSTERS))
         boot[510:512] = b"\x55\xaa"
         for i in range(1, 9):
             boot[(i + 1) * SECTOR - 2:(i + 1) * SECTOR] = b"\x55\xaa"
@@ -139,9 +168,13 @@ class Exfat:
         self.heap.seek(0)
         shutil.copyfileobj(self.heap, output, 1024 * 1024)
         self.heap.close()
+        print(f"EXFAT_LAYOUT cluster_kib={args.cluster_kib} file_bytes={self.file_bytes} "
+              f"file_allocated={self.file_allocated} dir_allocated={self.dir_allocated} "
+              f"heap_bytes={self.heap_size} excluded_files={self.excluded_count} "
+              f"excluded_bytes={self.excluded_bytes}")
 
 
-directory = Path(sys.argv[1])
+directory = args.directory
 mbr = bytearray((directory / "mbr.img").read_bytes())
 core = bytearray((directory / "core.img").read_bytes())
 fat = (directory / "fat.img").read_bytes()
@@ -164,7 +197,7 @@ system_image = directory / "system.img"
 with system_image.open("w+b") as output:
     output.write(prefix)
     output.write(fat)
-    Exfat().build(directory / "tree", output)
+    Exfat((directory / "tree").resolve()).build((directory / "tree").resolve(), output)
     image_size = output.tell()
     assert image_size % SECTOR == 0 and image_size <= DISK_SECTORS * SECTOR
     output.flush()
@@ -176,11 +209,12 @@ with system_image.open("w+b") as output:
         keyboard += len(b"set orxkeys=")
         assert language % SECTOR != 511 and keyboard % SECTOR != 511
     output.truncate(DISK_SECTORS * SECTOR)
+print(f"IMAGE_PAYLOAD_BYTES={image_size} NOMINAL_IMAGE_BYTES={DISK_SECTORS * SECTOR}")
 
 # Keep the original compact installer payload format by default.
-if len(sys.argv) < 4 or sys.argv[3] != "--system-only":
+if not args.system_only:
     header = struct.pack("<8sIIII", b"ORUXINST", image_size // SECTOR, language, keyboard, DISK_SECTORS)
-    with Path(sys.argv[2]).open("wb") as output, system_image.open("rb") as source:
+    with args.output.open("wb") as output, system_image.open("rb") as source:
         output.write(header.ljust(SECTOR, b"\0"))
         remaining = image_size
         while remaining:

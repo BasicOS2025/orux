@@ -129,6 +129,7 @@ enum disk_result disk_move(unsigned index,enum disk_place place);
 unsigned disk_desktop_names(char (*names)[64],unsigned limit);
 uint32_t disk_mib(void);
 void disk_cache_info(unsigned *sectors,unsigned *encoded_bytes);
+void disk_boot_metrics(const char *phase);
 unsigned disk_target_count(void);
 bool disk_select(unsigned index);
 bool disk_install(bool format,const struct file *image,const char *language,const char *keyboard,void (*progress)(unsigned));

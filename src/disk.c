@@ -2,6 +2,7 @@
 #include "storage.h"
 #include "exfat.h"
 #include "guest_disk.h"
+#include "sector_codec.h"
 
 enum { ATA=0x1f0, CTRL=0x3f6, SECTOR=DISK_SECTOR };
 static struct block_device active_disk;
@@ -12,7 +13,7 @@ static uint8_t selected_first[SECTOR],selected_last[SECTOR];
 
 /* Always-on compressed sector cache.  LZSS-packed sectors use the small
  * compressed tier; incompressible reads use the separately bounded raw tier. */
-enum { COMPRESSED_CACHE_SLOTS=512, COMPRESSED_CACHE_BYTES=128, COMPRESSED_HASH=4096,
+enum { COMPRESSED_CACHE_SLOTS=512, COMPRESSED_CACHE_BYTES=SECTOR_CODEC_BYTES,
        CACHE_WAYS=4, RAW_CACHE_SETS=2048 };
 struct compressed_sector {
     uint64_t lba;
@@ -22,7 +23,8 @@ struct compressed_sector {
     uint8_t data[COMPRESSED_CACHE_BYTES];
 };
 static struct compressed_sector compressed_cache[COMPRESSED_CACHE_SLOTS];
-static uint16_t compressed_hash[COMPRESSED_HASH];
+static struct sector_codec compressed_codec;
+static struct {uint32_t raw_hits,packed_hits,backend_reads,packed_stores,raw_stores;} boot_disk_metrics;
 static uint32_t compressed_clock;
 /* A bounded 4 MiB raw tier handles incompressible directory sectors and
    shared libraries. Keep the existing compressed low-RAM tier for data
@@ -48,75 +50,10 @@ static void raw_cache_store(uint64_t lba,const uint8_t *data){
     memcpy(set[slot].data,data,SECTOR);
 }
 
-static unsigned sector_hash(const uint8_t *p) {
-    return ((unsigned)p[0]*251u+(unsigned)p[1]*31u+p[2])&(COMPRESSED_HASH-1);
-}
-static size_t sector_pack(const uint8_t in[SECTOR],uint8_t out[COMPRESSED_CACHE_BYTES]) {
-    memset(compressed_hash,0,sizeof(compressed_hash));
-    size_t used=0,anchor=0;
-    unsigned pos=0;
-    while (pos+3<=SECTOR) {
-        unsigned hash=sector_hash(in+pos),previous=compressed_hash[hash];
-        compressed_hash[hash]=(uint16_t)(pos+1);
-        if (!previous||pos+3>SECTOR||pos+1-previous>4095||
-            memcmp(in+pos,in+previous-1,3)) { ++pos; continue; }
-        unsigned literal=pos-(unsigned)anchor;
-        while (literal) {
-            unsigned n=literal>128?128:literal;
-            if (used>=COMPRESSED_CACHE_BYTES||n>COMPRESSED_CACHE_BYTES-used-1) return 0;
-            out[used++]=(uint8_t)(n-1);
-            memcpy(out+used,in+anchor,n);
-            used+=n; anchor+=n; literal-=n;
-        }
-        unsigned length=3,source=previous-1;
-        while (pos+length<SECTOR&&in[pos+length]==in[source+length]) ++length;
-        if (length>130) length=130;
-        if (used>COMPRESSED_CACHE_BYTES-3) return 0;
-        out[used++]=(uint8_t)(0x80u|(length-3));
-        unsigned distance=pos-source;
-        out[used++]=(uint8_t)distance;
-        out[used++]=(uint8_t)(distance>>8);
-        unsigned end=pos+length;
-        for (unsigned update=pos+1;update+3<=end&&update+3<=SECTOR;++update)
-            compressed_hash[sector_hash(in+update)]=(uint16_t)(update+1);
-        pos=end;
-        anchor=pos;
-    }
-    while (anchor<SECTOR) {
-        unsigned n=SECTOR-(unsigned)anchor;
-        if (n>128) n=128;
-        if (used>=COMPRESSED_CACHE_BYTES||n>COMPRESSED_CACHE_BYTES-used-1) return 0;
-        out[used++]=(uint8_t)(n-1);
-        memcpy(out+used,in+anchor,n);
-        used+=n; anchor+=n;
-    }
-    return used;
-}
-static bool sector_unpack(const uint8_t *in,size_t length,uint8_t out[SECTOR]) {
-    size_t ip=0,op=0;
-    while (op<SECTOR) {
-        if (ip>=length) return false;
-        unsigned token=in[ip++];
-        if (token&0x80) {
-            if (ip+2>length) return false;
-            unsigned distance=in[ip]|(unsigned)in[ip+1]<<8;
-            ip+=2;
-            unsigned count=(token&0x7f)+3;
-            if (!distance||distance>op||count>SECTOR-op) return false;
-            for (unsigned i=0;i<count;++i) out[op+i]=out[op+i-distance];
-            op+=count;
-        } else {
-            unsigned count=token+1;
-            if (count>length-ip||count>SECTOR-op) return false;
-            memcpy(out+op,in+ip,count);
-            ip+=count; op+=count;
-        }
-    }
-    return ip==length;
-}
 static void compressed_cache_clear(void) {
     memset(compressed_cache,0,sizeof(compressed_cache));
     memset(raw_cache,0,sizeof(raw_cache));compressed_clock=0;
+    memset(&compressed_codec,0,sizeof(compressed_codec));memset(&boot_disk_metrics,0,sizeof(boot_disk_metrics));
 }
 static void compressed_cache_invalidate(uint64_t lba) {
     unsigned first=sector_set(lba,COMPRESSED_CACHE_SLOTS/CACHE_WAYS)*CACHE_WAYS;
@@ -132,6 +69,18 @@ void disk_cache_info(unsigned *sectors,unsigned *encoded_bytes) {
     }
     if (sectors) *sectors=count;
     if (encoded_bytes) *encoded_bytes=encoded;
+}
+void disk_boot_metrics(const char *phase){
+    print("BASICOS_DISK_METRICS ");print(phase);
+#ifdef __x86_64__
+    uint64_t ms;if(guest_monotonic_ms(&ms)){print(" monotonic_ms=");number((uint32_t)ms);}
+#endif
+    print(" raw_hits=");number(boot_disk_metrics.raw_hits);
+    print(" packed_hits=");number(boot_disk_metrics.packed_hits);
+    /* Requests to disk backend, not actual controller commands (AHCI read-ahead). */
+    print(" backend_reads=");number(boot_disk_metrics.backend_reads);
+    print(" packed_stores=");number(boot_disk_metrics.packed_stores);
+    print(" raw_stores=");number(boot_disk_metrics.raw_stores);print("\n");
 }
 static void ata_delay(void) {
     for (unsigned i=0;i<4;++i) (void)inb(CTRL);
@@ -243,22 +192,23 @@ static bool disk_probe(void) {
 }
 static bool read_sector(uint64_t lba,uint8_t *out) {
     if (lba>=active_disk.sectors) return false;
-    if(raw_cache_read(lba,out))return true;
+    if(raw_cache_read(lba,out)){++boot_disk_metrics.raw_hits;return true;}
     unsigned first=sector_set(lba,COMPRESSED_CACHE_SLOTS/CACHE_WAYS)*CACHE_WAYS;
     for (unsigned i=first;i<first+CACHE_WAYS;++i) {
         struct compressed_sector *entry=&compressed_cache[i];
         if (entry->valid&&entry->lba==lba) {
-            if (sector_unpack(entry->data,entry->length,out)) {
-                entry->age=++compressed_clock;
+            if (sector_codec_unpack(entry->data,entry->length,out)) {
+                entry->age=++compressed_clock;++boot_disk_metrics.packed_hits;
                 return true;
             }
             entry->valid=false;
         }
     }
     if (!active_disk.transfer(active_disk.unit,lba,out,false)) return false;
+    ++boot_disk_metrics.backend_reads;
     uint8_t packed[COMPRESSED_CACHE_BYTES];
-    size_t length=sector_pack(out,packed);
-    if (!length){raw_cache_store(lba,out);return true;}
+    size_t length=sector_codec_pack(&compressed_codec,out,packed);
+    if (!length){++boot_disk_metrics.raw_stores;raw_cache_store(lba,out);return true;}
     unsigned slot=first;
     uint32_t oldest=0;
     for (unsigned i=first;i<first+CACHE_WAYS;++i) {
@@ -272,7 +222,7 @@ static bool read_sector(uint64_t lba,uint8_t *out) {
     entry->length=(uint16_t)length;
     memcpy(entry->data,packed,length);
     entry->age=++compressed_clock;
-    entry->valid=true;
+    entry->valid=true;++boot_disk_metrics.packed_stores;
     return true;
 }
 static bool write_sector(uint64_t lba,const uint8_t *bytes) {
