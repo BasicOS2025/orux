@@ -708,7 +708,49 @@ static int elf_wayland_send(struct elf_socket *socket,const uint8_t *data,size_t
     return elf_wayland_send_fds(socket,data,size,pixels?&fd:NULL,pixels?1:0);
 }
 enum { ELF_TMP_FILES=1024, ELF_TMP_PATH=256, ELF_TMP_CAPACITY=16384 };
-struct elf_tmp_file { char path[ELF_TMP_PATH]; uint8_t local[ELF_TMP_CAPACITY],*data; size_t length,capacity; unsigned refs; uint32_t inode; uint16_t mode; bool used,symlink,mapped,guest_owned; };
+struct elf_tmp_file { char path[ELF_TMP_PATH]; uint8_t local[ELF_TMP_CAPACITY],*data; size_t length,capacity; unsigned refs; uint32_t inode; uint16_t mode; bool used,symlink,mapped,guest_owned,global_data; };
+/* Named tmpfs data belongs to the boot, not one ELF invocation. Small
+   files live in their own static slot; larger files reserve pages at the
+   unused bottom of the high physical arena. Process allocations continue
+   from the same upper boundary, and returned adjacent extents restore
+   that capacity. A bounded 128 MiB quota protects renderer memory. */
+enum { TMP_GLOBAL_EXTENTS=2048, TMP_GLOBAL_LIMIT=128u<<20 };
+static struct {uint8_t *base;size_t size;} tmp_global_free[TMP_GLOBAL_EXTENTS];
+static unsigned tmp_global_free_count;
+static size_t tmp_global_reserved;
+static uint8_t *tmp_global_allocate(size_t bytes){
+    if(!bytes||(bytes&4095u))return NULL;
+    unsigned best=tmp_global_free_count;
+    for(unsigned i=0;i<tmp_global_free_count;i++)if(tmp_global_free[i].size>=bytes&&
+        (best==tmp_global_free_count||tmp_global_free[i].size<tmp_global_free[best].size))best=i;
+    if(best<tmp_global_free_count){
+        uint8_t *data=tmp_global_free[best].base;
+        tmp_global_free[best].base+=bytes;tmp_global_free[best].size-=bytes;
+        if(!tmp_global_free[best].size)tmp_global_free[best]=tmp_global_free[--tmp_global_free_count];
+        return data;
+    }
+    if(!high_arena||bytes>TMP_GLOBAL_LIMIT-tmp_global_reserved||bytes>high_remaining||bytes>high_capacity)return NULL;
+    uint8_t *data=high_arena;
+    high_arena+=bytes;high_capacity-=bytes;high_remaining-=bytes;tmp_global_reserved+=bytes;
+    return data;
+}
+static void tmp_global_release(uint8_t *base,size_t bytes){
+    if(!base||!bytes)return;
+    /* Merge adjacent free extents before returning the contiguous edge. */
+    for(unsigned i=0;i<tmp_global_free_count;){
+        uint8_t *other=tmp_global_free[i].base;size_t n=tmp_global_free[i].size;
+        if(base+bytes==other){bytes+=n;}
+        else if(other+n==base){base=other;bytes+=n;}
+        else {++i;continue;}
+        tmp_global_free[i]=tmp_global_free[--tmp_global_free_count];i=0;
+    }
+    if(base+bytes==high_arena){
+        high_arena=base;high_capacity+=bytes;high_remaining+=bytes;tmp_global_reserved-=bytes;
+    }else if(tmp_global_free_count<TMP_GLOBAL_EXTENTS){
+        tmp_global_free[tmp_global_free_count].base=base;
+        tmp_global_free[tmp_global_free_count++].size=bytes;
+    }
+}
 /* Shared file storage is process-independent. Relocation is permitted only
    when all live aliases can be updated and no raw external pointer pins it. */
 static bool elf_tmp_mapped_relocatable(const struct vm *,const struct elf_tmp_file *);
@@ -729,7 +771,11 @@ static bool elf_tmp_reserve(struct vm *vm,struct elf_tmp_file *file,uint64_t len
         if(grow>size&&grow<=room)size=grow;
     }
     uint8_t *data;
-    if(size<=room){
+    if(file->guest_owned){
+        data=tmp_global_allocate(size);
+        if(!data){size=(length+4095)&~UINT64_C(4095);if(size<file->capacity)size=file->capacity;data=tmp_global_allocate(size);}
+        if(!data)return false;
+    }else if(size<=room){
         vm->elf_map_limit-=size;
         data=elf_low_physical(vm->elf_space,(size_t)(vm->elf_map_limit-vm->base));
     }else{
@@ -739,8 +785,10 @@ static bool elf_tmp_reserve(struct vm *vm,struct elf_tmp_file *file,uint64_t len
     memcpy(data,file->data,file->length);
     memset(data+file->length,0,size-file->length);
     if(file->mapped)elf_tmp_repoint_mapped(vm,file,data);
+    if(file->global_data)tmp_global_release(file->data,file->capacity);
     file->data=data;
     file->capacity=size;
+    file->global_data=file->guest_owned;
     return true;
 }
 static bool elf_ozone_frame(const struct vm *vm,const struct elf_tmp_file *file) {
@@ -892,7 +940,7 @@ static int elf_tmp_find(const char *path,bool create) {
         if (file->used) {
             size_t n=strlen(file->path);
             if (n==length&&!memcmp(file->path,path,length)) return (int)i+1;
-        } else if (free_slot==ELF_TMP_FILES) free_slot=i;
+        } else if (!file->mapped&&free_slot==ELF_TMP_FILES) free_slot=i;
     }
     if (!create) return 0;
     if (free_slot==ELF_TMP_FILES) {
@@ -1062,9 +1110,30 @@ static const struct elf_tmp_file *tmp_fd_stat(const struct elf_file *f,struct ex
     return tmp;
 }
 
+static void elf_tmp_discard(struct elf_tmp_file *file){
+    if(file->global_data)tmp_global_release(file->data,file->capacity);
+    memset(file,0,sizeof(*file));
+}
+static void elf_tmp_maybe_discard(struct elf_tmp_file *file){
+    /* Unlinked files remain alive while a descriptor or mapping owns them. */
+    if(!file->refs&&!file->mapped&&!file->path[0])elf_tmp_discard(file);
+}
 static void elf_tmp_release(unsigned slot) {
     struct elf_tmp_file *file=&elf_tmp_files[slot-1];
-    if (!--file->refs&&!file->path[0]) file->used=false;
+    if(file->refs)--file->refs;
+    elf_tmp_maybe_discard(file);
+}
+static void elf_tmp_root_transition(void){
+    /* Root invocation ended: all old descriptors and mappings are dead.
+       Preserve named guest-owned data only; regenerate synthetic /etc and
+       /proc content, and release unnamed scratch files. */
+    for(unsigned i=0;i<ELF_TMP_FILES;i++){
+        struct elf_tmp_file *f=&elf_tmp_files[i];
+        if(!f->used&&!f->mapped&&!f->global_data)continue;
+        f->refs=0;f->mapped=false;
+        if(f->used&&f->guest_owned&&f->path[0]&&(f->data==f->local||f->global_data))continue;
+        elf_tmp_discard(f);
+    }
 }
 
 static int elf_tmp_move(const char *path,const char *dest) {
@@ -1079,12 +1148,12 @@ static int elf_tmp_move(const char *path,const char *dest) {
         if (old==slot) return 0;
         if (old) {
             elf_tmp_files[old-1].path[0]=0;
-            if (!elf_tmp_files[old-1].refs) elf_tmp_files[old-1].used=false;
+            elf_tmp_maybe_discard(&elf_tmp_files[old-1]);
         }
         strcopy(elf_tmp_files[slot-1].path,dest,ELF_TMP_PATH);
     } else {
         elf_tmp_files[slot-1].path[0]=0;
-        if (!elf_tmp_files[slot-1].refs) elf_tmp_files[slot-1].used=false;
+        elf_tmp_maybe_discard(&elf_tmp_files[slot-1]);
     }
     return 0;
 }
@@ -13784,6 +13853,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
 static void execute_source(const struct executable *source) {
     const struct file *file=source->file;
     if (!file) { print(tr("Program bulunamadi.\n","Program not found.\n")); return; }
+    elf_tmp_root_transition();
     ui_guest_reset();
     scratch_alias_reset();
     active_wayland_socket=active_toplevel_socket=active_toplevel_surface=active_layer_pointer_socket=0;wayland_prepare_keymap();
@@ -13797,8 +13867,7 @@ static void execute_source(const struct executable *source) {
 #ifdef ORUX_TRACE_ELF
     elf_trace_count=0;
 #endif
-    memset(elf_tmp_files,0,sizeof(elf_tmp_files));
-    memset(tmp_locks,0,sizeof(tmp_locks));tmp_inode_serial=0;
+    memset(tmp_locks,0,sizeof(tmp_locks));
     account_file("/etc/passwd","root:x:0:0:BasicOS:/root:/bin/sh\n",":x:1000:1000:BasicOS:/home/basic:/bin/sh\n");
     account_file("/etc/group","root:x:0:\n",":x:1000:\n");
     net_configure();
