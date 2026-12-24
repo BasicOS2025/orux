@@ -1,9 +1,10 @@
+LXQtPanel, Plugin, LXQtPanelPlugin, QMenu, QToolTip { font-family: "@BASICOS_FONT@"; font-size: 13px; }
 LXQtPanel #BackgroundWidget { background-color: rgba(20,21,23,244); border: 1px solid rgba(255,255,255,34); border-radius: 9px; }
 Plugin, LXQtPanelPlugin { padding: 0px; spacing: 3px; qproperty-moveMarkerColor: #bcbdbf; }
 Plugin > QWidget, Plugin > QWidget > QWidget { color: #f3f3f1; }
 Plugin > QToolButton, Plugin > QWidget > QToolButton, LXQtPanelPlugin > QToolButton { border: 1px solid transparent; padding: 2px; margin: 1px; color: #f3f3f1; border-radius: 6px; }
 Plugin > QToolButton:hover, Plugin > QWidget > QToolButton:hover, LXQtPanelPlugin > QToolButton:hover { background: #3a3b3e; border-color: #4c4d50; }
-#MainMenu, #FancyMenu { qproperty-icon: url(mainmenu.png); color: #f7f7f5; font-weight: 600; padding-left: 7px; padding-right: 10px; }
+#MainMenu, #FancyMenu { qproperty-icon: url(mainmenu.svg); color: #f7f7f5; font-family: "@BASICOS_FONT@"; font-size: 14px; font-weight: bold; padding-left: 7px; padding-right: 10px; }
 #MainMenu QLineEdit, #FancyMenu QLineEdit { background: #f4f3f0; color: #232426; border: 1px solid #d9dadb; border-radius: 5px; padding: 6px; selection-background-color: #45464a; selection-color: white; }
 #MainMenu ActionView, #FancyMenu #AppView { border: none; background: #f8f7f5; color: #222326; }
 #MainMenu ActionView::item, #FancyMenu QListView::item { color: #222326; padding: 5px 8px; border-radius: 3px; }

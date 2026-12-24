@@ -4,12 +4,14 @@
 import argparse
 import io
 import re
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from PIL import Image, ImageDraw
 
 parser=argparse.ArgumentParser(description=__doc__)
 parser.add_argument("guest_tree",type=Path)
 parser.add_argument("--single-panel",action="store_true",help="Restore original one-panel config if the compositor cannot position the dock")
+parser.add_argument("--allow-png-fallback",action="store_true",help="Explicit diagnostic fallback only; default requires genuine SVG Qt plugins")
 args=parser.parse_args()
 root=args.guest_tree.resolve(strict=True)
 assets=Path(__file__).resolve().parents[1]/"assets"
@@ -40,27 +42,97 @@ def icon(kind):
         for y,x in [(30,37),(48,61),(66,45)]:
             d.line((23,y,73,y),fill=dark,width=4)
             d.ellipse((x-6,y-6,x+6,y+6),fill=light,outline=dark,width=4)
+    elif kind=="browser":
+        d.ellipse((24,24,72,72),outline=dark,width=4)
+        d.ellipse((37,24,59,72),outline=dark,width=4)
+        d.line((26,40,70,40),fill=dark,width=4)
+        d.line((26,56,70,56),fill=dark,width=4)
     else:
-        d.rounded_rectangle((26,22,39,74),radius=5,fill=dark)
-        d.rounded_rectangle((34,22,67,46),radius=11,fill=dark)
-        d.rounded_rectangle((34,43,72,74),radius=14,fill=dark)
-        d.rounded_rectangle((39,29,57,39),radius=4,fill=light)
-        d.rounded_rectangle((39,51,62,65),radius=5,fill=light)
+        im=Image.new("RGBA",(96,96));d=ImageDraw.Draw(im)
+        for y in (26,48,70):
+            for x in (26,48,70):d.ellipse((x-6,y-6,x+6,y+6),fill=light)
     out=io.BytesIO()
     im.resize((48,48),Image.Resampling.LANCZOS).save(out,format="PNG")
     return out.getvalue()
-prefix="usr/share/icons/BasicOS/48x48/apps/"
-for kind in ("files","terminal","settings"):
-    write(prefix+"basicos-"+kind+".png",icon(kind))
-write("usr/share/icons/BasicOS/index.theme","[Icon Theme]\nName=BasicOS\nInherits=Adwaita,hicolor\nDirectories=48x48/apps\n\n[48x48/apps]\nSize=48\nContext=Applications\nType=Fixed\n")
-for name,kind in [("basicos-files.desktop","files"),("qterminal.desktop","terminal"),("lxqt-config.desktop","settings")]:
+# Refuse to call PNG fallback a successful vector installation. The existing
+# chrome-runtime builder stages every Qt6 plugin from signed extracted packages;
+# when absent, obtain qt6-svg-plugins and libqt6svg6 from that same Debian suite.
+def elf_present(rel):
+    p=path(rel)
+    if not p.is_file():return False
+    with p.open("rb") as f:return f.read(4)==b"\x7fELF"
+svg_plugins=("usr/lib/x86_64-linux-gnu/qt6/plugins/iconengines/libqsvgicon.so",
+             "usr/lib/x86_64-linux-gnu/qt6/plugins/imageformats/libqsvg.so")
+missing=[p for p in svg_plugins if not elf_present(p)]
+if not any(elf_present(p) for p in ("lib/x86_64-linux-gnu/libQt6Svg.so.6","usr/lib/x86_64-linux-gnu/libQt6Svg.so.6")):
+    missing.append("libQt6Svg.so.6")
+svg_ready=not missing
+if missing and not args.allow_png_fallback:
+    raise SystemExit("SVG_PLUGIN_MISSING: "+", ".join(missing)+"; stage signed trixie qt6-svg-plugins + libqt6svg6 matching Qt6")
+if missing:print("PNG_FALLBACK_EXPLICIT: "+", ".join(missing))
+else:print("SVG_PLUGIN_FILES_PRESENT (actual Qt load still requires VM test)")
+# Explicit font family; the native image may store DejaVu directly in /usr/share/fonts.
+font_pairs=(
+    ("Liberation Sans","liberation","LiberationSans-Regular.ttf","LiberationSans-Bold.ttf"),
+    ("Liberation Sans","liberation2","LiberationSans-Regular.ttf","LiberationSans-Bold.ttf"),
+    ("DejaVu Sans","dejavu","DejaVuSans.ttf","DejaVuSans-Bold.ttf"),
+)
+def ttf(rel):
+    p=path(rel)
+    if not p.is_file():return False
+    with p.open("rb") as f:return f.read(4) in (b"\x00\x01\x00\x00",b"OTTO")
+chosen=None
+for family,directory,regular,bold in font_pairs:
+    for font_root in ("usr/share/fonts/truetype/"+directory,"usr/share/fonts"):
+        pair=(font_root+"/"+regular,font_root+"/"+bold)
+        if all(ttf(p) for p in pair):
+            chosen=(family,pair)
+            break
+    if chosen:break
+if not chosen:
+    raise SystemExit("BASICOS_FONT_MISSING: stage signed fonts-liberation or fonts-dejavu-core")
+family,font_files=chosen
+# QBasicFontDatabase fallback scans QT_QPA_FONTDIR; expose actual regular and
+# bold TTFs at that directory, only if not already there. No host files read.
+for rel in font_files:
+    dest="usr/share/fonts/"+Path(rel).name
+    if dest!=rel and not path(dest).is_file():write(dest,path(rel).read_bytes())
+if not path("etc/fonts/fonts.conf").is_file():
+    write("etc/fonts/fonts.conf",(assets/"fonts.conf").read_bytes())
+print("BASICOS_FONT="+family+" (regular and bold TTF installed)")
+print("FONTCONFIG_FILE=/etc/fonts/fonts.conf; QT_QPA_FONTDIR=/usr/share/fonts")
+vector_prefix="usr/share/icons/BasicOS/scalable/apps/"
+raster_prefix="usr/share/icons/BasicOS/48x48/apps/"
+for kind in ("files","terminal","settings","browser"):
+    source=assets/"lxqt-icons"/("basicos-"+kind+".svg")
+    data=source.read_bytes()
+    tree=ET.fromstring(data)
+    if tree.tag!="{http://www.w3.org/2000/svg}svg" or tree.attrib.get("viewBox")!="0 0 48 48":
+        raise ValueError("Invalid BasicOS SVG: "+source.name)
+    write(vector_prefix+source.name,data)
+    if not svg_ready:write(raster_prefix+"basicos-"+kind+".png",icon(kind))
+directories="scalable/apps" if svg_ready else "scalable/apps,48x48/apps"
+index="[Icon Theme]\nName=BasicOS\nInherits=Adwaita,hicolor\nDirectories="+directories+"\n\n[scalable/apps]\nSize=48\nMinSize=8\nMaxSize=256\nContext=Applications\nType=Scalable\n"
+if not svg_ready:index+="\n[48x48/apps]\nSize=48\nContext=Applications\nType=Fixed\n"
+write("usr/share/icons/BasicOS/index.theme",index)
+# Use the exact official Chrome SVG if packaged locally; otherwise use the
+# original monochrome globe launcher (Google Chrome name/executable unchanged).
+chrome_svg="opt/google/chrome/product_logo.svg"
+local_chrome_svg=svg_ready and path(chrome_svg).is_file()
+for name,kind in [("basicos-files.desktop","files"),("qterminal.desktop","terminal"),("lxqt-config.desktop","settings"),("basicos-chrome.desktop","browser")]:
     rel="usr/share/applications/"+name
     p=path(rel)
     if not p.is_file():
         print("Missing launcher:",rel)
         continue
     content=p.read_text(encoding="utf-8")
-    replacement="Icon=/"+prefix+"basicos-"+kind+".png"
+    if kind=="browser" and local_chrome_svg:
+        selected="/"+chrome_svg
+    elif kind=="browser" and not svg_ready:
+        selected="/opt/google/chrome/product_logo_48.png"
+    else:
+        selected="/"+(vector_prefix if svg_ready else raster_prefix)+"basicos-"+kind+(".svg" if svg_ready else ".png")
+    replacement="Icon="+selected
     if re.search(r"(?m)^Icon=.*$",content):
         content=re.sub(r"(?m)^Icon=.*$",replacement,content,count=1)
     else:
@@ -69,9 +141,9 @@ for name,kind in [("basicos-files.desktop","files"),("qterminal.desktop","termin
 panel=assets/("lxqt-panel-single.conf" if args.single_panel else "lxqt-panel.conf")
 for rel in ("usr/share/lxqt/panel.conf","etc/xdg/lxqt/panel.conf"):
     write(rel,panel.read_bytes())
-def set_general(content,key,value):
-    section=re.search(r"(?m)^\[General\][ \t]*$",content)
-    if not section:return "[General]\n"+key+"="+value+"\n\n"+content
+def set_section(content,section_name,key,value):
+    section=re.search(r"(?m)^\["+re.escape(section_name)+r"\][ \t]*$",content)
+    if not section:return content.rstrip()+"\n\n["+section_name+"]\n"+key+"="+value+"\n"
     end=re.search(r"(?m)^\[.+\][ \t]*$",content[section.end():])
     stop=section.end()+end.start() if end else len(content)
     block=content[section.end():stop]
@@ -81,7 +153,8 @@ def set_general(content,key,value):
 base=path("usr/share/lxqt/lxqt.conf")
 content=base.read_text(encoding="utf-8") if base.is_file() else "[General]\n\n[Qt]\nstyle=Fusion\n"
 for key,val in [("theme","BasicOS"),("icon_theme","BasicOS"),("palette_override","false")]:
-    content=set_general(content,key,val)
+    content=set_section(content,"General",key,val)
+content=set_section(content,"Qt","font",'"'+family+',11,-1,5,50,0,0,0,0,0"')
 for rel in ("usr/share/lxqt/lxqt.conf","etc/xdg/lxqt/lxqt.conf"):
     write(rel,content)
 if path("usr/share/icons/Adwaita/cursors/left_ptr").is_file():
@@ -89,6 +162,9 @@ if path("usr/share/icons/Adwaita/cursors/left_ptr").is_file():
 else:
     print("Adwaita cursor files missing: stage signed adwaita-icon-theme package")
 for src in sorted((assets/"lxqt-theme").glob("*.qss")):
-    write("usr/share/lxqt/themes/BasicOS/"+src.name,src.read_bytes())
-write("usr/share/lxqt/themes/BasicOS/mainmenu.png",icon("menu"))
-print("BasicOS theme, icons and real LXQt default panel profile staged")
+    css=src.read_text(encoding="utf-8").replace("@BASICOS_FONT@",family)
+    if not svg_ready:css=css.replace("url(mainmenu.svg)","url(mainmenu.png)")
+    write("usr/share/lxqt/themes/BasicOS/"+src.name,css)
+write("usr/share/lxqt/themes/BasicOS/mainmenu.svg",(assets/"lxqt-icons/mainmenu.svg").read_bytes())
+if not svg_ready:write("usr/share/lxqt/themes/BasicOS/mainmenu.png",icon("menu"))
+print("BasicOS real LXQt "+("SVG" if svg_ready else "PNG diagnostic fallback")+" theme staged")

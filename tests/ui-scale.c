@@ -1,0 +1,39 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#include "../src/ui_scale.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+int main(void){
+    /* Real panel extents and logical pointer hit rectangle are unchanged. */
+    assert(ui_scaled_edge(284,1024,800)==364);
+    assert(ui_scaled_edge(516,1024,800)==661);
+    assert(ui_scaled_edge(552,768,600)==707);
+    assert(ui_scaled_edge(600,768,600)==768);
+    assert(364*800/1024==284&&660*800/1024==515&&661*800/1024==516);
+    /* Pixel centers, identity and clamp. */
+    struct ui_scale_axis edge=ui_scale_sample_axis(0,2,3);
+    assert(edge.lo==0&&edge.weight==0);
+    edge=ui_scale_sample_axis(2,2,3);assert(edge.lo==1&&edge.hi==1&&edge.weight==0);
+    edge=ui_scale_sample_axis(1,2,3);assert(edge.lo==0&&edge.hi==1&&edge.weight==128);
+    uint8_t source[24]={0,0,0,255,255,0,0,255,0x99,0x99,0x99,0x99,
+                         0,255,0,255,0,0,255,255,0x99,0x99,0x99,0x99};
+    uint32_t dst[9]={0};
+    struct ui_scale_axis map[3];
+    assert(ui_scale_bgra_cache(source,2,2,12,false,dst,3,3,map));
+    assert(dst[0]==0xff000000u&&dst[2]==0xff0000ffu&&dst[6]==0xff00ff00u&&dst[8]==0xffff0000u);
+    assert(dst[4]==0xff404040u);
+    assert(!ui_scale_bgra_cache(source,2,2,12,false,dst,3,3,map));
+    uint32_t exact[4]={0};
+    assert(ui_scale_bgra_cache(source,2,2,12,false,exact,2,2,map));
+    assert(exact[0]==0xff000000u&&exact[1]==0xff0000ffu&&exact[2]==0xff00ff00u&&exact[3]==0xffff0000u);
+    /* Transparent premultiplied red edge must not darken, or unpremultiply. */
+    uint8_t alpha[8]={0,0,0,0,0,0,255,255};
+    uint32_t rgba[3]={0};
+    assert(ui_scale_bgra_cache(alpha,2,1,8,false,rgba,3,1,map));
+    assert(rgba[0]==0&&rgba[1]==0x80800000u&&rgba[2]==0xffff0000u);
+    assert(ui_mix_premul(0,0xffffffffu,128)==0x80808080u);
+    uint8_t xrgb[4]={0x11,0x22,0x33,0};
+    uint32_t opaque=0;
+    assert(ui_scale_bgra_cache(xrgb,1,1,4,true,&opaque,1,1,map)&&opaque==0xff332211u);
+    puts("UI_BILINEAR_PREMULTIPLIED_OK");
+}

@@ -74,10 +74,13 @@ menu_prefix: .asciz "XDG_MENU_PREFIX=lxqt-"
 cursor_theme: .asciz "XCURSOR_THEME=Adwaita"
 cursor_size: .asciz "XCURSOR_SIZE=24"
 cursor_path: .asciz "XCURSOR_PATH=/usr/share/icons"
+fontfile: .asciz "FONTCONFIG_FILE=/etc/fonts/fonts.conf"
+fontpath: .asciz "FONTCONFIG_PATH=/etc/fonts"
+fontdir: .asciz "QT_QPA_FONTDIR=/usr/share/fonts"
 .section .data
 .balign 8
 bus_argv: .quad dbus,session_flag,nofork,address_arg,nopid,print_address,0
 session_argv: .quad lxqt,0
-envp: .quad path,home,lang,wayland,qpa,plugins,platform,session_type,desktop,config,data,runtime,bus_address,theme,menu_prefix,cursor_theme,cursor_size,cursor_path,0
+envp: .quad path,home,lang,wayland,qpa,plugins,platform,session_type,desktop,config,data,runtime,bus_address,theme,menu_prefix,cursor_theme,cursor_size,cursor_path,fontfile,fontpath,fontdir,0
 delay: .quad 1,0
 status: .long 0

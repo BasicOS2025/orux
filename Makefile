@@ -16,7 +16,7 @@ ARCH64 := -m64 -mno-red-zone
 SRC := kernel ramzip wayland media/view png/puff png/frame disk drives exfat ntfs ahci nvme open locale ui hardware usb e1000 security package exec compat/wine_string compat/win_security compat/win_token compat/win_service compat/win_sync compat/win_version compat/win_nls compat/win_codepage compat/win_calendar compat/win_pipe compat/win_file compat/win_map compat/win_iocp compat/win_job compat/win_attr rng virtio-rng-linux net xz/xz_crc32 xz/xz_crc64 xz/xz_dec_lzma2 xz/xz_dec_stream
 OBJ32 := $(addprefix build/32/,$(addsuffix .o,$(SRC))) build/32/boot.o
 OBJ64 := $(addprefix build/64/,$(addsuffix .o,$(SRC))) build/64/lxqt_panel.o build/64/boot.o
-RESOURCES := small.glyph bold.glyph mono.glyph title.glyph glyphs.map coast.rgb wine-sort.nls.xz
+RESOURCES := small.glyph bold.glyph mono.glyph title.glyph glyphs.map coast.rgb wordmark.alpha wine-sort.nls.xz
 BOOT := orux32.elf orux64.elf native-abi.elf wayland-demo.elf hello32.deb hello64.deb hello32.exe hello64.exe mines.exe setup.exe cpp32.elf cpp64.elf start.html orxan.html start-en.html orxan-en.html
 
 .PHONY: all kernels verify iso run run32 run-installed clean
@@ -155,6 +155,8 @@ verify-native:
 	build/check/ramzip-test
 	$(CC) -std=c11 -Wall -Wextra -Werror src/wayland.c tests/wayland.c -o build/check/wayland-test
 	build/check/wayland-test
+	$(CC) -std=c11 -Wall -Wextra -Werror tests/ui-scale.c -o build/check/ui-scale-test
+	build/check/ui-scale-test
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/va-range.c -o build/check/va-range-test
 	build/check/va-range-test
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/x87-env.c -o build/check/x87-env-test

@@ -109,6 +109,7 @@ fontpath:.asciz "FONTCONFIG_PATH=/etc/fonts"
 cursor_theme:.asciz "XCURSOR_THEME=Adwaita"
 cursor_size:.asciz "XCURSOR_SIZE=24"
 cursor_path:.asciz "XCURSOR_PATH=/usr/share/icons"
+fontdir:.asciz "QT_QPA_FONTDIR=/usr/share/fonts"
 error:.ascii "BasicOS LXQt: Chrome exec failed\n"
 error_end:
 .section .data
@@ -120,5 +121,5 @@ lockrec:.short 1,0
 status:.long 0
 .balign 8
 argv:.quad chrome,ui,qt,ozone,gpu,shm,background,update,first,noapps,limit,site,spare,quic,http2,timeout,logging,url,0
-envp:.quad path,home,lang,wayland,qpa,plugins,platform,session_type,desktop,config,data,runtime,bus,fontfile,fontpath,cursor_theme,cursor_size,cursor_path,0
+envp:.quad path,home,lang,wayland,qpa,plugins,platform,session_type,desktop,config,data,runtime,bus,fontfile,fontpath,cursor_theme,cursor_size,cursor_path,fontdir,0
 .section .note.GNU-stack,"",@progbits

@@ -27,6 +27,19 @@ for name, path, size, width, height, baseline in (
             f.write(bytes([advance]))
             f.write(glyph.tobytes())
 
+# Native 1:1 antialiased wordmark with whole-string kerning, independent of LXQt fonts.
+wordmark_font = next(p for p in (
+    Path("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"),
+    Path("/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf"),
+    Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+) if p.is_file())
+wordmark = Image.new("L", (300, 64))
+wordmark_draw = ImageDraw.Draw(wordmark)
+wordmark_face = ImageFont.truetype(str(wordmark_font), 42)
+l, t, r, b = wordmark_draw.textbbox((0, 0), "BasicOS", font=wordmark_face)
+wordmark_draw.text(((300-r+l)//2-l, (64-b+t)//2-t), "BasicOS", font=wordmark_face, fill=255)
+(output / "wordmark.alpha").write_bytes(wordmark.tobytes())
+
 source = Path("assets/coast.jpg")
 if source.exists():
     image = ImageOps.fit(Image.open(source).convert("RGB"), (1024, 768), Image.Resampling.LANCZOS)

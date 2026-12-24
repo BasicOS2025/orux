@@ -3,6 +3,7 @@
 #include "media/view.h"
 #include "drives.h"
 #include "guest_disk.h"
+#include "ui_scale.h"
 
 struct lxqt_panel_config { uint32_t plugins; uint16_t thickness; uint8_t edge, valid; };
 extern bool basicos_lxqt_defaults(struct lxqt_panel_config *);
@@ -57,6 +58,7 @@ static const struct window_colors *theme(void) {
 struct font { const uint8_t *data; int width,height; };
 extern const uint8_t _binary_bold_glyph_start[], _binary_small_glyph_start[], _binary_mono_glyph_start[], _binary_title_glyph_start[];
 extern const uint8_t _binary_coast_rgb_start[], _binary_coast_rgb_end[];
+extern const uint8_t _binary_wordmark_alpha_start[], _binary_wordmark_alpha_end[];
 extern const uint8_t _binary_glyphs_map_start[], _binary_glyphs_map_end[];
 static const struct font bold={_binary_bold_glyph_start,16,17};
 static const struct font small={_binary_small_glyph_start,16,17}, mono={_binary_mono_glyph_start,9,19},
@@ -586,9 +588,15 @@ static uint32_t guest_pixels[800*600];
 static bool guest_visible,guest_window_grab,guest_server_decorated=true;
 enum { GUEST_X=112,GUEST_Y=89,GUEST_W=800,GUEST_H=600 };
 static unsigned guest_frame_client;
-enum { GUEST_LAYERS=24, GUEST_LAYER_PIXELS=800*600*3 };
+/* Store global layer pixels at canvas resolution once per SHM frame.
+   Keep logical rectangular geometry intact for Wayland pointer routing. */
+enum { GUEST_LAYERS=24, GUEST_LAYER_PIXELS=WIDTH*HEIGHT*3 };
 static uint32_t guest_layer_pool[GUEST_LAYER_PIXELS];
-static struct guest_layer_state {unsigned client,surface,order,x,y,w,h,offset;} guest_layers[GUEST_LAYERS];
+static struct ui_scale_axis guest_scale_x[WIDTH];
+static struct guest_layer_state {
+    unsigned client,surface,order,x,y,w,h,offset;
+    unsigned px,py,pw,ph;
+} guest_layers[GUEST_LAYERS];
 static unsigned guest_layer_used,layer_grab_client,layer_grab_surface;
 static bool lxqt_default_mode,lxqt_boot_finished,lxqt_boot_drawn;
 static unsigned lxqt_boot_phase;
@@ -634,7 +642,7 @@ void ui_guest_wayland_frame(const uint8_t *pixels,unsigned w,unsigned h,unsigned
 static void guest_layer_remove(unsigned slot){
     struct guest_layer_state *old=&guest_layers[slot];
     if(!old->client)return;
-    unsigned count=old->w*old->h,end=old->offset+count;
+    unsigned count=old->pw*old->ph,end=old->offset+count;
     memmove(guest_layer_pool+old->offset,guest_layer_pool+end,(guest_layer_used-end)*sizeof(uint32_t));
     for(unsigned i=0;i<GUEST_LAYERS;i++)
         if(guest_layers[i].client&&guest_layers[i].offset>=end)guest_layers[i].offset-=count;
@@ -661,21 +669,31 @@ void ui_guest_wayland_layer(const uint8_t *pixels,unsigned w,unsigned h,unsigned
     if(slot==GUEST_LAYERS)slot=free_slot;
     if(slot==GUEST_LAYERS)return;
     struct guest_layer_state *entry=&guest_layers[slot];
-    unsigned count=dw*dh;
-    bool changed=!entry->client||entry->x!=x||entry->y!=y||entry->w!=dw||entry->h!=dh||entry->order!=order;
-    if(entry->client&&(entry->w!=dw||entry->h!=dh))guest_layer_remove(slot);
+    /* Orders 4/5 are client-local subsurfaces of an 800x600 body,
+       not desktop layers; keep their coordinate space unchanged. */
+    unsigned px=x,py=y,pw=dw,ph=dh;
+    if(order<=3){
+        px=ui_scaled_edge(x,WIDTH,800);py=ui_scaled_edge(y,HEIGHT,600);
+        pw=ui_scaled_edge(x+dw,WIDTH,800)-px;
+        ph=ui_scaled_edge(y+dh,HEIGHT,600)-py;
+    }
+    if(!pw||!ph||pw>WIDTH||ph>HEIGHT)return;
+    unsigned count=pw*ph;
+    bool changed=!entry->client||entry->x!=x||entry->y!=y||entry->w!=dw||entry->h!=dh||entry->order!=order||
+        entry->px!=px||entry->py!=py||entry->pw!=pw||entry->ph!=ph;
+    if(entry->client&&(entry->pw!=pw||entry->ph!=ph)){
+        unsigned old_count=entry->pw*entry->ph;
+        if(count>GUEST_LAYER_PIXELS-guest_layer_used+old_count)return;
+        guest_layer_remove(slot);
+    }
     if(!entry->client){
         if(count>GUEST_LAYER_PIXELS-guest_layer_used)return;
         entry->offset=guest_layer_used;guest_layer_used+=count;
     }
     entry->client=client;entry->surface=surface;entry->order=order;
     entry->x=x;entry->y=y;entry->w=dw;entry->h=dh;
-    for(unsigned row=0;row<dh;row++)for(unsigned col=0;col<dw;col++){
-        const uint8_t *p=pixels+(row*h/dh)*stride+(col*w/dw)*4;
-        uint32_t value=((uint32_t)(opaque?255:p[3])<<24)|((uint32_t)p[2]<<16)|((uint32_t)p[1]<<8)|p[0];
-        uint32_t *dst=&guest_layer_pool[entry->offset+row*dw+col];
-        if(*dst!=value){*dst=value;changed=true;}
-    }
+    entry->px=px;entry->py=py;entry->pw=pw;entry->ph=ph;
+    if(ui_scale_bgra_cache(pixels,w,h,stride,opaque,guest_layer_pool+entry->offset,pw,ph,guest_scale_x))changed=true;
     if(changed){dirty=true;ui_draw();}
 }
 static bool guest_desktop_visible(void){
@@ -697,15 +715,14 @@ static void draw_guest_layers(unsigned min_order,unsigned max_order){
         for(unsigned i=0;i<GUEST_LAYERS;i++){
             const struct guest_layer_state *l=&guest_layers[i];
             if(!l->client||l->order!=order)continue;
-            unsigned x0=(l->x*WIDTH+799)/800,x1=((l->x+l->w)*WIDTH+799)/800;
-            unsigned y0=(l->y*HEIGHT+599)/600,y1=((l->y+l->h)*HEIGHT+599)/600;
-            for(unsigned y=y0;y<y1;y++)for(unsigned x=x0;x<x1;x++){
-                uint32_t p=guest_layer_pool[l->offset+(y*600/HEIGHT-l->y)*l->w+(x*800/WIDTH-l->x)];
+            for(unsigned row=0;row<l->ph;row++)for(unsigned col=0;col<l->pw;col++){
+                uint32_t p=guest_layer_pool[l->offset+row*l->pw+col];
                 unsigned a=p>>24;if(!a)continue;
-                if(a==255){canvas[y*WIDTH+x]=p&0xffffff;continue;}
-                uint32_t behind=canvas[y*WIDTH+x];unsigned out[3];
+                uint32_t *dst=canvas+(l->py+row)*WIDTH+l->px+col;
+                if(a==255){*dst=p&0xffffff;continue;}
+                uint32_t behind=*dst;unsigned out[3];
                 for(unsigned c=0;c<3;c++){unsigned v=((p>>(8*c))&255)+(((behind>>(8*c))&255)*(255-a)+127)/255;out[c]=v>255?255:v;}
-                canvas[y*WIDTH+x]=out[0]|(out[1]<<8)|(out[2]<<16);
+                *dst=out[0]|(out[1]<<8)|(out[2]<<16);
             }
         }
 }
@@ -2505,7 +2522,13 @@ static void lxqt_boot_line(void){
 }
 static void lxqt_boot_splash(void){
     box(0,0,WIDTH,HEIGHT,0x141517,255);
-    centered((struct area){0,0,WIDTH,HEIGHT},310,"BasicOS",title,0xf5f5f3);
+    enum { WORDMARK_W=300, WORDMARK_H=64 };
+    if((uintptr_t)_binary_wordmark_alpha_end-(uintptr_t)_binary_wordmark_alpha_start==WORDMARK_W*WORDMARK_H){
+        for(unsigned y=0;y<WORDMARK_H;y++)for(unsigned x=0;x<WORDMARK_W;x++){
+            unsigned a=_binary_wordmark_alpha_start[y*WORDMARK_W+x];
+            if(a){uint32_t *dst=canvas+(295+y)*WIDTH+(WIDTH-WORDMARK_W)/2+x;*dst=blend(*dst,0xf5f5f3,a);}
+        }
+    }else centered((struct area){0,0,WIDTH,HEIGHT},310,"BasicOS",title,0xf5f5f3);
     centered((struct area){0,0,WIDTH,HEIGHT},369,tr("Masaüstü hazırlanıyor…","Preparing desktop…"),small,0xa5a7aa);
     lxqt_boot_line();
 }
