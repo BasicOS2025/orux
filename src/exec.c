@@ -913,16 +913,35 @@ enum { ELF_WATCH_COUNT=64 };
 static struct { unsigned owner,mask; char path[ELF_TMP_PATH]; } elf_watches[ELF_WATCH_COUNT];
 static const char watch_limit_path[]="/proc/sys/fs/inotify/max_user_watches";
 /* exFAT has no POSIX mode field. Share directory modes across guest threads. */
-static struct { uint32_t cluster,mode; } elf_dir_modes[ELF_TMP_FILES];
-
-static bool elf_guest_owned_cluster(uint32_t cluster) {
-    for (unsigned i=0;i<ELF_TMP_FILES;i++)
-        if (cluster&&elf_dir_modes[i].cluster==cluster) return true;
+/* Boot-local ownership metadata identifies directories explicitly created
+   by the guest. Match both path and cluster, never infer ownership merely
+   from a writable prefix or a reused physical cluster. */
+static struct { uint32_t cluster,mode;char path[ELF_TMP_PATH]; } elf_dir_modes[ELF_TMP_FILES];
+static void elf_dir_record(const char *path,uint32_t cluster,unsigned mode){
+    if(!cluster||!path||!starts(path,"/tmp/")||strlen(path)>=ELF_TMP_PATH)return;
+    unsigned free_slot=ELF_TMP_FILES;
+    for(unsigned i=0;i<ELF_TMP_FILES;i++){
+        if(elf_dir_modes[i].cluster&&eq(elf_dir_modes[i].path,path)){
+            /* Only called after a successful creation (or designated kernel
+               runtime directory), so replacing this exact path is valid. */
+            free_slot=i;break;
+        }
+        if(!elf_dir_modes[i].cluster&&free_slot==ELF_TMP_FILES)free_slot=i;
+    }
+    if(free_slot==ELF_TMP_FILES)return;
+    elf_dir_modes[free_slot].cluster=cluster;
+    elf_dir_modes[free_slot].mode=mode&0777u;
+    strcopy(elf_dir_modes[free_slot].path,path,ELF_TMP_PATH);
+}
+static bool elf_guest_owned_dir(uint32_t cluster,const char *path) {
+    if(!path||!cluster)return false;
+    for(unsigned i=0;i<ELF_TMP_FILES;i++)
+        if(elf_dir_modes[i].cluster==cluster&&eq(elf_dir_modes[i].path,path))return true;
     return false;
 }
-static uint32_t elf_dir_mode(uint32_t cluster) {
-    for (unsigned i=0;i<ELF_TMP_FILES;i++)
-        if (cluster&&elf_dir_modes[i].cluster==cluster) return elf_dir_modes[i].mode;
+static uint32_t elf_dir_mode(uint32_t cluster,const char *path) {
+    if(path&&cluster)for(unsigned i=0;i<ELF_TMP_FILES;i++)
+        if(elf_dir_modes[i].cluster==cluster&&eq(elf_dir_modes[i].path,path))return elf_dir_modes[i].mode;
     return 0755;
 }
 #ifdef ORUX_TRACE_ELF
@@ -10959,17 +10978,13 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     int64_t result;
                     if (!path) result=-14;
                     else if (!elf_resolve_at_path(vm,at?r[DI]:UINT64_MAX-99,path,absolute)) result=-2;
-                    else result=elf_mkdir_path(absolute);
-                    if (!result) {
+                    else{
                         struct exfat_node dir;
-                        if (disk_system_stat(absolute,&dir)&&dir.directory) {
-                            for (unsigned i=0;i<ELF_TMP_FILES;i++) {
-                                if (elf_dir_modes[i].cluster&&elf_dir_modes[i].cluster!=dir.cluster) continue;
-                                elf_dir_modes[i].cluster=dir.cluster;
-                                elf_dir_modes[i].mode=r[at?DX:SI]&0755;
-                                break;
-                            }
-                        }
+                        bool existed=disk_system_stat(absolute,&dir);
+                        result=elf_mkdir_path(absolute);
+                        if(!result&&!existed&&guest_uid(vm)!=65534u&&
+                           disk_system_stat(absolute,&dir)&&dir.directory)
+                            elf_dir_record(absolute,dir.cluster,(unsigned)r[at?DX:SI]&0755u);
                     }
                     r[AX]=(uint64_t)result;
                 } else if (r[AX]==8) {
@@ -11547,19 +11562,24 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             int tmp=elf_tmp_find(path,false);
                             if(tmp&&!symlink)virtual_mode=0100000|elf_tmp_files[tmp-1].mode;
                             else if(elf_disk_executable(path,node))virtual_mode=0100755;
-                            guest_owned=starts(path,"/tmp/")||elf_guest_owned_cluster(node->cluster);
+                            if(node->directory){
+                                guest_owned=elf_guest_owned_dir(node->cluster,path);
+                                virtual_mode=0040000|elf_dir_mode(node->cluster,path);
+                            }else guest_owned=tmp&&elf_tmp_files[tmp-1].guest_owned;
                         }
                         else if (at&&path&&!*path&&(r[10]&0x1000)&&r[DI]>=3&&r[DI]<ELF_FD_LIMIT&&vm->linux_files[r[DI]-3].open){
                             const struct elf_file *f=&vm->linux_files[r[DI]-3];
                             tmp_identity=tmp_fd_stat(f,&temporary);node=&temporary;
                             guest_owned=tmp_identity?tmp_identity->guest_owned:f->memfd;
                             if(tmp_identity)virtual_mode=0100000|tmp_identity->mode;
+                            if(node->directory){guest_owned=elf_guest_owned_dir(node->cluster,f->path);virtual_mode=0040000|elf_dir_mode(node->cluster,f->path);}
                             virtual_dir=f->proc_dir_kind;
                         }
                     } else if (r[DI]>=3&&r[DI]<ELF_FD_LIMIT&&vm->linux_files[r[DI]-3].open){
                         const struct elf_file *f=&vm->linux_files[r[DI]-3];
                         tmp_identity=tmp_fd_stat(f,&temporary);node=&temporary;
                         if(tmp_identity){guest_owned=tmp_identity->guest_owned;virtual_mode=0100000|tmp_identity->mode;}
+                        if(node->directory){guest_owned=elf_guest_owned_dir(node->cluster,f->path);virtual_mode=0040000|elf_dir_mode(node->cluster,f->path);}
                         virtual_dir=f->proc_dir_kind;
                         if(vm->linux_files[r[DI]-3].random_device)virtual_mode=0020444;
                         else if(!tmp_identity&&elf_disk_executable(f->path,node))virtual_mode=0100755;
@@ -11574,8 +11594,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         put_pointer(out+16,virtual_dir?proc_dir_links(vm,virtual_dir):node->directory?2:
                                     tmp_identity&&!tmp_identity->path[0]?0:1,8);
                         put_u32(out+24,virtual_mode?virtual_mode:symlink?0120777:node->directory?
-                                (0040000|elf_dir_mode(node->cluster)):0100644);
-                        if(node->directory) guest_owned=elf_guest_owned_cluster(node->cluster);
+                                0040755:0100644);
                         if (!path_based&&r[DI]>=3&&r[DI]<ELF_FD_LIMIT) {
                             const struct elf_file *f=&vm->linux_files[r[DI]-3];
                             guest_owned=guest_owned||f->memfd||(f->temporary&&starts(elf_tmp_files[f->temp_slot-1].path,"/tmp/"));
@@ -11661,18 +11680,17 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             put_u32(out+4,4096);
                             put_u32(out+16,virtual_dir?proc_dir_links(vm,virtual_dir):node.directory?2:
                                       tmp_identity&&!tmp_identity->path[0]?0:1);
-                            bool guest_owned=(tmp_identity&&tmp_identity->guest_owned)||elf_guest_owned_cluster(node.cluster)||(*path&&starts(absolute,"/tmp/"));
-                            if (!*path&&r[DI]>=3&&r[DI]<ELF_FD_LIMIT) {
-                                const struct elf_file *f=&vm->linux_files[r[DI]-3];
-                                guest_owned=guest_owned||f->memfd||(f->temporary&&starts(elf_tmp_files[f->temp_slot-1].path,"/tmp/"));
-                            }
-                            put_u32(out+20,guest_owned?ELF_GUEST_UID:0);
-                            put_u32(out+24,guest_owned?ELF_GUEST_GID:0);
                             const char *mode_path=*path?absolute:
                                 r[DI]>=3&&r[DI]<ELF_FD_LIMIT?vm->linux_files[r[DI]-3].path:NULL;
                             if(mode_path&&eq(mode_path,"/proc/self/exe"))mode_path=vm->elf_path;
                             int temp=mode_path?elf_tmp_find(mode_path,false):0;
-                            put_pointer(out+28,node.directory?(0040000|elf_dir_mode(node.cluster)):
+                            bool guest_owned=node.directory?elf_guest_owned_dir(node.cluster,mode_path):
+                                (tmp_identity&&tmp_identity->guest_owned)||(temp&&elf_tmp_files[temp-1].guest_owned);
+                            if(!node.directory&&!*path&&r[DI]>=3&&r[DI]<ELF_FD_LIMIT)
+                                guest_owned=guest_owned||vm->linux_files[r[DI]-3].memfd;
+                            put_u32(out+20,guest_owned?ELF_GUEST_UID:0);
+                            put_u32(out+24,guest_owned?ELF_GUEST_GID:0);
+                            put_pointer(out+28,node.directory?(0040000|elf_dir_mode(node.cluster,mode_path)):
                                 tmp_identity?(0100000|tmp_identity->mode):
                                 temp?(0100000|elf_tmp_files[temp-1].mode):
                                 elf_disk_executable(mode_path,&node)?0100755:0100644,2);
@@ -13884,12 +13902,11 @@ static void execute_source(const struct executable *source) {
         for (;divisor;divisor/=10) limit->data[limit->length++]='0'+(n/divisor)%10;
         limit->data[limit->length++]='\n';
     }
-    memset(elf_dir_modes,0,sizeof(elf_dir_modes));
     (void)disk_system_mkdir("/tmp");
     (void)disk_system_mkdir("/tmp/orux-runtime");
     struct exfat_node runtime_dir;
     if(disk_system_stat("/tmp/orux-runtime",&runtime_dir)&&runtime_dir.directory) {
-        elf_dir_modes[0].cluster=runtime_dir.cluster;elf_dir_modes[0].mode=0700;
+        elf_dir_record("/tmp/orux-runtime",runtime_dir.cluster,0700);
     }
     /* Linux /proc/self/exe and AT_EXECFN must report an absolute guest
        executable path even when the shell found an installed basename. */
