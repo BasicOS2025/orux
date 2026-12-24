@@ -211,7 +211,7 @@ struct vm {
     uint64_t elf_signal_mask;
     unsigned null_stdio,elf_closed_stdio, linux_thread_serial;
     unsigned linux_thread_count, linux_current_thread;
-    bool elf_child_process;
+    bool elf_child_process,elf_chrome_zygote;
     uint64_t process_retired,elf_start_ticks;
     /* Bounded I/O response credits; never alter wall-clock time. */
     unsigned net_io_credit,net_thread_credit,net_preferred_tid;
@@ -3290,7 +3290,7 @@ static int elf_message(struct vm *vm,uint64_t fd,uint64_t ptr,unsigned flags,boo
 
 static void elf_net_progress(struct vm *vm,bool received) {
     vm->net_io_credit=256;
-    if(received){vm->net_preferred_tid=vm->cpu.tid;vm->net_thread_credit=8;}
+    if(received){vm->net_preferred_tid=vm->cpu.tid;vm->net_thread_credit=16;}
 }
 static int inet_call(struct vm *vm,struct inet_endpoint *e,uint64_t *r) {
     unsigned op=r[AX];
@@ -6751,7 +6751,15 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
     bool integrated_browser=large_fresh&&parent->elf_path&&
         eq(parent->elf_path,"/usr/bin/basicos-lxqt-session")&&
         eq(exec_target,"/opt/google/chrome/chrome");
-    size_t target_physical=compact_same?(64u<<20):same_layout?((512u<<20)-shared):
+    bool chrome_zygote=false;
+    if(eq(exec_target,"/opt/google/chrome/chrome"))
+        for(unsigned i=0;i<exec_count;i++)
+            if(eq(exec_strings+exec_offsets[i],"--type=zygote"))chrome_zygote=true;
+    /* Both real zygotes had ~179 MiB committed before entering the
+       sandbox namespace. Leave around 31 MiB extra for each rather than
+       reserving 48 MiB; utility and renderer images remain unchanged. */
+    bool compact_zygote=chrome_zygote&&same_layout&&shared&&shared<(448u<<20);
+    size_t target_physical=compact_same?(64u<<20):same_layout?(((compact_zygote?496u:512u)<<20)-shared):
         large_fresh?((integrated_browser?1472u:1536u)<<20):large_target?(512u<<20):small_service?(32u<<20):compact_exec?(64u<<20):compact_qt?(128u<<20):(144u<<20);
     size_t high_slice=(high_remaining<target_physical?high_remaining:target_physical)&~(size_t)4095;
     size_t minimum=ELF_STACK_BYTES+image_bytes-shared;
@@ -6873,7 +6881,7 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
     strcopy(task->elf_cwd,guest_cwd_const(forked),sizeof(task->elf_cwd));
     task->elf_fs_sealed=guest_fs_sealed(forked);
     task->linux_thread_serial=task->pid-1;
-    task->elf_child_process=true;
+    task->elf_child_process=true;task->elf_chrome_zygote=chrome_zygote;
     task->userns=forked->userns;
     strcopy(slot->exec_path,exec_target,sizeof(slot->exec_path));
     task->elf_path=slot->exec_path;
@@ -7077,10 +7085,25 @@ static bool elf_schedule_peers(struct vm *root){
     unsigned since_input=0;
     for(unsigned k=0;k<RENDER_SLOTS;k++)if(render_slots[k].active){
         struct render_slot *slot=&render_slots[k];
-        /* Closely bounded weighted round robin after genuine socket I/O.
-           Every live process still receives its normal scheduling turn. */
-        unsigned quanta=slot->task.net_io_credit?4:1;
-        if(slot->task.net_io_credit)--slot->task.net_io_credit;
+        /* Approximate per-runnable-thread fairness within bounded
+           process rounds. The measured Chrome browser has 30+ threads;
+           giving it the same single quantum as each one-thread desktop
+           service starves its TLS verification and UI. Keep one turn
+           for every peer, up to four for a busy multithreaded process.
+           A thread that has just received bytes may use up to eight
+           while processing a protocol record, without changing clocks. */
+        unsigned runnable=0;
+        if(slot->task.elf_space)
+            for(unsigned t=0;t<slot->task.linux_thread_count&&t<ELF_THREADS;t++)
+                if(slot->task.elf_space->threads[t].active&&!slot->task.elf_space->threads[t].waiting)
+                    ++runnable;
+        unsigned quanta=1+runnable/4;
+        if(quanta>4)quanta=4;
+        if(slot->task.net_io_credit){
+            if(quanta<4)quanta=4;
+            if(slot->task.net_thread_credit)quanta=8;
+            --slot->task.net_io_credit;
+        }
         for(unsigned q=0;q<quanta&&slot->active;q++){
             renderer_step(slot);
             if(++since_input==4){
@@ -7138,7 +7161,15 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
     }
     size_t room=(size_t)(root->elf_map_limit-root->elf_map_next);
     if(private_used>SIZE_MAX-high||high+private_used>SIZE_MAX-(64u<<20))return -12;
-    size_t need=private_used+high+(64u<<20);
+    /* The measured Chrome zygotes use regular fork before or during
+       namespace bootstrap, not always CLONE_NEWPID on that first call.
+       Preserve the entire distinct private copy and 32 MiB growth for
+       these non-isolated bootstrap children; isolated renderer targets
+       keep the existing larger growth and COW selection. */
+    bool zygote_bootstrap=parent->elf_chrome_zygote&&
+        !(parent->pid_namespace&&(flags&UINT64_C(0x20000000)))&&shared&&
+        private_used>=(128u<<20)&&private_used<=(192u<<20);
+    size_t need=private_used+high+((zygote_bootstrap?32u:64u)<<20);
     /* The full copy is mandatory; the 64 MiB growth margin is aspirational.
        A physically real smaller arena may still launch the process with at
        least 8 MiB additional growth, rather than failing on its margin. */
@@ -7168,7 +7199,10 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
     print(" root free MiB ");number(room>>20);
     print(" high free MiB ");number(high_remaining>>20);
     print(" slots ");number(available);print(" low private MiB ");number(private_used>>20);
-    print(" high backing MiB ");number(high>>20);print("\n");
+    print(" high backing MiB ");number(high>>20);
+    if(parent->elf_chrome_zygote){print(" zygote namespace ");number(parent->pid_namespace);
+        print(" clone flags ");print_guest_address(flags);}
+    print("\n");
     int retired=arena_find_retired(minimum,parent);
     if(retired<0&&(!high_arena||minimum>high_remaining)&&
        (room<=reserve||minimum>room-reserve)){
