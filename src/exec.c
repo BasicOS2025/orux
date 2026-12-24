@@ -211,7 +211,7 @@ struct vm {
     bool elf_fs_sealed,*elf_shared_seal,elf_vfork_child;
     uint64_t elf_signal_mask;
     unsigned null_stdio,elf_closed_stdio,elf_stdio_cloexec, linux_thread_serial;
-    unsigned elf_stdio_pty[3];
+    unsigned elf_stdio_socket[3];
     unsigned linux_thread_count, linux_current_thread;
     bool elf_child_process,elf_chrome_zygote,elf_execed_since_fork;
     uint64_t process_retired,elf_start_ticks;
@@ -513,6 +513,7 @@ static struct elf_socket {
     unsigned rights_count;
     struct elf_file rights[16];
     unsigned peer, length, offset, references, flags, wayland,pty;
+    uint32_t pipe_inode;bool pipe;
     uint16_t read_epoch,write_epoch;
     bool pointer_event_pending;
     unsigned sender_pid,sender_pidns,sender_local_pid;
@@ -531,6 +532,7 @@ static struct elf_socket {
     uint64_t counter;
     uint8_t data[16384];
 } elf_sockets[ELF_FD_SLOTS];
+static uint32_t elf_pipe_serial __attribute__((unused));
 /* A native virtual PTY pair owns two ordinary, bounded byte queues.
    The master holds one slave reference until the last master closes.
    Session/foreground-process signal delivery is a separate ABI layer. */
@@ -721,7 +723,24 @@ static int elf_wayland_send(struct elf_socket *socket,const uint8_t *data,size_t
     return elf_wayland_send_fds(socket,data,size,pixels?&fd:NULL,pixels?1:0);
 }
 enum { ELF_TMP_FILES=1024, ELF_TMP_PATH=256, ELF_TMP_CAPACITY=16384 };
-struct elf_tmp_file { char path[ELF_TMP_PATH]; uint8_t local[ELF_TMP_CAPACITY],*data; size_t length,capacity; unsigned refs; uint32_t inode; uint16_t mode; bool used,symlink,mapped,guest_owned,global_data; };
+struct elf_stamp { int64_t sec; uint32_t nsec; };
+ #ifdef __x86_64__
+static uint64_t epoch_ns;
+#endif
+static bool elf_wall_stamp(struct elf_stamp *out){
+    #ifdef __x86_64__
+    uint64_t sec,ns,epoch;
+    if(!elf_monotonic_time(&sec,&ns)||(!epoch_ns&&!rtc_epoch(&epoch)))return false;
+    uint64_t elapsed=sec*1000000000+ns;
+    if(!epoch_ns)epoch_ns=epoch*1000000000-elapsed;
+    uint64_t now=epoch_ns+elapsed;
+    *out=(struct elf_stamp){(int64_t)(now/1000000000),(uint32_t)(now%1000000000)};
+    #else
+    uint64_t epoch;if(!rtc_epoch(&epoch))return false;*out=(struct elf_stamp){(int64_t)epoch,0};
+    #endif
+    return true;
+}
+struct elf_tmp_file { char path[ELF_TMP_PATH]; struct elf_stamp atime,mtime,ctime; uint8_t local[ELF_TMP_CAPACITY],*data; size_t length,capacity; unsigned refs; uint32_t inode; uint16_t mode; bool used,symlink,mapped,guest_owned,global_data; };
 /* Named tmpfs data belongs to the boot, not one ELF invocation. Small
    files live in their own static slot; larger files reserve pages at the
    unused bottom of the high physical arena. Process allocations continue
@@ -962,6 +981,15 @@ static unsigned elf_trace_count;
 static unsigned chrome_syscall_trace;
 #endif
 
+/* Keep timestamps on the actual boot-local file identity, including across
+   separate root invocations. Synthetic kernel files stay immutable. */
+static void elf_tmp_changed(struct elf_tmp_file *f,unsigned mask){
+    struct elf_stamp now;
+    if(!f->guest_owned||!elf_wall_stamp(&now))return;
+    if(mask&1)f->atime=now;
+    if(mask&2)f->mtime=now;
+    if(mask&4)f->ctime=now;
+}
 static int elf_tmp_find(const char *path,bool create) {
     if (!path) return 0;
     size_t length=strlen(path);
@@ -990,6 +1018,7 @@ static int elf_tmp_find(const char *path,bool create) {
     file->guest_owned=starts(path,"/tmp/");
     file->mode=0644;
     file->used=true;
+    elf_tmp_changed(file,7);
     return (int)free_slot+1;
 }
 static bool elf_maps_append(struct elf_tmp_file *file,const char *text) {
@@ -1124,6 +1153,7 @@ static int elf_tmp_chmod(struct vm *vm,struct elf_tmp_file *file,uint64_t mode){
     if(guest_uid(vm)==65534u)return -1;
     if(file->symlink||(mode&07000u))return -95;
     file->mode=(uint16_t)(mode&0777u);
+    elf_tmp_changed(file,4);
     return 0;
 }
 static bool elf_tmp_stat(const char *path,struct exfat_node *node) {
@@ -1183,7 +1213,9 @@ static int elf_tmp_move(const char *path,const char *dest) {
             elf_tmp_maybe_discard(&elf_tmp_files[old-1]);
         }
         strcopy(elf_tmp_files[slot-1].path,dest,ELF_TMP_PATH);
+        elf_tmp_changed(&elf_tmp_files[slot-1],4);
     } else {
+        elf_tmp_changed(&elf_tmp_files[slot-1],4);
         elf_tmp_files[slot-1].path[0]=0;
         elf_tmp_maybe_discard(&elf_tmp_files[slot-1]);
     }
@@ -1451,8 +1483,15 @@ static uint64_t elf_map_private_tmp(struct vm *vm,const struct elf_tmp_file *fil
     return start;
 }
 static unsigned elf_fd_socket(const struct vm *vm,uint64_t fd){
-    return fd<3?vm->elf_stdio_pty[fd]:
+    return fd<3?vm->elf_stdio_socket[fd]:
         fd<ELF_FD_LIMIT&&vm->linux_files[fd-3].open?vm->linux_files[fd-3].socket:0;
+}
+static bool elf_pipe_stat(const struct vm *vm,uint64_t fd,struct exfat_node *node,unsigned *mode){
+    unsigned id=elf_fd_socket(vm,fd);
+    if(!id||!elf_sockets[id-1].pipe)return false;
+    memset(node,0,sizeof(*node));node->cluster=elf_sockets[id-1].pipe_inode;
+    *mode=0010600;
+    return true;
 }
 static void elf_pty_session_end(const struct vm *vm){
     if(vm->elf_session_id!=vm->pid)return;
@@ -1461,26 +1500,26 @@ static void elf_pty_session_end(const struct vm *vm){
         elf_ptys[i].session_id=elf_ptys[i].foreground_group=elf_ptys[i].session_pidns=0;
     }
 }
-static void elf_pty_stdio_drop(struct vm *vm){
+static void elf_socket_stdio_drop(struct vm *vm){
     for(unsigned fd=0;fd<3;fd++){
-        unsigned id=vm->elf_stdio_pty[fd];vm->elf_stdio_pty[fd]=0;
+        unsigned id=vm->elf_stdio_socket[fd];vm->elf_stdio_socket[fd]=0;
         if(id)elf_socket_close(id);
     }
 }
-static void elf_pty_stdio_ref(const struct vm *vm){
-    for(unsigned fd=0;fd<3;fd++)if(vm->elf_stdio_pty[fd])
-        ++elf_sockets[vm->elf_stdio_pty[fd]-1].references;
+static void elf_socket_stdio_ref(const struct vm *vm){
+    for(unsigned fd=0;fd<3;fd++)if(vm->elf_stdio_socket[fd])
+        ++elf_sockets[vm->elf_stdio_socket[fd]-1].references;
 }
 static unsigned elf_stdio(const struct vm *vm,uint64_t fd) {
     fd=(uint32_t)fd;
-    if (fd<3&&vm->elf_stdio_pty[fd]) return 0;
+    if (fd<3&&vm->elf_stdio_socket[fd]) return 0;
     if (fd<3&&(vm->null_stdio&(1u<<fd))) return 4;
     if (fd<3) return (vm->elf_closed_stdio&(1u<<fd))?0:(unsigned)fd+1;
     return fd<ELF_FD_LIMIT&&vm->linux_files[fd-3].open?vm->linux_files[fd-3].stdio:0;
 }
 
 static bool elf_fd_valid(const struct vm *vm,uint64_t fd){
-    return fd<3?(elf_stdio(vm,fd)!=0||vm->elf_stdio_pty[fd]!=0):
+    return fd<3?(elf_stdio(vm,fd)!=0||vm->elf_stdio_socket[fd]!=0):
         fd<ELF_FD_LIMIT&&vm->linux_files[fd-3].open;
 }
 static int elf_dup(struct vm *vm,uint64_t fd,uint64_t minimum,bool cloexec) {
@@ -1701,7 +1740,6 @@ static unsigned elf_thread_wake(struct vm *vm,uint64_t address,unsigned count,ui
 }
 #ifdef __x86_64__
 static bool elf_monotonic_time(uint64_t *seconds,uint64_t *nanoseconds);
-static uint64_t epoch_ns;
 static int elf_deadline(struct vm *vm,uint64_t ptr,bool absolute,bool realtime,uint64_t *out) {
     const uint8_t *ts=read_memory(vm,ptr,16);
     if (!ts) return -14;
@@ -3379,6 +3417,7 @@ static int elf_message(struct vm *vm,uint64_t fd,uint64_t ptr,unsigned flags,boo
     unsigned id=vm->linux_files[fd-3].socket;
     if (!id) return -88;
     struct elf_socket *s=&elf_sockets[id-1];
+    if(s->pipe)return -88;
     if (s->event||s->notify||s->listening) return -95;
     uint8_t *msg=memory_access(vm,ptr,56,!send,NULL);
     if (!msg) return -14;
@@ -3828,6 +3867,36 @@ static int64_t elf_pty_read(struct vm *vm,struct elf_socket *s,uint64_t addr,siz
     memcpy(out,s->data,n);unsigned before=s->length;s->length-=(unsigned)n;
     memmove(s->data,s->data+n,s->length);elf_socket_consumed(s,before);return n;
 }
+enum { ELF_PIPE_ATOMIC=4096 };
+static int64_t elf_pipe_write(struct elf_socket *s,const uint8_t *data,size_t n,bool atomic){
+    if((s->flags&3)!=1)return -9;
+    if(!n)return 0;
+    if(!s->peer)return -32; /* EPIPE; process signal delivery is separate */
+    if(!data)return -14;
+    struct elf_socket *reader=&elf_sockets[s->peer-1];
+    size_t room=sizeof(reader->data)-reader->length;
+    if(!room||(atomic&&room<n))return -11;
+    if(n>room)n=room;
+    memcpy(reader->data+reader->length,data,n);reader->length+=(unsigned)n;++reader->read_epoch;
+    return (int64_t)n;
+}
+static int64_t elf_pipe_read(struct vm *vm,struct elf_socket *s,uint64_t addr,size_t n){
+    if((s->flags&3)!=0)return -9;
+    if(!n)return 0;
+    if(!s->length)return s->peer?-11:0;
+    if(n>s->length)n=s->length;
+    uint8_t *out=memory(vm,addr,n);if(!out)return -14;
+    memcpy(out,s->data,n);unsigned before=s->length;s->length-=(unsigned)n;
+    memmove(s->data,s->data+n,s->length);
+    if(s->peer&&before>sizeof(s->data)-ELF_PIPE_ATOMIC&&s->length<=sizeof(s->data)-ELF_PIPE_ATOMIC)
+        ++elf_sockets[s->peer-1].write_epoch;
+    return (int64_t)n;
+}
+static __attribute__((unused)) unsigned elf_pipe_ready(struct elf_socket *s){
+    if((s->flags&3)==0)return (s->length?1u:0u)|(!s->peer?16u:0u);
+    if(!s->peer)return 8u;
+    return sizeof(s->data)-elf_sockets[s->peer-1].length>=ELF_PIPE_ATOMIC?4u:0u;
+}
 static __attribute__((unused)) unsigned elf_pty_ready(struct elf_socket *s){
     struct elf_pty *p=&elf_ptys[s->pty-1];bool master=elf_pty_master(s,p);
     bool connected=s->peer&&(!master||elf_sockets[s->peer-1].references>1);
@@ -3914,6 +3983,24 @@ static int64_t elf_local_vector(struct vm *vm,const uint64_t *r) {
     struct elf_socket *socket=sid?&elf_sockets[sid-1]:NULL;
     if(socket&&(socket->event||socket->notify||socket->packet||socket->netlink||socket->listening)) return -95;
     if(socket&&((writing&&(socket->flags&3)==0)||(!writing&&(socket->flags&3)==1))) return -9;
+    /* For writev <= PIPE_BUF the entire vector must fit before the first
+       byte is queued. Validate each source first, not merely the first iov. */
+    bool pipe_vector_atomic=false;
+    if(socket&&socket->pipe&&writing){
+        uint64_t requested=0;
+        for(uint64_t i=0;i<count;i++){
+            if(r[SI]>UINT64_MAX-16*i)return -14;
+            const uint8_t *v=read_memory(vm,r[SI]+16*i,16);if(!v)return -14;
+            uint64_t addr=disk_le64(v),len=disk_le64(v+8);
+            if(len>INT32_MAX||requested>INT32_MAX-len)return -22;
+            if(len&&!read_memory(vm,addr,len))return -14;
+            requested+=len;
+        }
+        pipe_vector_atomic=requested<=ELF_PIPE_ATOMIC;
+        if(requested&&!socket->peer)return -32;
+        if(requested&&requested<=ELF_PIPE_ATOMIC&&
+           requested>sizeof(socket->data)-elf_sockets[socket->peer-1].length)return -11;
+    }
     if(stream&&((writing&&stream==1)||(!writing&&(stream==2||stream==3)))) return -9;
     if(file&&!socket&&!stream&&((writing&&file->readonly)||(!writing&&(file->open_flags&3)==1))) return -9;
     uint8_t wlbuf[ORUX_WL_WIRE]; unsigned wlcount=0;
@@ -3928,7 +4015,11 @@ static int64_t elf_local_vector(struct vm *vm,const uint64_t *r) {
         if(!buf) return total?(int64_t)total:-14;
         size_t n=(size_t)len;
         if(socket) {
-            if(socket->pty){
+            if(socket->pipe){
+                int64_t moved=writing?elf_pipe_write(socket,buf,n,pipe_vector_atomic):elf_pipe_read(vm,socket,addr,n);
+                if(moved<=0)return total?(int64_t)total:moved;
+                n=(size_t)moved;
+            }else if(socket->pty){
                 int64_t moved=writing?elf_pty_write(socket,buf,n):elf_pty_read(vm,socket,addr,n);
                 if(moved<=0)return total?(int64_t)total:moved;
                 n=(size_t)moved;
@@ -3966,11 +4057,12 @@ static int64_t elf_local_vector(struct vm *vm,const uint64_t *r) {
                 if(offset>tmp->length)memset(tmp->data+tmp->length,0,offset-tmp->length);
                 memcpy(tmp->data+offset,buf,n);
                 if(tmp->length<offset+n)tmp->length=(size_t)(offset+n);
+                if(n)elf_tmp_changed(tmp,6);
                 file->node.length=tmp->length;elf_notify(tmp->path,2);
             } else {
                 uint64_t left=offset<tmp->length?tmp->length-offset:0;
                 if(n>left)n=(size_t)left;
-                if(n)memcpy(buf,tmp->data+offset,n);
+                if(n){memcpy(buf,tmp->data+offset,n);elf_tmp_changed(tmp,1);}
             }
         } else if(file->memfd) {
             uint64_t left=offset<file->mem_size?file->mem_size-offset:0;
@@ -7467,7 +7559,7 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
         task->elf_closed_stdio=forked->elf_closed_stdio|forked->elf_stdio_cloexec;
         task->elf_stdio_cloexec=0;
         for(unsigned fd=0;fd<3;fd++)if(!(forked->elf_stdio_cloexec&(1u<<fd))){
-            task->elf_stdio_pty[fd]=forked->elf_stdio_pty[fd];forked->elf_stdio_pty[fd]=0;
+            task->elf_stdio_socket[fd]=forked->elf_stdio_socket[fd];forked->elf_stdio_socket[fd]=0;
         }
         for (unsigned i=0;i<ELF_FD_SLOTS;i++) {
             struct elf_file *f=&forked->linux_files[i];
@@ -7584,7 +7676,7 @@ static void renderer_step(struct render_slot *slot) {
         if(loaded){
             nested_cow_clear(index);
             for(unsigned i=0;i<ELF_FD_SLOTS;i++)drop_file(&previous_task.linux_files[i]);
-            elf_pty_stdio_drop(&previous_task);
+            elf_socket_stdio_drop(&previous_task);
             elf_spill_retire(&previous_space);
             elf_watch_clear_space(&previous_space);
             if(!consumed)arena_retire(old_arena,old_bytes);
@@ -7601,7 +7693,7 @@ static void renderer_step(struct render_slot *slot) {
             elf_pty_session_end(&previous_task);
             nested_cow_clear(index);
             for(unsigned i=0;i<ELF_FD_SLOTS;i++)drop_file(&previous_task.linux_files[i]);
-            elf_pty_stdio_drop(&previous_task);
+            elf_socket_stdio_drop(&previous_task);
             elf_spill_retire(&previous_space);
             elf_watch_clear_space(&previous_space);
             slot->active=false;slot->status=9;slot->arena_storage=NULL;slot->arena_bytes=0;
@@ -7618,7 +7710,7 @@ static void renderer_step(struct render_slot *slot) {
                 elf_pty_session_end(&previous_task);
                 nested_cow_clear(index);
                 for(unsigned i=0;i<ELF_FD_SLOTS;i++)drop_file(&previous_task.linux_files[i]);
-            elf_pty_stdio_drop(&previous_task);
+            elf_socket_stdio_drop(&previous_task);
                 slot->active=false;slot->status=4;
                 elf_spill_retire(&previous_space);
                 elf_watch_clear_space(&previous_space);
@@ -7652,7 +7744,7 @@ static void renderer_step(struct render_slot *slot) {
     }
     tmp_unlock_owner(task->pid,0);
     for(unsigned i=0;i<ELF_FD_SLOTS;i++) drop_file(&task->linux_files[i]);
-    elf_pty_session_end(task);elf_pty_stdio_drop(task);
+    elf_pty_session_end(task);elf_socket_stdio_drop(task);
     slot->status=ok?(task->cpu.exit_code&255u)<<8:4;
     slot->active=false;
     elf_watch_clear_space(space);
@@ -8013,7 +8105,7 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
         slot->arena_storage=NULL;slot->arena_bytes=0;
         root->elf_map_limit=prior_limit;high_remaining=prior_high;return -12;
     }
-    elf_pty_stdio_ref(child);
+    elf_socket_stdio_ref(child);
     for(unsigned i=0;i<ELF_FD_SLOTS;i++){
         struct elf_file *f=&child->linux_files[i];if(!f->open)continue;
         if(f->socket)++elf_sockets[f->socket-1].references;
@@ -8052,7 +8144,7 @@ static int elf_shared_vfork(struct vm *parent,uint64_t flags,uint64_t stack,uint
     child.cpu.r[AX]=0;child.cpu.r[SP]=stack;
     child.linux_thread_count=child.linux_current_thread=0;child.linux_clear_tid=0;
     if(flags&set_tls)child.linux_fs_base=tls;
-    elf_pty_stdio_ref(&child);
+    elf_socket_stdio_ref(&child);
     for(unsigned i=0;i<ELF_FD_SLOTS;i++){
         struct elf_file *f=&child.linux_files[i];if(!f->open)continue;
         if(f->socket)++elf_sockets[f->socket-1].references;
@@ -8068,7 +8160,7 @@ static int elf_shared_vfork(struct vm *parent,uint64_t flags,uint64_t stack,uint
     exec_pending=false;
     if(!slot->active){tmp_unlock_owner(child.pid,0);elf_pty_session_end(&child);}
     for(unsigned i=0;i<ELF_FD_SLOTS;i++)drop_file(&child.linux_files[i]);
-    elf_pty_stdio_drop(&child);
+    elf_socket_stdio_drop(&child);
     if(did_exec&&!slot->active)return -12;
     slot->pid=child.pid;slot->parent_pid=parent->pid;slot->pid_for_parent=child.pid;slot->wait_group=child.elf_process_group;
     slot->status=exited?(child.cpu.exit_code&255u)<<8:4;
@@ -8295,7 +8387,7 @@ static int elf_fork(struct vm *parent,uint64_t flags,uint64_t child_tid_address,
         if(scratch_private)arena_retire(scratch_private,scratch_private_room);
         arena_reclaim_root_tail(NULL);return -12;
     }
-    elf_pty_stdio_ref(&child);
+    elf_socket_stdio_ref(&child);
     for (unsigned i=0;i<ELF_FD_SLOTS;++i)
         if (child.linux_files[i].open&&child.linux_files[i].socket)
             ++elf_sockets[child.linux_files[i].socket-1].references;
@@ -8333,7 +8425,7 @@ static int elf_fork(struct vm *parent,uint64_t flags,uint64_t child_tid_address,
     for (unsigned i=0;i<ELF_FD_SLOTS;++i)
         if (child.linux_files[i].open&&child.linux_files[i].socket)
             elf_socket_close(child.linux_files[i].socket);
-    elf_pty_stdio_drop(&child);
+    elf_socket_stdio_drop(&child);
     slot->pid=child.pid;slot->parent_pid=parent->pid;slot->pid_for_parent=child.pid;slot->wait_group=child.elf_process_group;
     /* The synchronous pre-exec image has been abandoned. A failed
        replacement must never report exit 0 to its waiting parent. */
@@ -8409,6 +8501,7 @@ static bool proc_fd_target(struct vm *vm,const char *path,struct exfat_node *nod
     if(!path||strlen(path)<sizeof(prefix)||memcmp(path,prefix,sizeof(prefix)-1))return false;
     unsigned fd;if(!parse_fd_digits(path+sizeof(prefix)-1,&fd))return false;
     memset(node,0,sizeof(*node));
+    if(elf_pipe_stat(vm,fd,node,mode))return true;
     if(fd<3){if(!elf_fd_valid(vm,fd))return false;*mode=0020600;return true;}
     struct elf_file *f=&vm->linux_files[fd-3];if(!f->open)return false;
     *node=f->node;
@@ -11100,8 +11193,8 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     if (r[AX]==292&&(r[DI]==r[SI]||(r[DX]&~UINT64_C(0x80000)))) r[AX]=(int64_t)-22;
                     else {
                         unsigned bit=1u<<r[SI];
-                        if(vm->elf_stdio_pty[r[SI]]){
-                            elf_socket_close(vm->elf_stdio_pty[r[SI]]);vm->elf_stdio_pty[r[SI]]=0;
+                        if(vm->elf_stdio_socket[r[SI]]){
+                            elf_socket_close(vm->elf_stdio_socket[r[SI]]);vm->elf_stdio_socket[r[SI]]=0;
                             if(vm->elf_space)elf_watch_forget_fd(vm->elf_space,(unsigned)r[SI]);
                         }
                         vm->null_stdio|=bit;
@@ -11120,12 +11213,12 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     else if (from==to) r[AX]=to;
                     else if(to<3){
                         unsigned id=elf_fd_socket(vm,from);
-                        if(!id||!elf_sockets[id-1].pty)r[AX]=(int64_t)-95;
+                        if(!id||(!elf_sockets[id-1].pty&&!elf_sockets[id-1].pipe))r[AX]=(int64_t)-95;
                         else{
                             ++elf_sockets[id-1].references;
-                            if(vm->elf_stdio_pty[to])elf_socket_close(vm->elf_stdio_pty[to]);
+                            if(vm->elf_stdio_socket[to])elf_socket_close(vm->elf_stdio_socket[to]);
                             if(vm->elf_space)elf_watch_forget_fd(vm->elf_space,(unsigned)to);
-                            vm->elf_stdio_pty[to]=id;
+                            vm->elf_stdio_socket[to]=id;
                             unsigned bit=1u<<to;
                             vm->null_stdio&=~bit;vm->elf_closed_stdio&=~bit;vm->elf_stdio_cloexec&=~bit;
                             if(r[AX]==292&&(r[DX]&0x80000))vm->elf_stdio_cloexec|=bit;
@@ -11214,7 +11307,8 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     else if (vm->linux_files[fd-3].socket) r[AX]=(uint64_t)(int64_t)-22;
                     else r[AX]=0; /* tmpfs writes are synchronous in memory */
                 } else if ((r[AX]==44||r[AX]==45)&&(r[DI]<3||r[DI]>=ELF_FD_LIMIT||
-                           !vm->linux_files[r[DI]-3].open||!vm->linux_files[r[DI]-3].socket)) {
+                           !vm->linux_files[r[DI]-3].open||!vm->linux_files[r[DI]-3].socket||
+                           (sid&&elf_sockets[sid-1].pipe))) {
                     r[AX]=(int64_t)-88;
                 } else if (r[AX]==1||r[AX]==18||(r[AX]==44&&!r[8])) {
                     bool positioned=r[AX]==18;
@@ -11226,8 +11320,10 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         else if(!bytes)r[AX]=(uint64_t)(int64_t)-14;
                         else {int ret=ns_map_write(vm,f->proc_map_kind,bytes,(size_t)r[DX]);
                              if(ret)r[AX]=(uint64_t)(int64_t)ret;else {if(!positioned)f->offset+=r[DX];r[AX]=r[DX];}}
-                    }else if(fd<3&&vm->elf_stdio_pty[fd]){
-                        struct elf_socket *s=&elf_sockets[vm->elf_stdio_pty[fd]-1];
+                    }else if(sid&&elf_sockets[sid-1].pipe){
+                        r[AX]=(uint64_t)(int64_t)(positioned?-29:elf_pipe_write(&elf_sockets[sid-1],bytes,(size_t)r[DX],r[DX]<=ELF_PIPE_ATOMIC));
+                    }else if(fd<3&&vm->elf_stdio_socket[fd]){
+                        struct elf_socket *s=&elf_sockets[vm->elf_stdio_socket[fd]-1];
                         r[AX]=(uint64_t)(int64_t)(positioned?-29:r[DX]&&!bytes?-14:elf_pty_write(s,bytes,(size_t)r[DX]));
                     }else if (elf_stdio(vm,fd)==4) r[AX]=fd>=3&&!(vm->linux_files[fd-3].open_flags&3)?(uint64_t)-9:r[DX];
                     else if (positioned&&(fd<3||fd>=ELF_FD_LIMIT||!vm->linux_files[fd-3].open||
@@ -11309,6 +11405,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                                 memmove(tmp->data+start,bytes,(size_t)r[DX]);
                                 if (!positioned) vm->linux_files[fd-3].offset=end;
                                 if (tmp->length<end) tmp->length=(size_t)end;
+                                elf_tmp_changed(tmp,6);
                                 elf_notify(tmp->path,2);
                                 vm->linux_files[fd-3].node.length=tmp->length;
                                 r[AX]=r[DX];
@@ -11338,7 +11435,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     r[AX]=(uint64_t)result;
                 } else if (r[AX]==8) {
                     uint64_t fd=r[DI];
-                    if(fd<3&&vm->elf_stdio_pty[fd])r[AX]=(int64_t)-29;
+                    if(fd<3&&vm->elf_stdio_socket[fd])r[AX]=(int64_t)-29;
                     else if (fd<3||fd>=ELF_FD_LIMIT||!vm->linux_files[fd-3].open) r[AX]=(uint64_t)(int64_t)-9;
                     else if (vm->linux_files[fd-3].socket) r[AX]=(uint64_t)(int64_t)-29;
                     else {
@@ -11572,7 +11669,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                                 struct elf_tmp_file *tmp=&elf_tmp_files[temp-1];
                                 if(!existed&&tmp->guest_owned)tmp->mode=(uint16_t)(create_mode&~022u);
                                 ++tmp->refs;
-                                if ((flags&0x200u)&&(flags&3)) tmp->length=0;
+                                if ((flags&0x200u)&&(flags&3)){tmp->length=0;elf_tmp_changed(tmp,6);}
                                 if (!existed) elf_notify(path,0x100);
                                 memset(&vm->linux_files[fd],0,sizeof(vm->linux_files[fd]));
                                 vm->linux_files[fd].open=true;
@@ -11689,8 +11786,8 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                 } else if (r[AX]==3) {
                     uint64_t fd=r[DI];
                     if (fd<3&&elf_fd_valid(vm,fd)) {
-                        if(vm->elf_stdio_pty[fd]){
-                            elf_socket_close(vm->elf_stdio_pty[fd]);vm->elf_stdio_pty[fd]=0;
+                        if(vm->elf_stdio_socket[fd]){
+                            elf_socket_close(vm->elf_stdio_socket[fd]);vm->elf_stdio_socket[fd]=0;
                         }
                         if(vm->elf_space)elf_watch_forget_fd(vm->elf_space,(unsigned)fd);
                         vm->null_stdio&=~(1u<<fd);
@@ -11720,8 +11817,10 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                 } else if (r[AX]==0||r[AX]==17||(r[AX]==45&&!r[8]&&!(r[10]&2))) {
                     uint64_t fd=r[DI],requested=r[DX],offset=r[AX]==17?r[10]:0;
                     unsigned stream=elf_stdio(vm,fd);
-                    if(fd<3&&vm->elf_stdio_pty[fd]){
-                        struct elf_socket *s=&elf_sockets[vm->elf_stdio_pty[fd]-1];
+                    if(sid&&elf_sockets[sid-1].pipe){
+                        r[AX]=(uint64_t)(int64_t)(r[AX]==17?-29:elf_pipe_read(vm,&elf_sockets[sid-1],r[SI],(size_t)requested));
+                    }else if(fd<3&&vm->elf_stdio_socket[fd]){
+                        struct elf_socket *s=&elf_sockets[vm->elf_stdio_socket[fd]-1];
                         r[AX]=(uint64_t)(int64_t)(r[AX]==17?-29:elf_pty_read(vm,s,r[SI],(size_t)requested));
                     }else if (stream==4) r[AX]=fd>=3&&(vm->linux_files[fd-3].open_flags&3)==1?(int64_t)-9:0;
                     else if (stream) r[AX]=stream!=1?(uint64_t)(int64_t)-9:
@@ -11833,7 +11932,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         uint8_t *out=count?memory(vm,r[SI],(size_t)count):NULL;
                         if (count&&!out) r[AX]=(uint64_t)(int64_t)-14;
                         else {
-                            if (count) memcpy(out,tmp->data+(size_t)offset,(size_t)count);
+                            if (count){memcpy(out,tmp->data+(size_t)offset,(size_t)count);elf_tmp_changed(tmp,1);}
                             if (r[AX]==0) vm->linux_files[fd-3].offset=offset+count;
                             r[AX]=count;
                         }
@@ -11876,6 +11975,51 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         }else if(tmp)r[AX]=(uint64_t)(int64_t)elf_tmp_chmod(vm,&elf_tmp_files[tmp-1],mode);
                         else {struct exfat_node node;r[AX]=(uint64_t)(int64_t)(disk_system_stat(absolute,&node)?-30:-2);}
                     }
+                } else if(r[AX]==280){ /* utimensat / futimens, boot-local tmpfs */
+                    const char *path=r[SI]?win_string(vm,r[SI],4096):NULL;
+                    uint64_t flags=r[10];char absolute[GUEST_PATH_MAX];
+                    struct elf_tmp_file *file=NULL;
+                    int error=0;
+                    if(flags&~UINT64_C(0x1100))error=-22;
+                    else if(r[SI]&&!path)error=-14;
+                    else if(!path||(!*path&&(flags&0x1000u))){
+                        uint64_t fd=r[DI];
+                        if(fd<3||fd>=ELF_FD_LIMIT||!vm->linux_files[fd-3].open)error=-9;
+                        else if(!vm->linux_files[fd-3].temporary)error=-30;
+                        else file=&elf_tmp_files[vm->linux_files[fd-3].temp_slot-1];
+                    }else if(!*path||!elf_resolve_at_path(vm,r[DI],path,absolute))error=-2;
+                    else{
+                        int tmp=elf_tmp_find(absolute,false);
+                        if(tmp)file=&elf_tmp_files[tmp-1];
+                        else {struct exfat_node node;error=disk_system_stat(absolute,&node)?-30:-2;}
+                    }
+                    if(!error&&file){
+                        if(!file->guest_owned)error=-30;
+                        else if(guest_uid(vm)==65534u)error=-1;
+                        else if(file->symlink&&!(flags&0x100u))error=-95;
+                        else{
+                            const uint64_t now_flag=1073741823u,omit_flag=1073741822u;
+                            const uint8_t *in=r[DX]?read_memory(vm,r[DX],32):NULL;
+                            struct elf_stamp now,values[2]={file->atime,file->mtime};
+                            bool change=false,have_now=false;
+                            if(r[DX]&&!in)error=-14;
+                            for(unsigned i=0;i<2&&!error;i++){
+                                uint64_t ns=in?disk_le64(in+16*i+8):now_flag;
+                                if(ns==omit_flag)continue;
+                                if(ns==now_flag){
+                                    if(!have_now){have_now=elf_wall_stamp(&now);if(!have_now){error=-5;break;}}
+                                    values[i]=now;
+                                }else if(ns>=1000000000u){error=-22;break;}
+                                else values[i]=(struct elf_stamp){(int64_t)disk_le64(in+16*i),(uint32_t)ns};
+                                change=true;
+                            }
+                            if(!error&&change){
+                                if(!have_now&&!elf_wall_stamp(&now))error=-5;
+                                else{file->atime=values[0];file->mtime=values[1];file->ctime=now;}
+                            }
+                        }
+                    }
+                    r[AX]=(uint64_t)(int64_t)error;
                 } else if(r[AX]==91){
                     uint64_t fd=r[DI];
                     if(fd<3||fd>=ELF_FD_LIMIT||!vm->linux_files[fd-3].open)r[AX]=(uint64_t)(int64_t)-9;
@@ -11924,15 +12068,18 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         else if (path&&*path=='/'&&(elf_tmp_stat(path,&temporary)||disk_system_stat(path,&temporary))) {
                             node=&temporary;
                             int tmp=elf_tmp_find(path,false);
-                            if(tmp&&!symlink)virtual_mode=0100000|elf_tmp_files[tmp-1].mode;
+                            if(tmp){tmp_identity=&elf_tmp_files[tmp-1];if(!symlink)virtual_mode=0100000|tmp_identity->mode;}
                             else if(elf_disk_executable(path,node))virtual_mode=0100755;
                             if(node->directory){
                                 guest_owned=elf_guest_owned_dir(node->cluster,path);
                                 virtual_mode=0040000|elf_dir_mode(node->cluster,path);
                             }else guest_owned=tmp&&elf_tmp_files[tmp-1].guest_owned;
                         }
-                        else if(at&&path&&!*path&&(r[10]&0x1000)&&r[DI]<3&&vm->elf_stdio_pty[r[DI]]){
-                            struct elf_socket *sock=&elf_sockets[vm->elf_stdio_pty[r[DI]]-1];
+                        else if(at&&path&&!*path&&(r[10]&0x1000)&&elf_pipe_stat(vm,r[DI],&temporary,&virtual_mode)){
+                            node=&temporary;guest_owned=true;
+                        }
+                        else if(at&&path&&!*path&&(r[10]&0x1000)&&r[DI]<3&&vm->elf_stdio_socket[r[DI]]){
+                            struct elf_socket *sock=&elf_sockets[vm->elf_stdio_socket[r[DI]]-1];
                             memset(&temporary,0,sizeof(temporary));node=&temporary;temporary.cluster=0xe0000000u+sock->pty;
                             virtual_mode=0020620;guest_owned=true;
                         }
@@ -11944,8 +12091,10 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             if(node->directory){guest_owned=elf_guest_owned_dir(node->cluster,f->path);virtual_mode=0040000|elf_dir_mode(node->cluster,f->path);}
                             virtual_dir=f->proc_dir_kind;
                         }
-                    } else if(r[DI]<3&&vm->elf_stdio_pty[r[DI]]){
-                        struct elf_socket *sock=&elf_sockets[vm->elf_stdio_pty[r[DI]]-1];
+                    } else if(elf_pipe_stat(vm,r[DI],&temporary,&virtual_mode)){
+                        node=&temporary;guest_owned=true;
+                    } else if(r[DI]<3&&vm->elf_stdio_socket[r[DI]]){
+                        struct elf_socket *sock=&elf_sockets[vm->elf_stdio_socket[r[DI]]-1];
                         memset(&temporary,0,sizeof(temporary));node=&temporary;temporary.cluster=0xe0000000u+sock->pty;
                         virtual_mode=0020620;guest_owned=true;
                     } else if (r[DI]>=3&&r[DI]<ELF_FD_LIMIT&&vm->linux_files[r[DI]-3].open){
@@ -11982,6 +12131,11 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         put_pointer(out+48,node->length,8);
                         put_pointer(out+56,4096,8);
                         put_pointer(out+64,(node->length>>9)+((node->length&511)!=0),8);
+                        if(tmp_identity){
+                            put_pointer(out+72,(uint64_t)tmp_identity->atime.sec,8);put_pointer(out+80,tmp_identity->atime.nsec,8);
+                            put_pointer(out+88,(uint64_t)tmp_identity->mtime.sec,8);put_pointer(out+96,tmp_identity->mtime.nsec,8);
+                            put_pointer(out+104,(uint64_t)tmp_identity->ctime.sec,8);put_pointer(out+112,tmp_identity->ctime.nsec,8);
+                        }
                         r[AX]=0;
                     }
                 } else if (r[AX]==82||r[AX]==87||r[AX]==263) {
@@ -12032,11 +12186,12 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     const char *path=win_string(vm,r[SI],4096);
                     char absolute[GUEST_PATH_MAX];
                     struct exfat_node node;
-                    bool found=false;unsigned virtual_dir=0;
+                    bool found=false;unsigned virtual_dir=0,pipe_mode=0;
                     const struct elf_tmp_file *tmp_identity=NULL;
                     uint64_t flags=r[DX];
                     if (flags&~UINT64_C(0x7f00)) r[AX]=(uint64_t)(int64_t)-22;
                     else if (!path) r[AX]=(uint64_t)(int64_t)-14;
+                    else if(!*path&&(flags&0x1000u)&&elf_pipe_stat(vm,r[DI],&node,&pipe_mode))found=true;
                     else if (!*path&&(flags&0x1000u)&&r[DI]>=3&&r[DI]<ELF_FD_LIMIT&&vm->linux_files[r[DI]-3].open) {
                         const struct elf_file *f=&vm->linux_files[r[DI]-3];
                         tmp_identity=tmp_fd_stat(f,&node);virtual_dir=f->proc_dir_kind;
@@ -12065,15 +12220,21 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                                 (tmp_identity&&tmp_identity->guest_owned)||(temp&&elf_tmp_files[temp-1].guest_owned);
                             if(!node.directory&&!*path&&r[DI]>=3&&r[DI]<ELF_FD_LIMIT)
                                 guest_owned=guest_owned||vm->linux_files[r[DI]-3].memfd;
-                            put_u32(out+20,guest_owned?ELF_GUEST_UID:0);
-                            put_u32(out+24,guest_owned?ELF_GUEST_GID:0);
-                            put_pointer(out+28,node.directory?(0040000|elf_dir_mode(node.cluster,mode_path)):
+                            put_u32(out+20,(guest_owned||pipe_mode)?ELF_GUEST_UID:0);
+                            put_u32(out+24,(guest_owned||pipe_mode)?ELF_GUEST_GID:0);
+                            put_pointer(out+28,pipe_mode?pipe_mode:node.directory?(0040000|elf_dir_mode(node.cluster,mode_path)):
                                 tmp_identity?(0100000|tmp_identity->mode):
                                 temp?(0100000|elf_tmp_files[temp-1].mode):
                                 elf_disk_executable(mode_path,&node)?0100755:0100644,2);
                             put_pointer(out+32,node.cluster?node.cluster:1,8);
                             put_pointer(out+40,node.length,8);
                             put_pointer(out+48,(node.length+511)/512,8);
+                            const struct elf_tmp_file *timed=tmp_identity?tmp_identity:temp?&elf_tmp_files[temp-1]:NULL;
+                            if(timed){
+                                put_pointer(out+64,(uint64_t)timed->atime.sec,8);put_u32(out+72,timed->atime.nsec);
+                                put_pointer(out+96,(uint64_t)timed->ctime.sec,8);put_u32(out+104,timed->ctime.nsec);
+                                put_pointer(out+112,(uint64_t)timed->mtime.sec,8);put_u32(out+120,timed->mtime.nsec);
+                            }
                             put_pointer(out+144,1,8);
                             r[AX]=0;
                         }
@@ -12342,8 +12503,8 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     if(!valid)r[AX]=(uint64_t)(int64_t)-9;
                     else if(sid&&elf_sockets[sid-1].pty)
                         r[AX]=(uint64_t)elf_pty_ioctl(vm,&elf_sockets[sid-1],(unsigned)request,r[DX]);
-                    else if(fd>=3&&vm->linux_files[fd-3].socket&&(request==0x541b||request==0x5421)){
-                        struct elf_socket *sock=&elf_sockets[vm->linux_files[fd-3].socket-1];
+                    else if(sid&&(request==0x541b||request==0x5421)){
+                        struct elf_socket *sock=&elf_sockets[sid-1];
                         if(request==0x541b){ /* FIONREAD: actual queued bytes */
                             uint8_t *out=memory(vm,r[DX],4);
                             if(!out)r[AX]=(uint64_t)(int64_t)-14;
@@ -12358,7 +12519,9 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     }else r[AX]=(uint64_t)(int64_t)-25; /* unsupported device ioctl, ENOTTY */
                 } else if (r[AX]==72) {
                     uint64_t fd=r[DI],command=r[SI];
-                    if (command==0||command==1030)
+                    if(sid&&elf_sockets[sid-1].pipe&&(command==1031||command==1032))
+                        r[AX]=command==1032||r[DX]==sizeof(elf_sockets[0].data)?sizeof(elf_sockets[0].data):(uint64_t)(int64_t)-95;
+                    else if (command==0||command==1030)
                         r[AX]=(uint64_t)(int64_t)elf_dup(vm,fd,r[DX],command==1030);
                     else if(fd<3){
                         /* The native console streams are genuine open
@@ -12450,7 +12613,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         else {
                             if (!(mode&1)&&end>tmp->length) {
                                 memset(tmp->data+tmp->length,0,(size_t)(end-tmp->length));
-                                tmp->length=(size_t)end;
+                                tmp->length=(size_t)end;elf_tmp_changed(tmp,6);
                                 vm->linux_files[fd-3].node.length=end;
                             }
                             r[AX]=0;
@@ -12466,7 +12629,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         else {
                             struct elf_tmp_file *tmp=&elf_tmp_files[vm->linux_files[fd-3].temp_slot-1];
                             if (length>tmp->length) memset(tmp->data+tmp->length,0,(size_t)(length-tmp->length));
-                            tmp->length=(size_t)length;
+                            tmp->length=(size_t)length;elf_tmp_changed(tmp,6);
                             vm->linux_files[fd-3].node.length=length;
                             r[AX]=0;
                         }
@@ -12874,8 +13037,9 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             if (fd_count<2&&!vm->linux_files[i].open) fds[fd_count++]=i;
                             if (id_count<2&&!elf_sockets[i].references) ids[id_count++]=i;
                         }
-                        if (fd_count<2||id_count<2) r[AX]=(uint64_t)(int64_t)-24;
+                        if (fd_count<2||id_count<2||elf_pipe_serial==0x0fffffffu) r[AX]=(uint64_t)(int64_t)-24;
                         else {
+                            uint32_t inode=0xd0000000u|++elf_pipe_serial;
                             for (unsigned i=0;i<2;++i) {
                                 unsigned fd=fds[i],id=ids[i];
                                 memset(&vm->linux_files[fd],0,sizeof(vm->linux_files[fd]));
@@ -12883,7 +13047,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                                 vm->linux_files[fd].descriptor_flags=(flags&0x80000)!=0;
                                 vm->linux_files[fd].socket=id+1;
                                 elf_sockets[id]=(struct elf_socket){
-                                    .flags=i|(flags&0x800),.references=1,.peer=ids[1-i]+1
+                                    .flags=i|(flags&0x800),.references=1,.peer=ids[1-i]+1,.pipe=true,.pipe_inode=inode
                                 };
                                 put_u32(out+4*i,fd+3);
                             }
@@ -13046,6 +13210,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             struct elf_socket *s=&elf_sockets[socket-1];
                             if(s->network)events=inet_ready(&s->endpoint);
                             else if(s->pty)events=elf_pty_ready(s);
+                            else if(s->pipe)events=elf_pipe_ready(s);
                             else if(s->netlink)events=s->length>s->offset?1:4;
                             else if(s->listening||s->notify)events=s->pending_count||s->length?1:0;
                             else if(s->event)events=(s->counter?1:0)|(s->counter<UINT64_MAX-1?4:0);
@@ -13138,6 +13303,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                                     s->write_epoch=s->endpoint.tx.write_epoch;
                                 }
                                 else if(s->pty) result=elf_pty_ready(s)&(events|16);
+                                else if(s->pipe) result=elf_pipe_ready(s)&(events|8|16);
                                 else if (s->netlink) {
                                     if (s->length>s->offset) result|=events&1;
                                     else result|=events&4;
