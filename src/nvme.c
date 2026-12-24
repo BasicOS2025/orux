@@ -22,6 +22,8 @@ static volatile uint32_t *regs;
 static unsigned depth, stride, ready_timeout;
 static uint32_t namespace_id;
 static bool nv_failed;
+static uint32_t nv_read_commands;
+static uint32_t nv_commands(unsigned unit){(void)unit;return nv_read_commands;}
 
 static bool nv_ready(bool enabled) {
     for (unsigned elapsed=0;elapsed<=ready_timeout;++elapsed) {
@@ -67,9 +69,19 @@ static bool nv_transfer(unsigned unit,uint64_t lba,void *sector,bool write) {
     if (write) memcpy(data,sector,DISK_SECTOR);
     struct nv_command cmd={.op=write?1:2,.ns=namespace_id,.prp={(uint32_t)(uintptr_t)data},
                            .arg={(uint32_t)lba,(uint32_t)(lba>>32),0}};
+    if(!write)++nv_read_commands;
     if (!nv_submit(&io,cmd)) return false;
     if (!write) memcpy(sector,data,DISK_SECTOR);
     return true;
+}
+static bool nv_read_many(unsigned unit,uint64_t lba,void *out,unsigned count){
+    (void)unit;
+    if(!count||count>sizeof(data)/DISK_SECTOR)return false;
+    struct nv_command cmd={.op=2,.ns=namespace_id,.prp={(uint32_t)(uintptr_t)data},
+                           .arg={(uint32_t)lba,(uint32_t)(lba>>32),count-1}};
+    ++nv_read_commands;
+    if(!nv_submit(&io,cmd))return false;
+    memcpy(out,data,(size_t)count*DISK_SECTOR);return true;
 }
 static bool nv_flush(unsigned unit) {
     (void)unit;
@@ -108,7 +120,7 @@ bool nvme_probe(struct block_device *disk) {
     uint32_t queue_arg=((depth-1)<<16)|1;
     if (!nv_submit(&admin,(struct nv_command){.op=5,.prp={(uint32_t)(uintptr_t)io.completions},.arg={queue_arg,1}})||
         !nv_submit(&admin,(struct nv_command){.op=1,.prp={(uint32_t)(uintptr_t)io.commands},.arg={queue_arg,0x10001}})) return false;
-    *disk=(struct block_device){.sectors=sectors,.bus="NVMe",.transfer=nv_transfer,.flush=nv_flush};
+    *disk=(struct block_device){.sectors=sectors,.bus="NVMe",.transfer=nv_transfer,.flush=nv_flush,.bulk_limit=8,.read_many=nv_read_many,.read_commands=nv_commands};
     memcpy(disk->model,model,sizeof(model));
     return true;
 }

@@ -13,8 +13,13 @@ static uint8_t selected_first[SECTOR],selected_last[SECTOR];
 
 /* Always-on compressed sector cache.  LZSS-packed sectors use the small
  * compressed tier; incompressible reads use the separately bounded raw tier. */
+#ifdef __x86_64__
+enum { RAW_CACHE_SETS=8192 }; /* 16 MiB for active shared libraries */
+#else
+enum { RAW_CACHE_SETS=2048 };
+#endif
 enum { COMPRESSED_CACHE_SLOTS=512, COMPRESSED_CACHE_BYTES=SECTOR_CODEC_BYTES,
-       CACHE_WAYS=4, RAW_CACHE_SETS=2048 };
+       CACHE_WAYS=4 };
 struct compressed_sector {
     uint64_t lba;
     uint32_t age;
@@ -26,7 +31,8 @@ static struct compressed_sector compressed_cache[COMPRESSED_CACHE_SLOTS];
 static struct sector_codec compressed_codec;
 static struct {uint32_t raw_hits,packed_hits,backend_reads,packed_stores,raw_stores;} boot_disk_metrics;
 static uint32_t compressed_clock;
-/* A bounded 4 MiB raw tier handles incompressible directory sectors and
+static uint32_t bulk_reads,bulk_sectors,ide_commands;
+/* A bounded raw tier (16 MiB on x86_64, 4 MiB on i386) handles directory sectors and
    shared libraries. Keep the existing compressed low-RAM tier for data
    that actually compresses; neither tier may survive disk writes/switches. */
 struct raw_sector {uint64_t lba;uint32_t age;bool valid;uint8_t data[SECTOR];};
@@ -53,7 +59,7 @@ static void raw_cache_store(uint64_t lba,const uint8_t *data){
 static void compressed_cache_clear(void) {
     memset(compressed_cache,0,sizeof(compressed_cache));
     memset(raw_cache,0,sizeof(raw_cache));compressed_clock=0;
-    memset(&compressed_codec,0,sizeof(compressed_codec));memset(&boot_disk_metrics,0,sizeof(boot_disk_metrics));
+    memset(&compressed_codec,0,sizeof(compressed_codec));memset(&boot_disk_metrics,0,sizeof(boot_disk_metrics));bulk_reads=bulk_sectors=0;
 }
 static void compressed_cache_invalidate(uint64_t lba) {
     unsigned first=sector_set(lba,COMPRESSED_CACHE_SLOTS/CACHE_WAYS)*CACHE_WAYS;
@@ -80,7 +86,10 @@ void disk_boot_metrics(const char *phase){
     /* Requests to disk backend, not actual controller commands (AHCI read-ahead). */
     print(" backend_reads=");number(boot_disk_metrics.backend_reads);
     print(" packed_stores=");number(boot_disk_metrics.packed_stores);
-    print(" raw_stores=");number(boot_disk_metrics.raw_stores);print("\n");
+    print(" raw_stores=");number(boot_disk_metrics.raw_stores);
+    print(" bulk_reads=");number(bulk_reads);print(" bulk_sectors=");number(bulk_sectors);
+    if(active_disk.read_commands){print(" controller_read_commands=");number(active_disk.read_commands(active_disk.unit));}
+    print("\n");
 }
 static void ata_delay(void) {
     for (unsigned i=0;i<4;++i) (void)inb(CTRL);
@@ -116,12 +125,12 @@ static bool ata_identify(struct block_device *disk) {
     disk_trim_model(disk->model);
     return disk->sectors!=0;
 }
-static bool ata_start(uint32_t lba,uint8_t operation) {
+static bool ata_start(uint32_t lba,uint8_t operation,unsigned count) {
     if (lba>=0x10000000u) return false;
     outb(ATA+6,0xe0|(uint8_t)(lba>>24));
     ata_delay();
     if (!ata_wait(false)) return false;
-    outb(ATA+2,1);
+    outb(ATA+2,(uint8_t)count);
     outb(ATA+3,(uint8_t)lba);
     outb(ATA+4,(uint8_t)(lba>>8));
     outb(ATA+5,(uint8_t)(lba>>16));
@@ -129,18 +138,26 @@ static bool ata_start(uint32_t lba,uint8_t operation) {
     ata_delay();
     return ata_wait(true);
 }
-static bool ata_read(uint32_t lba,uint8_t *out) {
-    if (!ata_start(lba,0x20)) return false;
-    for (unsigned i=0;i<SECTOR;i+=2) {
-        uint16_t word=inw(ATA);
-        out[i]=(uint8_t)word;
-        out[i+1]=(uint8_t)(word>>8);
+static bool ata_read_many(unsigned unit,uint64_t lba,void *destination,unsigned count) {
+    (void)unit;
+    if(!count||count>32||lba>=0x10000000u||count>0x10000000u-lba)return false;
+    if (!ata_start((uint32_t)lba,0x20,count)) return false;
+    ++ide_commands;
+    uint8_t *out=destination;
+    for(unsigned s=0;s<count;++s){
+        if(s&&!ata_wait(true))return false;
+        for (unsigned i=0;i<SECTOR;i+=2) {
+            uint16_t word=inw(ATA);
+            out[i]=(uint8_t)word;out[i+1]=(uint8_t)(word>>8);
+        }
+        out+=SECTOR;ata_delay();
     }
-    ata_delay();
     return ata_wait(false);
 }
+static bool ata_read(uint32_t lba,uint8_t *out){return ata_read_many(0,lba,out,1);}
+static uint32_t ata_commands(unsigned unit){(void)unit;return ide_commands;}
 static bool ata_write(uint32_t lba,const uint8_t *bytes) {
-    if (!ata_start(lba,0x30)) return false;
+    if (!ata_start(lba,0x30,1)) return false;
     for (unsigned i=0;i<SECTOR;i+=2) outw(ATA,le16(bytes+i));
     ata_delay();
     return ata_wait(false);
@@ -158,7 +175,7 @@ static bool ata_transfer(unsigned unit,uint64_t lba,void *sector,bool write) {
     return write?ata_write((uint32_t)lba,sector):ata_read((uint32_t)lba,sector);
 }
 static bool ata_probe(struct block_device *disk) {
-    *disk=(struct block_device){.bus="IDE",.transfer=ata_transfer,.flush=ata_flush};
+    *disk=(struct block_device){.bus="IDE",.transfer=ata_transfer,.flush=ata_flush,.bulk_limit=32,.read_many=ata_read_many,.read_commands=ata_commands};
     return ata_identify(disk);
 }
 static bool installed_sector(const uint8_t *sector) {
@@ -190,8 +207,7 @@ static bool disk_probe(void) {
     for (unsigned i=0;i<2;i++) if (usb_disk_probe(i,&disk)) consider_disk(&disk);
     return active_disk.sectors&&!ambiguous;
 }
-static bool read_sector(uint64_t lba,uint8_t *out) {
-    if (lba>=active_disk.sectors) return false;
+static bool cached_sector(uint64_t lba,uint8_t *out) {
     if(raw_cache_read(lba,out)){++boot_disk_metrics.raw_hits;return true;}
     unsigned first=sector_set(lba,COMPRESSED_CACHE_SLOTS/CACHE_WAYS)*CACHE_WAYS;
     for (unsigned i=first;i<first+CACHE_WAYS;++i) {
@@ -204,11 +220,19 @@ static bool read_sector(uint64_t lba,uint8_t *out) {
             entry->valid=false;
         }
     }
-    if (!active_disk.transfer(active_disk.unit,lba,out,false)) return false;
-    ++boot_disk_metrics.backend_reads;
+    return false;
+}
+static void cache_sector(uint64_t lba,const uint8_t *out){
+    unsigned first=sector_set(lba,COMPRESSED_CACHE_SLOTS/CACHE_WAYS)*CACHE_WAYS;
     uint8_t packed[COMPRESSED_CACHE_BYTES];
-    size_t length=sector_codec_pack(&compressed_codec,out,packed);
-    if (!length){++boot_disk_metrics.raw_stores;raw_cache_store(lba,out);return true;}
+    /* A cheap sampling heuristic skips costly compression attempts for
+     * high-entropy sectors. This affects only cache placement, never bytes. */
+    bool likely_compressible=false;
+    for(unsigned i=0;i<SECTOR;i+=32){
+        if(le32(out+i)==le32(out+i+4)){likely_compressible=true;break;}
+    }
+    size_t length=likely_compressible?sector_codec_pack(&compressed_codec,out,packed):0;
+    if (!length){++boot_disk_metrics.raw_stores;raw_cache_store(lba,out);return;}
     unsigned slot=first;
     uint32_t oldest=0;
     for (unsigned i=first;i<first+CACHE_WAYS;++i) {
@@ -223,6 +247,45 @@ static bool read_sector(uint64_t lba,uint8_t *out) {
     memcpy(entry->data,packed,length);
     entry->age=++compressed_clock;
     entry->valid=true;++boot_disk_metrics.packed_stores;
+}
+
+static bool cache_contains(uint64_t lba){
+    struct raw_sector *set=raw_cache[sector_set(lba,RAW_CACHE_SETS)];
+    for(unsigned i=0;i<CACHE_WAYS;i++)if(set[i].valid&&set[i].lba==lba)return true;
+    unsigned first=sector_set(lba,COMPRESSED_CACHE_SLOTS/CACHE_WAYS)*CACHE_WAYS;
+    for(unsigned i=first;i<first+CACHE_WAYS;i++)if(compressed_cache[i].valid&&compressed_cache[i].lba==lba)return true;
+    return false;
+}
+static bool read_sector(uint64_t lba,uint8_t *out){
+    if(lba>=active_disk.sectors)return false;
+    if(cached_sector(lba,out))return true;
+    if(!active_disk.transfer(active_disk.unit,lba,out,false))return false;
+    ++boot_disk_metrics.backend_reads;cache_sector(lba,out);return true;
+}
+/* Do not bypass cached data, including compressed entries. A read run
+ * terminates before the next cache hit. Writes still invalidate both tiers
+ * and controller read-ahead; unaligned and unsupported disks use read_sector. */
+static bool read_sectors(uint64_t lba,uint8_t *out,unsigned count){
+    if(!count)return true;
+    if(lba>=active_disk.sectors||count>active_disk.sectors-lba)return false;
+    while(count){
+        if(cached_sector(lba,out)){++lba;out+=SECTOR;--count;continue;}
+        unsigned n=1,limit=active_disk.bulk_limit;
+        if(limit>count)limit=count;
+        if(active_disk.read_many){
+            while(n<limit&&!cache_contains(lba+n))++n;
+        }
+        if(n>1){
+            if(!active_disk.read_many(active_disk.unit,lba,out,n))return false;
+            ++bulk_reads;bulk_sectors+=n;
+            boot_disk_metrics.backend_reads+=n;
+            for(unsigned i=0;i<n;++i)cache_sector(lba+i,out+(size_t)i*SECTOR);
+        }else{
+            if(!active_disk.transfer(active_disk.unit,lba,out,false))return false;
+            ++boot_disk_metrics.backend_reads;cache_sector(lba,out);
+        }
+        lba+=n;out+=(size_t)n*SECTOR;count-=n;
+    }
     return true;
 }
 static bool write_sector(uint64_t lba,const uint8_t *bytes) {
@@ -645,6 +708,7 @@ void disk_load_apps(void) {
         uint32_t start=le32(mbr+470), length=le32(mbr+474);
         if (!start||start>=active_disk.sectors||length>active_disk.sectors-start||
             !exfat_mount(start,length,read_sector,write_sector,&exfat_folders[0])) return;
+        exfat_set_bulk_reader(read_sectors);
         exfat=true;
     } else {
         if (!fat16_open(&volume)) return;

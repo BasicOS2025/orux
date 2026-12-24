@@ -5,6 +5,7 @@ static struct exfat_volume {
     uint64_t fat, heap;
     uint32_t count, stride, serial;
     exfat_reader read;
+    exfat_bulk_reader read_many;
     exfat_writer_sector write;
     struct exfat_node bitmap,root;
     uint64_t cached_fat_sector;
@@ -34,6 +35,8 @@ static bool volume_write(uint64_t lba,const uint8_t *data){lookup_invalidate();r
 void exfat_external(bool external) {
     selected=external?&external_volume:&system_volume;
 }
+
+void exfat_set_bulk_reader(exfat_bulk_reader reader) { volume.read_many=reader; }
 
 static bool cluster_valid(uint32_t cluster) {
     return cluster>=2&&cluster-2<volume.count;
@@ -70,6 +73,25 @@ bool exfat_read(const struct exfat_node *node,uint64_t offset,void *buffer,size_
     uint8_t *out=buffer, sector[DISK_SECTOR];
     while (initialized&&cluster_valid(cluster)&&visited++<volume.count) {
         uint64_t start=volume.heap+(uint64_t)(cluster-2)*volume.stride;
+        /* Contiguous files can cross cluster boundaries without a FAT walk.
+         * Read only initialized, aligned sectors; never read outside the volume. */
+        if (volume.read_many&&node->contiguous&&within%DISK_SECTOR==0&&initialized>=DISK_SECTOR) {
+            uint64_t available=(uint64_t)(volume.count-(cluster-2))*volume.stride-within/DISK_SECTOR;
+            size_t full=initialized/DISK_SECTOR;
+            if ((uint64_t)full>available) return false;
+            while (full) {
+                unsigned n=full>128?128:(unsigned)full;
+                if (!volume.read_many(start+within/DISK_SECTOR,out,n)) return false;
+                size_t advance=(size_t)n*DISK_SECTOR;
+                out+=advance; initialized-=advance; full-=n;
+                uint64_t next=(uint64_t)within+advance;
+                cluster+=(uint32_t)(next/(volume.stride*DISK_SECTOR));
+                within=(unsigned)(next%(volume.stride*DISK_SECTOR));
+                start=volume.heap+(uint64_t)(cluster-2)*volume.stride;
+            }
+            if (!initialized) break;
+            if (!cluster_valid(cluster)) return false;
+        }
         for (unsigned i=within/DISK_SECTOR;initialized&&i<volume.stride;++i) {
             unsigned first=within%DISK_SECTOR;
             unsigned chunk=DISK_SECTOR-first;

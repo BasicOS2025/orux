@@ -2,7 +2,7 @@
 #include "storage.h"
 
 enum {
-    PORT_COUNT=32, P_CLB=0, P_FB=2, P_IS=4, P_IE=5, P_CMD=6, P_TFD=8,
+    PORT_COUNT=32, READ_AHEAD_SECTORS=128, P_CLB=0, P_FB=2, P_IS=4, P_IE=5, P_CMD=6, P_TFD=8,
     P_SIG=9, P_SSTS=10, P_SERR=12, P_SACT=13, P_CI=14
 };
 struct command_header {
@@ -16,13 +16,15 @@ struct ahci_dma {
     struct command_header headers[32] __attribute__((aligned(1024)));
     uint8_t fis[256] __attribute__((aligned(256)));
     struct command_table table __attribute__((aligned(128)));
-    uint8_t sector[32*DISK_SECTOR] __attribute__((aligned(512)));
+    uint8_t sector[READ_AHEAD_SECTORS*DISK_SECTOR] __attribute__((aligned(512)));
 };
 static struct ahci_dma dma[PORT_COUNT];
 static struct { uint64_t sectors,start; unsigned count; } cache[PORT_COUNT];
 static volatile uint32_t *hba;
 static uint32_t active_ports;
 static bool scanned, extended[PORT_COUNT];
+static uint32_t read_commands[PORT_COUNT];
+static uint32_t ahci_commands(unsigned i){return read_commands[i];}
 
 static bool wait_clear(volatile uint32_t *reg,uint32_t bits,unsigned milliseconds) {
     for (unsigned i=0;i<milliseconds;++i) {
@@ -73,6 +75,7 @@ static bool ahci_issue(unsigned index,uint8_t op,uint64_t lba,void *sector,bool 
     buffer->headers[0]=(struct command_header){.flags=flags,.table=(uint32_t)(uintptr_t)table};
     p[P_IS]=UINT32_MAX;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if(op==0x25||op==0xc8)++read_commands[index];
     p[P_CI]=1;
     for (unsigned ms=0;ms<2000;++ms) {
         if (p[P_IS]&(1u<<30)) return false;
@@ -99,7 +102,7 @@ static bool ahci_transfer(unsigned index,uint64_t lba,void *sector,bool write) {
     unsigned count=1;
     if (!write&&cache[index].count&&offset==cache[index].count) {
         uint64_t remaining=cache[index].sectors-lba;
-        count=remaining<32?(unsigned)remaining:32;
+        count=remaining<READ_AHEAD_SECTORS?(unsigned)remaining:READ_AHEAD_SECTORS;
     }
     cache[index].count=0;
     if (!ahci_issue(index,command,lba,sector,write,count)) return false;
@@ -108,6 +111,22 @@ static bool ahci_transfer(unsigned index,uint64_t lba,void *sector,bool write) {
         cache[index].count=count;
     }
     return true;
+}
+static bool ahci_read_many(unsigned index,uint64_t lba,void *out,unsigned count){
+    if(!count||count>READ_AHEAD_SECTORS||lba>=cache[index].sectors||count>cache[index].sectors-lba)return false;
+    uint64_t offset=lba-cache[index].start;
+    if(offset<cache[index].count&&count<=cache[index].count-offset){
+        memcpy(out,dma[index].sector+offset*DISK_SECTOR,(size_t)count*DISK_SECTOR);return true;
+    }
+    unsigned fetch=count;
+    if(cache[index].count&&offset==cache[index].count){
+        uint64_t remaining=cache[index].sectors-lba;
+        fetch=remaining<READ_AHEAD_SECTORS?(unsigned)remaining:READ_AHEAD_SECTORS;
+    }
+    cache[index].count=0;
+    if(!ahci_issue(index,extended[index]?0x25:0xc8,lba,out,false,fetch))return false;
+    cache[index].start=lba;cache[index].count=fetch;
+    memcpy(out,dma[index].sector,(size_t)count*DISK_SECTOR);return true;
 }
 static bool ahci_flush(unsigned index) {
     return ahci_issue(index,extended[index]?0xea:0xe7,0,NULL,false,1);
@@ -138,7 +157,8 @@ bool ahci_probe(unsigned index,struct block_device *disk) {
     if (!sectors) return false;
     cache[index].sectors=sectors;
     *disk=(struct block_device){.sectors=sectors,.unit=index,.bus="SATA (AHCI)",
-                               .transfer=ahci_transfer,.flush=ahci_flush};
+                               .transfer=ahci_transfer,.flush=ahci_flush,
+                               .bulk_limit=READ_AHEAD_SECTORS,.read_many=ahci_read_many,.read_commands=ahci_commands};
     for (unsigned i=0;i<40;++i) disk->model[i]=(char)id[54+(i^1)];
     disk_trim_model(disk->model);
     return true;

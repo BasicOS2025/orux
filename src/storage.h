@@ -11,6 +11,9 @@ struct block_device {
     char model[41];
     bool (*transfer)(unsigned unit,uint64_t lba,void *sector,bool write);
     bool (*flush)(unsigned unit);
+    unsigned bulk_limit; /* 0: only single-sector transfer supported */
+    bool (*read_many)(unsigned unit,uint64_t lba,void *out,unsigned count);
+    uint32_t (*read_commands)(unsigned unit);
 };
 void *hardware_mmio(uint64_t address,unsigned span);
 static inline volatile uint32_t *storage_mmio(uint32_t pci,unsigned bar,unsigned span) {

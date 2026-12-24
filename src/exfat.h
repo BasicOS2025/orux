@@ -13,6 +13,8 @@ struct exfat_node {
     uint64_t created,modified,accessed;
 };
 typedef bool (*exfat_reader)(uint64_t sector,uint8_t *out);
+typedef bool (*exfat_bulk_reader)(uint64_t sector,uint8_t *out,unsigned count);
+void exfat_set_bulk_reader(exfat_bulk_reader reader);
 typedef bool (*exfat_writer_sector)(uint64_t sector,const uint8_t *out);
 uint32_t exfat_serial(void);
 uint32_t exfat_cluster_bytes(void);
