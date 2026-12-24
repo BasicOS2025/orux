@@ -10,14 +10,14 @@ static FILE *disk;
 static unsigned calls, sectors, largest;
 static bool rd(uint64_t lba,uint8_t *out){return fseek(disk,(long)(lba*512),SEEK_SET)==0&&fread(out,512,1,disk)==1;}
 static bool wr(uint64_t lba,const uint8_t *out){(void)lba;(void)out;return false;}
-static bool bulk(uint64_t lba,uint8_t *out,unsigned n){assert(n>=1&&n<=128);calls++;sectors+=n;if(n>largest)largest=n;return fseek(disk,(long)(lba*512),SEEK_SET)==0&&fread(out,512,n,disk)==n;}
+static bool bulk(uint64_t lba,uint8_t *out,unsigned n){assert(n>=1&&n<=512);calls++;sectors+=n;if(n>largest)largest=n;return fseek(disk,(long)(lba*512),SEEK_SET)==0&&fread(out,512,n,disk)==n;}
 int main(int argc,char **argv){
  assert(argc==2); disk=fopen(argv[1],"rb");assert(disk);
  uint8_t mbr[512];assert(rd(0,mbr));struct exfat_node apps,usr,bin,f;
  assert(exfat_mount(le32(mbr+446+16+8),le32(mbr+446+16+12),rd,wr,&apps));
  assert(exfat_find(exfat_root(),"usr",&usr));
- assert(exfat_find(&usr,"bin",&bin));assert(exfat_find(&bin,"pcmanfm-qt",&f));assert(f.contiguous&&f.length>=131072);
- uint8_t a[262144],b[262144];unsigned seed=42737;
+ assert(exfat_find(&usr,"bin",&bin));assert(exfat_find(&bin,"lxqt-panel",&f));assert(f.contiguous&&f.length>=524288);
+ uint8_t a[524288],b[524288];unsigned seed=42737;
  for(unsigned i=0;i<1000;i++){
   seed=seed*1664525u+1013904223u;uint64_t off=seed%f.length;
   if(i%3==0)off&=~511ULL;
@@ -26,7 +26,7 @@ int main(int argc,char **argv){
   exfat_set_bulk_reader(NULL);assert(exfat_read(&sample,off,a,n));
   exfat_set_bulk_reader(bulk);assert(exfat_read(&sample,off,b,n));assert(!memcmp(a,b,n));
  }
- printf("EXFAT_BULK_READ_OK 1000 ranges calls=%u sectors=%u\n",calls,sectors);assert(calls&&sectors>calls&&largest==128);
+ printf("EXFAT_BULK_READ_OK 1000 ranges calls=%u sectors=%u\n",calls,sectors);assert(calls&&sectors>calls&&largest==512);
  assert(!exfat_read(&f,f.length+1,a,1));fclose(disk);
 }
 
