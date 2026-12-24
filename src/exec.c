@@ -210,7 +210,7 @@ struct vm {
     char *elf_shared_cwd;
     bool elf_fs_sealed,*elf_shared_seal,elf_vfork_child;
     uint64_t elf_signal_mask;
-    unsigned null_stdio,elf_closed_stdio, linux_thread_serial;
+    unsigned null_stdio,elf_closed_stdio,elf_stdio_cloexec, linux_thread_serial;
     unsigned linux_thread_count, linux_current_thread;
     bool elf_child_process,elf_chrome_zygote;
     uint64_t process_retired,elf_start_ticks;
@@ -7024,8 +7024,9 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
     if (ok) {
         if(!exec_same_image){task->elf_image_node=exec_target_node;task->elf_image_node_valid=true;}
         else if(running_elf&&running_elf->node){task->elf_image_node=*running_elf->node;task->elf_image_node_valid=true;}
-        task->null_stdio=forked->null_stdio;
-        task->elf_closed_stdio=forked->elf_closed_stdio;
+        task->null_stdio=forked->null_stdio&~forked->elf_stdio_cloexec;
+        task->elf_closed_stdio=forked->elf_closed_stdio|forked->elf_stdio_cloexec;
+        task->elf_stdio_cloexec=0;
         for (unsigned i=0;i<ELF_FD_SLOTS;i++) {
             struct elf_file *f=&forked->linux_files[i];
             if (!f->open||f->descriptor_flags) continue;
@@ -10638,8 +10639,13 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                 } else if ((r[AX]==33||r[AX]==292)&&r[SI]<3&&elf_stdio(vm,r[DI])==4) {
                     if (r[AX]==292&&(r[DI]==r[SI]||(r[DX]&~UINT64_C(0x80000)))) r[AX]=(int64_t)-22;
                     else {
-                        vm->null_stdio|=1u<<r[SI];
-                        vm->elf_closed_stdio&=~(1u<<r[SI]);
+                        unsigned bit=1u<<r[SI];
+                        vm->null_stdio|=bit;
+                        vm->elf_closed_stdio&=~bit;
+                        if(r[DI]!=r[SI]){
+                            vm->elf_stdio_cloexec&=~bit;
+                            if(r[AX]==292&&(r[DX]&0x80000))vm->elf_stdio_cloexec|=bit;
+                        }
                         r[AX]=r[SI];
                     }
                 } else if (r[AX]==33||r[AX]==292) {
@@ -11198,6 +11204,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     if (fd<3&&elf_stdio(vm,fd)) {
                         vm->null_stdio&=~(1u<<fd);
                         vm->elf_closed_stdio|=1u<<fd;
+                        vm->elf_stdio_cloexec&=~(1u<<fd);
                         r[AX]=0;
                     } else if (fd<3||fd>=ELF_FD_LIMIT||!vm->linux_files[fd-3].open) {
                         /* Match Linux close(2): invalid descriptors return EBADF.
@@ -11819,7 +11826,19 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     uint64_t fd=r[DI],command=r[SI];
                     if (command==0||command==1030)
                         r[AX]=(uint64_t)(int64_t)elf_dup(vm,fd,r[DX],command==1030);
-                    else if (fd<3||fd>=ELF_FD_LIMIT||!vm->linux_files[fd-3].open) r[AX]=(uint64_t)(int64_t)-9;
+                    else if(fd<3){
+                        /* The native console streams are genuine open
+                           descriptors too, with per-descriptor FD_CLOEXEC. */
+                        unsigned bit=1u<<fd;
+                        if(!elf_stdio(vm,fd))r[AX]=(uint64_t)(int64_t)-9;
+                        else if(command==1)r[AX]=!!(vm->elf_stdio_cloexec&bit);
+                        else if(command==2){
+                            if(r[DX]&1)vm->elf_stdio_cloexec|=bit;
+                            else vm->elf_stdio_cloexec&=~bit;
+                            r[AX]=0;
+                        }else r[AX]=(uint64_t)(int64_t)-22;
+                    }
+                    else if (fd>=ELF_FD_LIMIT||!vm->linux_files[fd-3].open) r[AX]=(uint64_t)(int64_t)-9;
                     else if (command==1) r[AX]=vm->linux_files[fd-3].descriptor_flags;
                     else if (command==2) {
                         vm->linux_files[fd-3].descriptor_flags=(unsigned)r[DX]&1;
