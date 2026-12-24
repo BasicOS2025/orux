@@ -6789,6 +6789,10 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
        16 MiB headroom and keep the panel/file manager at the larger
        generic size; no component is disabled. */
     bool small_service=compact_helper||(compact_exec&&eq(exec_target,"/usr/bin/basicos-chrome-launch"));
+    /* The configuration center exhausted a 128 MiB recycled arena while
+       creating its first GUI window. Reserve enough actual memory for
+       that interactive tool rather than enlarging every Qt service. */
+    bool lxqt_config=!exec_same_image&&!large_target&&eq(exec_target,"/usr/bin/lxqt-config");
     bool compact_qt=!exec_same_image&&!large_target&&
         (eq(exec_target,"/usr/bin/lxqt-session")||
          eq(exec_target,"/usr/bin/lxqt-notificationd")||
@@ -6834,7 +6838,7 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
        runtime/heap arena, not the small generic service exec allocation.
        Re-exec of the same large image uses the smaller child budget. */
     size_t physical_floor=compact_same?(64u<<20):same_layout?((448u<<20)>shared?(448u<<20)-shared:64u<<20):
-        large_fresh?(512u<<20):large_target?(448u<<20):small_service?(32u<<20):compact_exec?(64u<<20):(128u<<20);
+        large_fresh?(512u<<20):large_target?(448u<<20):small_service?(32u<<20):compact_exec?(64u<<20):lxqt_config?(192u<<20):(128u<<20);
     if(capacity<physical_floor&&room>=physical_floor*2)capacity=physical_floor;
     if(shared&&capacity>(512u<<20)-shared)capacity=(512u<<20)-shared;
     capacity&=~(size_t)4095;
@@ -6857,7 +6861,7 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
        reserving 48 MiB; utility and renderer images remain unchanged. */
     bool compact_zygote=chrome_zygote&&same_layout&&shared&&shared<(448u<<20);
     size_t target_physical=compact_same?(64u<<20):same_layout?(((compact_zygote?496u:512u)<<20)-shared):
-        large_fresh?((integrated_browser?1472u:1536u)<<20):large_target?(512u<<20):small_service?(32u<<20):compact_exec?(64u<<20):compact_qt?(128u<<20):(144u<<20);
+        large_fresh?((integrated_browser?1472u:1536u)<<20):large_target?(512u<<20):small_service?(32u<<20):compact_exec?(64u<<20):lxqt_config?(192u<<20):compact_qt?(128u<<20):(144u<<20);
     size_t high_slice=(high_remaining<target_physical?high_remaining:target_physical)&~(size_t)4095;
     size_t minimum=ELF_STACK_BYTES+image_bytes-shared;
     if(minimum<physical_floor)minimum=physical_floor;
@@ -7212,7 +7216,7 @@ static bool elf_schedule_peers(struct vm *root){
         if(ui_lxqt_boot_loading()&&slot->task.elf_path){
             const char *path=slot->task.elf_path;
             if(eq(path,"/usr/bin/lxqt-session")||eq(path,"/usr/bin/dbus-daemon")||
-               eq(path,"/usr/bin/pcmanfm-qt")||eq(path,"/usr/bin/lxqt-panel"))quanta=4;
+               eq(path,"/usr/bin/pcmanfm-qt")||eq(path,"/usr/bin/lxqt-panel"))quanta=6;
         }
         if(slot->task.net_io_credit){
             if(quanta<4)quanta=4;
@@ -8001,11 +8005,11 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
            or browser doing expensive interpreted JIT work must not park
            the network service for an entire oversized 64K-instruction
            quantum. Every process still executes on actual guest time. */
-        /* Start-up can batch four scheduler slices before a real desktop
+        /* Start-up can batch eight scheduler slices before a real desktop
            becomes interactive. Restore the normal 4096 instruction quantum
            immediately after PCManFM and LXQt panel both present frames. */
         if (vm->elf_dynamic&&fuel&&!(fuel&4095)&&
-            (!(fuel&16383)||!ui_lxqt_boot_loading())) {
+            (!(fuel&32767)||!ui_lxqt_boot_loading())) {
             if (vm->linux_thread_count>1) (void)elf_thread_schedule(vm);
             if (vm->elf_child_process&&vm->pid>=2&&vm->pid<2+RENDER_SLOTS&&vm==&render_slots[vm->pid-2].task) { renderer_yield=true; return true; }
             if (!vm->elf_child_process&&!elf_schedule_peers(vm))return true;

@@ -80,7 +80,7 @@ bool exfat_read(const struct exfat_node *node,uint64_t offset,void *buffer,size_
             size_t full=initialized/DISK_SECTOR;
             if ((uint64_t)full>available) return false;
             while (full) {
-                unsigned n=full>4096?4096:(unsigned)full;
+                unsigned n=full>8192?8192:(unsigned)full;
                 if (!volume.read_many(start+within/DISK_SECTOR,out,n)) return false;
                 size_t advance=(size_t)n*DISK_SECTOR;
                 out+=advance; initialized-=advance; full-=n;

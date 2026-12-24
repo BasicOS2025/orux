@@ -2,6 +2,7 @@
 #include "os.h"
 #include "ramzip.h"
 #include "guest_disk.h"
+#include "native_bytes.h"
 
 #define COM1 0x3f8
 static struct file boot_files[40];
@@ -12,9 +13,7 @@ static unsigned line_len;
 extern char kernel_start[], kernel_end[];
 
 void *memcpy(void *dst, const void *src, size_t n) {
-    uint8_t *out=dst; const uint8_t *in=src;
-    for (size_t i=0; i<n; ++i) out[i]=in[i];
-    return dst;
+    return native_copy_bytes(dst,src,n);
 }
 void *memmove(void *dst, const void *src, size_t n) {
     uint8_t *out=dst;
@@ -24,9 +23,7 @@ void *memmove(void *dst, const void *src, size_t n) {
     return dst;
 }
 void *memset(void *dst, int c, size_t n) {
-    uint8_t *out=dst;
-    for (size_t i=0; i<n; ++i) out[i]=(uint8_t)c;
-    return dst;
+    return native_fill_bytes(dst,c,n);
 }
 int memcmp(const void *a, const void *b, size_t n) {
     const uint8_t *x=a, *y=b;
@@ -548,14 +545,14 @@ static void input_poll(void) {
 bool guest_cancel_requested(void) {
 #ifdef __x86_64__
     /* Boot has no interactive application yet. Limit expensive emulated
-     * port I/O to once per two milliseconds while preserving input and
+     * port I/O to once per four milliseconds while preserving input and
      * serial recovery; restore the normal poll cadence after real LXQt. */
     static uint64_t next_boot_poll;
     if(ui_lxqt_boot_loading()){
         uint64_t now;
         if(guest_monotonic_ms(&now)){
             if(next_boot_poll&&now<next_boot_poll)return false;
-            next_boot_poll=now+2;
+            next_boot_poll=now+4;
         }
     }else next_boot_poll=0;
 #endif

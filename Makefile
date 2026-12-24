@@ -10,6 +10,13 @@ GRUB_FILE ?= grub-file
 XKB_LICENSE ?= /usr/share/doc/xkb-data/copyright
 DISK_RUNNER ?=
 QEMU ?= qemu-system-x86_64
+# 2 MiB default; 4 MiB is an independently verified optional AHCI mode.
+AHCI_BULK_SECTORS ?= 4096
+ifneq ($(AHCI_BULK_SECTORS),4096)
+ifneq ($(AHCI_BULK_SECTORS),8192)
+$(error AHCI_BULK_SECTORS must be 4096 or 8192)
+endif
+endif
 CFLAGS := -std=gnu11 -ffreestanding -fno-pie -fno-pic -fno-stack-protector -fno-asynchronous-unwind-tables -mno-sse -mno-mmx -msoft-float -O2 -Wall -Wextra -Werror -Isrc -Isrc/compat -Ibuild/res
 ARCH32 := -m32 -march=i386
 ARCH64 := -m64 -mno-red-zone
@@ -31,6 +38,13 @@ build/res/keymaps.h: tools/keymaps.py | build/res
 	$(PYTHON) tools/keymaps.py build/res
 
 build/32/locale.o build/64/locale.o: build/res/keymaps.h
+
+.PHONY: force-ahci-bulk
+force-ahci-bulk:
+build/res/ahci-bulk.h: force-ahci-bulk | build/res
+	printf '#define ORUX_AHCI_BULK_SECTORS %s\n' '$(AHCI_BULK_SECTORS)' > $@.tmp
+	if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
+build/32/ahci.o build/64/ahci.o: build/res/ahci-bulk.h
 
 build/res/stamp: tools/assets.py $(wildcard assets/coast.jpg src/*.c src/*.inc) build/res/keymaps.h | build/res
 	$(PYTHON) tools/assets.py build/res
@@ -153,6 +167,8 @@ verify-native:
 	mkdir -p build/check
 	$(CC) -std=c11 -Wall -Wextra -Werror src/ramzip.c tests/ramzip.c -o build/check/ramzip-test
 	build/check/ramzip-test
+	$(CC) -O2 -std=c11 -Wall -Wextra -Werror tests/native-bytes.c -o build/check/native-bytes-test
+	build/check/native-bytes-test
 	$(CC) -std=c11 -Wall -Wextra -Werror src/wayland.c tests/wayland.c -o build/check/wayland-test
 	build/check/wayland-test
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/ui-scale.c -o build/check/ui-scale-test

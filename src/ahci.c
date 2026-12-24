@@ -1,8 +1,12 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "storage.h"
+#include "ahci-bulk.h"
 
+/* Read-ahead defaults to the measured faster 2 MiB setting; the build
+ * may select the verified 4 MiB AHCI PRD limit. */
+_Static_assert(ORUX_AHCI_BULK_SECTORS==4096||ORUX_AHCI_BULK_SECTORS==8192,"unsupported AHCI bulk size");
 enum {
-    PORT_COUNT=32, READ_AHEAD_SECTORS=4096, LEGACY_READ_AHEAD_SECTORS=256, P_CLB=0, P_FB=2, P_IS=4, P_IE=5, P_CMD=6, P_TFD=8,
+    PORT_COUNT=32, READ_AHEAD_SECTORS=ORUX_AHCI_BULK_SECTORS, LEGACY_READ_AHEAD_SECTORS=256, P_CLB=0, P_FB=2, P_IS=4, P_IE=5, P_CMD=6, P_TFD=8,
     P_SIG=9, P_SSTS=10, P_SERR=12, P_SACT=13, P_CI=14
 };
 struct command_header {
@@ -18,8 +22,9 @@ struct ahci_dma {
     struct command_table table __attribute__((aligned(128)));
 };
 static struct ahci_dma dma[PORT_COUNT];
-/* Commands are synchronous; one shared 2 MiB DMA data area avoids reserving
- * 64 MiB across all 32 possible ports. The previous port's read-ahead
+/* Commands are synchronous; one shared 4 MiB DMA data area avoids reserving
+ * 128 MiB across all 32 possible ports. The AHCI PRD byte-count
+ * field can describe at most 4 MiB. The previous port's read-ahead
  * cache is invalidated before DMA can overwrite the buffer. */
 static uint8_t ahci_data[READ_AHEAD_SECTORS*DISK_SECTOR] __attribute__((aligned(4096)));
 static unsigned dma_owner=UINT32_MAX;
@@ -28,6 +33,7 @@ static volatile uint32_t *hba;
 static uint32_t active_ports;
 static bool scanned, extended[PORT_COUNT];
 static uint32_t read_commands[PORT_COUNT];
+static bool max_read_reported[PORT_COUNT];
 static uint32_t ahci_commands(unsigned i){return read_commands[i];}
 static unsigned ahci_read_limit(unsigned i){return extended[i]?READ_AHEAD_SECTORS:LEGACY_READ_AHEAD_SECTORS;}
 
@@ -144,12 +150,15 @@ static bool ahci_read_many(unsigned index,uint64_t lba,void *out,unsigned count)
         uint64_t remaining=cache[index].sectors-lba;
         unsigned limit=ahci_read_limit(index);
         /* Small sequential reads retain 256 KiB prefetch; large requests
-         * may coalesce the full 2 MiB without speculative metadata I/O. */
+         * may coalesce the full 4 MiB without speculative metadata I/O. */
         if(count<=512&&limit>512)limit=512;
         fetch=remaining<limit?(unsigned)remaining:limit;
     }
     cache[index].count=0;
     if(!ahci_issue(index,extended[index]?0x25:0xc8,lba,out,false,fetch))return false;
+    if(fetch==READ_AHEAD_SECTORS&&!max_read_reported[index]){
+        max_read_reported[index]=true;print("AHCI_MAX_BULK_READ_OK sectors=");number(fetch);print("\n");
+    }
     cache[index].start=lba;cache[index].count=fetch;
     memcpy(out,ahci_data,(size_t)count*DISK_SECTOR);return true;
 }
