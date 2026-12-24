@@ -605,6 +605,7 @@ static bool default_lxqt_profile(void){
 void kernel_main(uintptr_t mb, uint32_t magic) {
     serial_init();
     if (magic!=0x36d76289) { print("Multiboot2 gerekli.\n"); return; }
+    disk_boot_metrics("kernel-entry");
     struct framebuffer display=boot_info(mb);
     usb_init();
     if (!installing) { disk_load_apps(); (void)config_load(); disk_restore_packages(); hardware_scan(); }
@@ -614,6 +615,7 @@ void kernel_main(uintptr_t mb, uint32_t magic) {
     display=gpu_init(display);
     ps2_init();
     ui_init(display);
+    disk_boot_metrics("devices-ready");
     if (!installing&&security_required(false)) ui_lock();
     bool lxqt_pending=!installing&&display.base&&default_lxqt_profile();
     if(lxqt_pending)ui_lxqt_default(true);
@@ -625,7 +627,11 @@ void kernel_main(uintptr_t mb, uint32_t magic) {
         else print("\nBasicOS default desktop: LXQt / native Wayland\n");
     }
     ui_draw();
-    if (!installing&&!network_disabled()) clock_command("boot");
+    if (!installing&&!network_disabled()) {
+        disk_boot_metrics("clock-sync-start");
+        clock_command("boot");
+        disk_boot_metrics("clock-sync-ready");
+    }
     bool last_cr=false;
     for (;;) {
         if(lxqt_pending&&!ui_locked()){

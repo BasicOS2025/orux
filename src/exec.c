@@ -7193,9 +7193,30 @@ static void renderer_step(struct render_slot *slot) {
 static bool elf_schedule_peers(struct vm *root){
     if(root->elf_child_process)return true;
     if(guest_cancel_requested()){root->process_exit=true;return false;}
+    /* The real session manager still creates and supervises every module.
+     * Notification and runner need no CPU before the two genuine desktop
+     * surfaces are ready, but a 45 s watchdog releases them even if the
+     * compositor cannot become ready. PolicyKit and D-Bus are not deferred. */
+    bool boot_loading=ui_lxqt_boot_loading(),hold_aux=false;
+#ifdef __x86_64__
+    static uint64_t aux_deadline;
+    uint64_t now;
+    if(boot_loading&&guest_monotonic_ms(&now)){
+        if(!aux_deadline)aux_deadline=now+45000;
+        hold_aux=now<aux_deadline;
+    }else aux_deadline=0;
+#endif
+    static uint32_t deferred_mask;
+    if(!hold_aux&&deferred_mask){print("LXQt deferred services released\n");deferred_mask=0;}
     unsigned since_input=0;
     for(unsigned k=0;k<RENDER_SLOTS;k++)if(render_slots[k].active){
         struct render_slot *slot=&render_slots[k];
+        if(hold_aux&&slot->task.elf_path&&
+           (eq(slot->task.elf_path,"/usr/bin/lxqt-notificationd")||eq(slot->task.elf_path,"/usr/bin/lxqt-runner"))){
+            uint32_t bit=UINT32_C(1)<<k;
+            if(!(deferred_mask&bit)){deferred_mask|=bit;print("LXQt deferred module ");print(slot->task.elf_path);print("\n");}
+            continue;
+        }
         /* Approximate per-runnable-thread fairness within bounded
            process rounds. The measured Chrome browser has 30+ threads;
            giving it the same single quantum as each one-thread desktop
@@ -7210,10 +7231,10 @@ static bool elf_schedule_peers(struct vm *root){
                     ++runnable;
         unsigned quanta=1+runnable/4;
         if(quanta>4)quanta=4;
-        /* Prioritize the actual LXQt critical path, but never starve the
-         * notification daemon, polkit or runner. Revert once both real
-         * desktop and panel have presented their first frame. */
-        if(ui_lxqt_boot_loading()&&slot->task.elf_path){
+        /* Prioritize the actual LXQt critical path. Deferred optional
+         * modules are released once both real surfaces appear or the
+         * watchdog expires; normal scheduling resumes after boot. */
+        if(boot_loading&&slot->task.elf_path){
             const char *path=slot->task.elf_path;
             if(eq(path,"/usr/bin/lxqt-session")||eq(path,"/usr/bin/dbus-daemon")||
                eq(path,"/usr/bin/pcmanfm-qt")||eq(path,"/usr/bin/lxqt-panel"))quanta=6;
