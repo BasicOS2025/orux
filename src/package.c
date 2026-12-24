@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "os.h"
+#include "package-manual.h"
 #include "xz/xz_config.h"
 
 static union {
@@ -241,6 +242,13 @@ static bool load_package(const struct file *deb,bool report) {
     }
     if (report) for (size_t i=0;i<count;++i) {
         const struct file *entry=&p->entries[i];
+        /* exFAT cannot represent ':' in names. Keep such optional manual
+           pages in the exact original .deb archive (and installed package
+           lookup), instead of aborting extraction of runtime files. */
+        if(package_archive_only_manual(entry->name)){
+            print(tr("Kılavuz yalnız paket arşivinde: /","Manual retained in package archive only: /"));
+            print(entry->name);print("\n");continue;
+        }
         if(!disk_install_opt(entry)) {
             print(tr("Diske yazılamadı: /","Could not write: /")); print(entry->name); print("\n");
             return false;
