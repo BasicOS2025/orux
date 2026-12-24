@@ -3,6 +3,7 @@
 #include "exfat.h"
 #include "guest_disk.h"
 #include "sector_codec.h"
+#include "disk-read-span.h"
 
 enum { ATA=0x1f0, CTRL=0x3f6, SECTOR=DISK_SECTOR };
 static struct block_device active_disk;
@@ -14,7 +15,7 @@ static uint8_t selected_first[SECTOR],selected_last[SECTOR];
 /* Always-on compressed sector cache.  LZSS-packed sectors use the small
  * compressed tier; incompressible reads use the separately bounded raw tier. */
 #ifdef __x86_64__
-enum { RAW_CACHE_SETS=8192 }; /* 16 MiB for active shared libraries */
+enum { RAW_CACHE_SETS=32768 }; /* 64 MiB for active shared libraries */
 #else
 enum { RAW_CACHE_SETS=2048 };
 #endif
@@ -32,7 +33,7 @@ static struct sector_codec compressed_codec;
 static struct {uint32_t raw_hits,packed_hits,backend_reads,packed_stores,raw_stores;} boot_disk_metrics;
 static uint32_t compressed_clock;
 static uint32_t bulk_reads,bulk_sectors,ide_commands;
-/* A bounded raw tier (16 MiB on x86_64, 4 MiB on i386) handles directory sectors and
+/* A bounded raw tier (64 MiB on x86_64, 4 MiB on i386) handles directory sectors and
    shared libraries. Keep the existing compressed low-RAM tier for data
    that actually compresses; neither tier may survive disk writes/switches. */
 struct raw_sector {uint64_t lba;uint32_t age;bool valid;uint8_t data[SECTOR];};
@@ -262,24 +263,41 @@ static bool read_sector(uint64_t lba,uint8_t *out){
     if(!active_disk.transfer(active_disk.unit,lba,out,false))return false;
     ++boot_disk_metrics.backend_reads;cache_sector(lba,out);return true;
 }
-/* Do not bypass cached data, including compressed entries. A read run
- * terminates before the next cache hit. Writes still invalidate both tiers
- * and controller read-ahead; unaligned and unsupported disks use read_sector. */
+/* Merge short cached islands into a single controller operation. Cached bytes
+ * still take precedence: overlay them before inserting any misses, so an
+ * insertion cannot evict a later cached sector. A failed merged read retries
+ * the original contiguous miss run, preserving prior error semantics. */
 static bool read_sectors(uint64_t lba,uint8_t *out,unsigned count){
     if(!count)return true;
     if(lba>=active_disk.sectors||count>active_disk.sectors-lba)return false;
     while(count){
         if(cached_sector(lba,out)){++lba;out+=SECTOR;--count;continue;}
-        unsigned n=1,limit=active_disk.bulk_limit;
+        unsigned n=1,first=1,limit=active_disk.bulk_limit;
         if(limit>count)limit=count;
-        if(active_disk.read_many){
-            while(n<limit&&!cache_contains(lba+n))++n;
+        if(limit>DISK_READ_SPAN_MAX)limit=DISK_READ_SPAN_MAX;
+        if(active_disk.read_many&&limit>1)
+            n=disk_read_span(lba,limit,cache_contains,&first);
+        if(n>1&&!active_disk.read_many(active_disk.unit,lba,out,n)){
+            if(n==first)return false;
+            n=first;
+            if(n>1&&!active_disk.read_many(active_disk.unit,lba,out,n))return false;
         }
         if(n>1){
-            if(!active_disk.read_many(active_disk.unit,lba,out,n))return false;
             ++bulk_reads;bulk_sectors+=n;
             boot_disk_metrics.backend_reads+=n;
-            for(unsigned i=0;i<n;++i)cache_sector(lba+i,out+(size_t)i*SECTOR);
+            if(n>first){
+                uint8_t cached[(DISK_READ_SPAN_MAX+7)/8]={0},sector[SECTOR];
+                for(unsigned i=0;i<n;++i){
+                    if(cached_sector(lba+i,sector)){
+                        memcpy(out+(size_t)i*SECTOR,sector,SECTOR);
+                        cached[i>>3]|=(uint8_t)(1u<<(i&7));
+                    }
+                }
+                for(unsigned i=0;i<n;++i)
+                    if(!(cached[i>>3]&(1u<<(i&7))))
+                        cache_sector(lba+i,out+(size_t)i*SECTOR);
+            }else for(unsigned i=0;i<n;++i)
+                cache_sector(lba+i,out+(size_t)i*SECTOR);
         }else{
             if(!active_disk.transfer(active_disk.unit,lba,out,false))return false;
             ++boot_disk_metrics.backend_reads;cache_sector(lba,out);

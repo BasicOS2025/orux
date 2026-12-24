@@ -177,6 +177,8 @@ verify-native:
 	build/check/ui-scale-test
 	$(CC) -O2 -std=c11 -Wall -Wextra -Werror tests/sector-codec.c -o build/check/sector-codec-test
 	build/check/sector-codec-test
+	$(CC) -std=c11 -Wall -Wextra -Werror tests/disk-read-span.c -o build/check/disk-read-span-test
+	build/check/disk-read-span-test
 	$(PYTHON) tests/disk-image-layout.py
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/va-range.c -o build/check/va-range-test
 	build/check/va-range-test
