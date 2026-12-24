@@ -1,5 +1,27 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "rng_compat.h"
+#include <cpuid.h>
+
+static bool cpu_rdrand;
+
+/* CPU-provided cryptographic random data for platforms without virtio-rng
+   (e.g. VirtualBox), or if a real virtio request temporarily times out.
+   Never substitute a timer, PRNG seed or fabricated entropy. */
+static bool cpu_rng_read(uint8_t *data,unsigned size){
+    if(!cpu_rdrand)return false;
+    unsigned offset=0;
+    while(offset<size){
+        uint32_t word=0;unsigned char valid=0;
+        for(unsigned retry=0;retry<64&&!valid;retry++){
+            __asm__ volatile("rdrand %0; setc %1":"=r"(word),"=qm"(valid)::"cc");
+            if(!valid)relax();
+        }
+        if(!valid){memset(data,0,size);return false;}
+        unsigned n=size-offset<sizeof(word)?size-offset:sizeof(word);
+        memcpy(data+offset,&word,n);offset+=n;
+    }
+    return true;
+}
 
 static uint16_t port, queue_size, seen;
 static uint8_t ring[32768] __attribute__((aligned(4096)));
@@ -76,6 +98,9 @@ int wait_for_completion_killable(struct completion *c) {
     return -ENODEV;
 }
 void rng_init(void) {
+    unsigned eax,ebx,ecx,edx;
+    cpu_rdrand=__get_cpuid(1,&eax,&ebx,&ecx,&edx)&&(ecx&(1u<<30));
+    if(cpu_rdrand)print("RNG CPU RDRAND available\n");
     uint32_t pci=pci_find(0x1af4,0x1005);
     if (pci==UINT32_MAX) return;
     uint32_t bar=pci_read(pci,0x10);
@@ -90,5 +115,7 @@ void rng_init(void) {
     if (!linux_rng_driver->probe(&device)) linux_rng_driver->scan(&device);
 }
 bool rng_read(uint8_t *data,unsigned size) {
-    return registered_rng && registered_rng->read(registered_rng,data,size,true)==(int)size;
+    if(!size)return true;
+    if(registered_rng&&registered_rng->read(registered_rng,data,size,true)==(int)size)return true;
+    return cpu_rng_read(data,size);
 }

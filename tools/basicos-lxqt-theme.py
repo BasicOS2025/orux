@@ -115,10 +115,10 @@ directories="scalable/apps" if svg_ready else "scalable/apps,48x48/apps"
 index="[Icon Theme]\nName=BasicOS\nInherits=Adwaita,hicolor\nDirectories="+directories+"\n\n[scalable/apps]\nSize=48\nMinSize=8\nMaxSize=256\nContext=Applications\nType=Scalable\n"
 if not svg_ready:index+="\n[48x48/apps]\nSize=48\nContext=Applications\nType=Fixed\n"
 write("usr/share/icons/BasicOS/index.theme",index)
-# Use the exact official Chrome SVG if packaged locally; otherwise use the
-# original monochrome globe launcher (Google Chrome name/executable unchanged).
-chrome_svg="opt/google/chrome/product_logo.svg"
-local_chrome_svg=svg_ready and path(chrome_svg).is_file()
+# Keep the original official Chrome icon, as provided by the installed package.
+chrome_icon="opt/google/chrome/product_logo_48.png"
+if not path(chrome_icon).is_file():
+    raise SystemExit("Original Chrome icon missing: "+chrome_icon)
 for name,kind in [("basicos-files.desktop","files"),("qterminal.desktop","terminal"),("lxqt-config.desktop","settings"),("basicos-chrome.desktop","browser")]:
     rel="usr/share/applications/"+name
     p=path(rel)
@@ -126,10 +126,8 @@ for name,kind in [("basicos-files.desktop","files"),("qterminal.desktop","termin
         print("Missing launcher:",rel)
         continue
     content=p.read_text(encoding="utf-8")
-    if kind=="browser" and local_chrome_svg:
-        selected="/"+chrome_svg
-    elif kind=="browser" and not svg_ready:
-        selected="/opt/google/chrome/product_logo_48.png"
+    if kind=="browser":
+        selected="/"+chrome_icon
     else:
         selected="/"+(vector_prefix if svg_ready else raster_prefix)+"basicos-"+kind+(".svg" if svg_ready else ".png")
     replacement="Icon="+selected
