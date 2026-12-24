@@ -179,6 +179,8 @@ verify-native:
 	build/check/sector-codec-test
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/disk-read-span.c -o build/check/disk-read-span-test
 	build/check/disk-read-span-test
+	$(CC) -std=c11 -Wall -Wextra -Werror tests/tcp-tx.c -o build/check/tcp-tx-test
+	build/check/tcp-tx-test
 	$(PYTHON) tests/disk-image-layout.py
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/va-range.c -o build/check/va-range-test
 	build/check/va-range-test

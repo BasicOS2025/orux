@@ -545,7 +545,7 @@ static const uint8_t *tcp_receive(struct tcp *c,size_t *total,unsigned *header) 
     if (*header<20||*header>*total) return NULL;
     return p;
 }
-static bool connect_tcp(struct tcp *c) {
+static bool connect_tcp(struct tcp *c,uint16_t *window) {
     for (unsigned attempt=0;attempt<3;++attempt) {
         tcp_send(c,2,NULL,0);
         for (unsigned i=0;i<POLLS;++i) {
@@ -555,6 +555,7 @@ static bool connect_tcp(struct tcp *c) {
             if (t[13]&4) return false;
             if ((t[13]&0x12)==0x12&&be32(t+8)==c->seq+1) {
                 c->ack=be32(t+4)+1; ++c->seq;
+                if(window)*window=be16(t+14);
                 tcp_send(c,0x10,NULL,0);
                 return true;
             }
@@ -630,7 +631,7 @@ static const char *http_connect(const char *url,struct tcp *connection,const cha
     uint16_t port_source=native_source_port(false);
     if(!port_source)return "No available TCP source port.";
     *connection=(struct tcp){ip,0x4f525800u+(uint32_t)next_id*2048u,0,port_source,peer_port};
-    if (!connect_tcp(connection))
+    if (!connect_tcp(connection,NULL))
         return tr("HTTP sunucusuna bağlanılamadı.","Unable to connect to the HTTP server.");
     size_t size=build_request(request,proxy?absolute:path,host,port);
     tcp_send(connection,0x18,request,size);
@@ -894,8 +895,10 @@ int inet_connect(struct inet_endpoint *e,const uint8_t *addr) {
     if (!dst||!hop||!be16(addr+2)||!arp(hop)) return -113;
     int bound=inet_autobind(e);if(bound)return bound;
     struct tcp c={dst,0x4f525800u+(uint32_t)next_id*2048u,0,e->c.src_port,be16(addr+2)};
-    if (!e->udp&&!connect_tcp(&c)) { print("TCP connect failed dest=");number(dst);print(" port=");number(c.dst_port);print("\n");return -111; }
+    uint16_t window=0;
+    if (!e->udp&&!connect_tcp(&c,&window)) { print("TCP connect failed dest=");number(dst);print(" port=");number(c.dst_port);print("\n");return -111; }
     e->c=c;
+    if(!e->udp)e->tx=(struct tcp_tx_state){.base=c.seq,.window=window};
     memcpy(e->route,peer,6);
     print(e->udp?"UDP connected dest=":"TCP connected dest=");number(dst);print(" port=");number(c.dst_port);print("\n");
     return 0;
@@ -911,9 +914,41 @@ void inet_received_name(struct inet_endpoint *e,uint8_t *out){
     memset(out,0,16);out[0]=2;
     put16(out+2,e->received_port);put32(out+4,e->received_address);
 }
+static bool inet_tx_clock(uint64_t *ms){
+#ifdef __x86_64__
+    return guest_monotonic_ms(ms);
+#else
+    uint64_t sec;
+    if(!rtc_epoch(&sec)||sec>UINT64_MAX/1000)return false;
+    *ms=sec*1000;return true;
+#endif
+}
+static void inet_tx_arm(struct inet_endpoint *e){
+    if(!e->tx.used){e->tx.due_ms=0;return;}
+    uint64_t now;
+    if(!e->tx.due_ms&&inet_tx_clock(&now))e->tx.due_ms=now+tcp_tx_rto(e->tx.retries);
+}
+/* Retain unacknowledged bytes and retransmit the oldest missing segment.
+   Never advance the original sequence number for a retransmission. */
+static void inet_tx_retry(struct inet_endpoint *e){
+    if(e->udp||e->reset||!e->tx.used)return;
+    inet_tx_arm(e);
+    uint64_t now;
+    if(!e->tx.due_ms||!inet_tx_clock(&now)||now<e->tx.due_ms)return;
+    if(e->tx.retries>=TCP_TX_RETRY_MAX){
+        e->reset=e->eof=true;++e->read_epoch;
+        print("TCP transmit timeout\n");return;
+    }
+    struct tcp retrans=e->c;retrans.seq=e->tx.base;
+    unsigned bytes=e->tx.used>TCP_TX_SEGMENT?TCP_TX_SEGMENT:e->tx.used;
+    memcpy(peer,e->route,6);
+    tcp_send(&retrans,24,(const char *)e->tx_data,bytes);
+    ++e->tx.retries;e->tx.due_ms=now+tcp_tx_rto(e->tx.retries);
+    print("TCP retransmit bytes=");number(bytes);print(" retry=");number(e->tx.retries);print("\n");
+}
 static void inet_poll(struct inet_endpoint *e) {
     struct tcp *c=&e->c;
-    if (!c->src_port||e->eof||network_disabled()) return;
+    if (!c->src_port||e->reset||(e->eof&&!e->tx.used)||network_disabled()) return;
     size_t total;
     if (e->udp) {
         if (e->datagram_ready) return;
@@ -927,10 +962,17 @@ static void inet_poll(struct inet_endpoint *e) {
     if(!c->dest)return;
     unsigned h;
     const uint8_t *t=tcp_receive(c,&total,&h);
-    if (!t) return;
+    if (!t) {inet_tx_retry(e);return;}
     if (t[13]&4) { e->reset=e->eof=true; ++e->read_epoch; return; }
+    if(t[13]&16){
+        unsigned consumed=0;
+        if(tcp_tx_ack(&e->tx,be32(t+8),be16(t+14),&consumed)){
+            if(consumed)memmove(e->tx_data,e->tx_data+consumed,e->tx.used);
+            inet_tx_arm(e);
+        }
+    }
     size_t n=total-h;
-    if (!n&&!(t[13]&1)) return;
+    if (!n&&!(t[13]&1)) {inet_tx_retry(e);return;}
     if (be32(t+4)==c->ack&&n<=sizeof(e->buf)-e->used) {
         memcpy(e->buf+e->used,t+h,n);
         e->used+=n;
@@ -940,14 +982,17 @@ static void inet_poll(struct inet_endpoint *e) {
     }
     memcpy(peer,e->route,6);
     tcp_send(c,16,NULL,0);
+    inet_tx_retry(e);
 }
 unsigned inet_ready(struct inet_endpoint *e) {
     inet_poll(e);
-    return (e->used||e->datagram_ready||e->eof?1:0)|(e->reset?8:4);
+    unsigned write=e->reset?8:(e->udp||!e->c.dest||tcp_tx_room(&e->tx)?4:0);
+    return (e->used||e->datagram_ready||e->eof?1:0)|write;
 }
 int inet_send(struct inet_endpoint *e,const uint8_t *data,size_t n) {
     if (network_disabled()) return -100;
     if (!e->c.dest) return -107;
+    if(!e->udp)inet_poll(e);
     if (e->reset) return -104;
     memcpy(peer,e->route,6);
     if (e->udp) {
@@ -959,9 +1004,16 @@ int inet_send(struct inet_endpoint *e,const uint8_t *data,size_t n) {
         memcpy(p+42,data,n);
         transmit(p,n+42);
     } else {
-        if (n>512) n=512;
+        if(!n)return 0;
+        unsigned room=tcp_tx_room(&e->tx);
+        if(!room)return -11;
+        if(n>room)n=room;
+        if(n>TCP_TX_SEGMENT)n=TCP_TX_SEGMENT;
+        memcpy(e->tx_data+e->tx.used,data,n);
+        e->tx.used+=(uint16_t)n;
         tcp_send(&e->c,24,(const char *)data,n);
-        e->c.seq+=n;
+        e->c.seq+=(uint32_t)n;
+        inet_tx_arm(e);
     }
     return n;
 }

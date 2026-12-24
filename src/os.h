@@ -213,9 +213,12 @@ void ui_guest_title(const char *);
 void ui_guest_reset(void);
 
 
+#include "tcp-tx.h"
 struct tcp { uint32_t dest, seq, ack; uint16_t src_port,dst_port; };
 struct inet_endpoint {
     struct tcp c;
+    struct tcp_tx_state tx;
+    uint8_t tx_data[TCP_TX_CAP];
     uint8_t route[6],buf[8192];
     unsigned used;
     uint16_t read_epoch; /* Incoming packet/FIN readiness generation. */

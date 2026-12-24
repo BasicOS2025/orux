@@ -12473,6 +12473,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                                        edge even if recv drained the old
                                        buffer between two epoll scans. */
                                     s->read_epoch=s->endpoint.read_epoch;
+                                    s->write_epoch=s->endpoint.tx.write_epoch;
                                 }
                                 else if (s->netlink) {
                                     if (s->length>s->offset) result|=events&1;
