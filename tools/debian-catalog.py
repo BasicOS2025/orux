@@ -73,18 +73,17 @@ while queue:
     if name not in packages_by_name:
         raise SystemExit(f"Missing package {name}")
     fields = packages_by_name[name]
-    chosen = []
-    missing = []
-    for field in ("Pre-Depends", "Depends"):
+    pre, chosen, missing = [], [], []
+    for field, target in (("Pre-Depends", pre), ("Depends", chosen)):
         for group in apt_pkg.parse_depends(fields.get(field, "")):
             dep = select(group)
             if dep is None:
                 missing.append("|".join(f"{n} {op} {v}".strip() for n,v,op in group))
-            elif dep not in chosen:
-                chosen.append(dep)
+            elif dep not in target:
+                target.append(dep)
                 if dep not in resolved:
                     queue.append(dep)
-    resolved[name] = (chosen, missing)
+    resolved[name] = (pre, chosen, missing)
 
 libc = packages_by_name["libc6"]
 raw = args.runtime_libc.read_bytes()
@@ -115,7 +114,7 @@ for name in sorted(resolved):
         raise SystemExit("Invalid path")
     sha = fields["SHA256"]
     if not re.fullmatch("[a-f0-9]{64}", sha): raise SystemExit("Invalid digest")
-    chosen, missing = resolved[name]
+    pre, chosen, missing = resolved[name]
     print("{"+",".join((quote(name),quote(filename),str(int(fields["Size"])),quote(sha),
-          quote(fields["Version"]),quote(",".join(chosen)),quote(",".join(missing))))+"},")
+          quote(fields["Version"]),quote(",".join(pre)),quote(",".join(chosen)),quote(",".join(missing))))+"},")
 print("#endif")

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "guest_disk.h"
+#include "apt-plan.h"
 static bool deb_name(const char *s) {
     size_t n=strlen(s);
     return n>4&&eq(s+n-4,".deb");
@@ -38,7 +39,7 @@ static const struct file *local_package(const char *name) {
 static const struct catalog_entry {
     const char *name,*path;
     unsigned size;
-    const char *digest,*version,*dependencies,*unresolved;
+    const char *digest,*version,*pre_dependencies,*dependencies,*unresolved;
 } catalog[]={
 #include "debian_catalog.inc"
 };
@@ -92,34 +93,42 @@ static bool download_entry(const struct catalog_entry *entry){
     const struct file deb={filename,buffer,entry->size};
     return package_install_checked(&deb)&&package_digest_installed(entry->digest);
 }
-static bool apt_visit(unsigned index,uint8_t marks[CATALOG_COUNT]){
-    const struct catalog_entry *entry=&catalog[index];
-    if(marks[index]==2||package_digest_installed(entry->digest)){marks[index]=2;return true;}
-    if(marks[index]==1){print("Unsupported cyclic dependency: ");print(entry->name);print("\n");return false;}
-    if(runtime_abi_provided(entry)){marks[index]=2;return true;}
-    if(*entry->unresolved){print("Unresolved signed dependency: ");print(entry->unresolved);print("\n");return false;}
-    marks[index]=1;
-    const char *next=entry->dependencies;
-    while(*next){
-        char dependency[64];size_t n=0;
-        while(*next&&*next!=','){if(n+1>=sizeof(dependency))return false;dependency[n++]=*next++;}
-        if(*next==',')++next;
-        dependency[n]=0;
-        int child=catalog_find(dependency);
-        if(child<0||!apt_visit((unsigned)child,marks)){
-            print("APT dependency not installed: ");print(dependency);print("\n");return false;
-        }
-    }
-    if(!download_entry(entry))return false;
-    marks[index]=2;return true;
+static bool catalog_provided(void *context,unsigned index){
+    (void)context;const struct catalog_entry *entry=&catalog[index];
+    return package_digest_installed(entry->digest)||runtime_abi_provided(entry);
+}
+static bool catalog_valid(void *context,unsigned index){
+    (void)context;const struct catalog_entry *entry=&catalog[index];
+    if(!*entry->unresolved)return true;
+    print("Unresolved signed dependency: ");print(entry->unresolved);print("\n");return false;
+}
+static int catalog_next(void *context,unsigned index,bool pre,unsigned *cursor,unsigned *child){
+    (void)context;const struct catalog_entry *entry=&catalog[index];
+    const char *next=(pre?entry->pre_dependencies:entry->dependencies)+*cursor;
+    if(!*next)return 0;
+    char dependency[64];size_t n=0;
+    while(next[n]&&next[n]!=','){if(n+1>=sizeof(dependency))return -1;dependency[n]=next[n];++n;}
+    dependency[n]=0;*cursor+=(unsigned)n+(next[n]==',');
+    int found=catalog_find(dependency);
+    if(found<0){print("APT dependency missing: ");print(dependency);print("\n");return -1;}
+    *child=(unsigned)found;return 1;
+}
+static bool catalog_install(void *context,unsigned index){
+    (void)context;return download_entry(&catalog[index]);
 }
 static bool install_remote(const char *name){
     int index=catalog_find(name);if(index<0)return false;
-    uint8_t marks[CATALOG_COUNT]={0};
+    uint8_t marks[CATALOG_COUNT]={0},ready[CATALOG_COUNT]={0};
+    uint16_t order[CATALOG_COUNT],schedule[CATALOG_COUNT];
+    const struct apt_plan_ops ops={NULL,catalog_provided,catalog_valid,catalog_next,catalog_install};
+    struct apt_plan plan={CATALOG_COUNT,0,marks,ready,order,schedule,&ops};
     print("APT dependency plan (signed pinned versions): ");print(name);print("\n");
-    if(apt_visit((unsigned)index,marks)){
+    enum apt_plan_result result=apt_plan_execute(&plan,(unsigned)index);
+    if(result==APT_PLAN_OK){
         print("APT dependency plan complete: ");print(name);print("\n");
     }else{
+        if(result==APT_PLAN_PRE_CYCLE)print("Unsupported Pre-Depends cycle; no packages unpacked\n");
+        else if(result==APT_PLAN_INVALID)print("Invalid dependency closure; no packages unpacked\n");
         print("APT installation incomplete: ");print(name);print("\n");
     }
     return true;
