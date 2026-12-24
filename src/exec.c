@@ -612,15 +612,17 @@ static int elf_wayland_send(struct elf_socket *socket,const uint8_t *data,size_t
 }
 enum { ELF_TMP_FILES=1024, ELF_TMP_PATH=256, ELF_TMP_CAPACITY=16384 };
 struct elf_tmp_file { char path[ELF_TMP_PATH]; uint8_t local[ELF_TMP_CAPACITY],*data; size_t length,capacity; unsigned refs; uint32_t inode; bool used,symlink,mapped,guest_owned; };
-/* Keep mapped storage alive after unlink and close, until the ELF process exits. */
+/* Shared file storage is process-independent. Relocation is permitted only
+   when all live aliases can be updated and no raw external pointer pins it. */
+static bool elf_tmp_mapped_relocatable(const struct vm *,const struct elf_tmp_file *);
+static void elf_tmp_repoint_mapped(struct vm *,struct elf_tmp_file *,uint8_t *);
 static bool elf_tmp_reserve(struct vm *vm,struct elf_tmp_file *file,uint64_t length,bool map) {
     if (length<=file->capacity&&(!map||file->data!=file->local)) return true;
-    if ((file->mapped&&vm->elf_child_process)||!vm->elf_space||length>SIZE_MAX-4095||vm->elf_map_limit<vm->elf_map_next)
-        return false;
+    if (!vm->elf_space||length>SIZE_MAX-4095||vm->elf_map_limit<vm->elf_map_next)return false;
+    if(file->mapped&&!elf_tmp_mapped_relocatable(vm,file))return false;
     size_t size=(length+4095)&~UINT64_C(4095);
     if (size<file->capacity) size=file->capacity;
     size_t room=vm->elf_map_limit-vm->elf_map_next;
-    if (size>room) return false;
     /* Small appended writes must not allocate and copy the entire file on
      * every page boundary. The low arena is monotonic, so geometrically
      * reserve capacity for unmapped files; retain exact growth for mapped
@@ -629,20 +631,17 @@ static bool elf_tmp_reserve(struct vm *vm,struct elf_tmp_file *file,uint64_t len
         size_t grow=file->capacity*2;
         if(grow>size&&grow<=room)size=grow;
     }
-    vm->elf_map_limit-=size;
-    uint8_t *data=elf_low_physical(vm->elf_space,(size_t)(vm->elf_map_limit-vm->base));
+    uint8_t *data;
+    if(size<=room){
+        vm->elf_map_limit-=size;
+        data=elf_low_physical(vm->elf_space,(size_t)(vm->elf_map_limit-vm->base));
+    }else{
+        data=elf_spill_allocate(vm,size);
+        if(!data)return false;
+    }
     memcpy(data,file->data,file->length);
     memset(data+file->length,0,size-file->length);
-    /* Keep all aliases of a growing MAP_SHARED file coherent, including
-     * mappings split by mprotect and mappings with nonzero file offsets. */
-    if (file->mapped) {
-        for (unsigned i=0;i<vm->elf_space->backing_count;i++) {
-            struct elf_backing *span=&vm->elf_space->backing[i];
-            uintptr_t offset=(uintptr_t)span->bytes-(uintptr_t)file->data;
-            if (span->shared&&offset<file->capacity&&span->end-span->start<=file->capacity-offset)
-                span->bytes=data+offset;
-        }
-    }
+    if(file->mapped)elf_tmp_repoint_mapped(vm,file,data);
     file->data=data;
     file->capacity=size;
     return true;
@@ -5991,6 +5990,54 @@ static bool arena_overlap(const struct retired_arena_range *range,const void *pt
     uintptr_t a=(uintptr_t)range->base,b=(uintptr_t)ptr;
     return b>=a?b-a<range->size:a-b<len;
 }
+/* A mapped tmpfs file may be shared by a scheduled Chrome process and its
+   children. Refuse relocation if a compositor, queued descriptor, or raw
+   memfd pointer could retain the old physical address. Ordinary MAP_SHARED
+   backing records are updated coherently for every live address space. */
+static bool elf_tmp_raw_pinned(const struct retired_arena_range *range,const struct vm *vm){
+    if(!vm)return false;
+    for(unsigned i=0;i<ELF_FD_SLOTS;i++){
+        const struct elf_file *f=&vm->linux_files[i];
+        if(f->open&&arena_overlap(range,f->mem_data,(size_t)f->mem_size))return true;
+    }
+    return false;
+}
+static bool elf_tmp_mapped_relocatable(const struct vm *caller,const struct elf_tmp_file *file){
+    struct retired_arena_range old={file->data,file->capacity};
+    if(elf_tmp_raw_pinned(&old,caller)||elf_tmp_raw_pinned(&old,elf_process_root))return false;
+    for(unsigned i=0;i<RENDER_SLOTS;i++)
+        if(render_slots[i].active&&elf_tmp_raw_pinned(&old,&render_slots[i].task))return false;
+    for(unsigned i=0;i<ELF_FD_SLOTS;i++)if(elf_sockets[i].references)
+        for(unsigned j=0;j<elf_sockets[i].rights_count;j++){
+            const struct elf_file *f=&elf_sockets[i].rights[j];
+            if(arena_overlap(&old,f->mem_data,(size_t)f->mem_size))return false;
+        }
+    for(unsigned i=0;i<ORUX_WL_CONNECTIONS;i++)if(wayland_connections[i].used){
+        const struct orux_wl *w=&wayland_connections[i].state;
+        for(unsigned j=0;j<w->fd_count;j++)if(arena_overlap(&old,w->fds[j].pixels,w->fds[j].size))return false;
+        for(unsigned j=0;j<ORUX_WL_OBJECTS;j++)
+            if(w->objects[j].id&&arena_overlap(&old,w->objects[j].pixels,w->objects[j].capacity))return false;
+    }
+    return true;
+}
+static void elf_tmp_repoint_space(struct elf_address_space *space,const struct elf_tmp_file *file,uint8_t *data){
+    if(!space)return;
+    for(unsigned i=0;i<space->backing_count;i++){
+        struct elf_backing *span=&space->backing[i];
+        uintptr_t offset=(uintptr_t)span->bytes-(uintptr_t)file->data;
+        if(span->shared&&offset<file->capacity&&span->end-span->start<=file->capacity-offset)
+            span->bytes=data+offset;
+    }
+}
+static void elf_tmp_repoint_mapped(struct vm *caller,struct elf_tmp_file *file,uint8_t *data){
+    elf_tmp_repoint_space(caller->elf_space,file,data);
+    if(elf_process_root&&elf_process_root->elf_space!=caller->elf_space)
+        elf_tmp_repoint_space(elf_process_root->elf_space,file,data);
+    for(unsigned i=0;i<RENDER_SLOTS;i++)if(render_slots[i].active&&
+        render_slots[i].task.elf_space!=caller->elf_space)
+        elf_tmp_repoint_space(render_slots[i].task.elf_space,file,data);
+    print("ELF shared tmpfs backing relocated across live processes\n");
+}
 static bool arena_vm_pinned(const struct retired_arena_range *range,const struct vm *vm){
     if(!vm)return false;
     if(vm->elf_space){
@@ -6508,6 +6555,10 @@ static void elf_spill_trim(struct vm *vm){
         for(unsigned j=0;j<space->backing_count;j++){
             const struct elf_backing *b=&space->backing[j];
             if(arena_overlap(&range,b->bytes,(size_t)(b->end-b->start))){used=true;break;}
+        }
+        for(unsigned j=0;j<ELF_TMP_FILES&&!used;j++){
+            const struct elf_tmp_file *f=&elf_tmp_files[j];
+            if((f->used||f->mapped)&&arena_overlap(&range,f->data,f->capacity))used=true;
         }
         if(used){++i;continue;}
         arena_retire(e->base,e->size);
