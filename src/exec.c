@@ -8580,6 +8580,74 @@ static bool elf_resolve_at_path(const struct vm *vm,uint64_t dirfd,const char *p
     return true;
 }
 
+/* /tmp directories physically exist in the exFAT namespace, but their
+   regular guest-owned files are boot-local RAM identities. Enumerate both,
+   one directory level at a time, with non-overlapping seekable cookies. */
+static const char *elf_tmp_child_name(const struct elf_tmp_file *file,const char *dir){
+    if(!file->used||!file->guest_owned||!file->path[0])return NULL;
+    size_t n=strlen(dir);while(n>1&&dir[n-1]=='/')--n;
+    size_t pathlen=strlen(file->path);
+    if(pathlen<=n+1||memcmp(file->path,dir,n)||file->path[n]!='/')return NULL;
+    const char *name=file->path+n+1;
+    for(const char *p=name;*p;p++)if(*p=='/')return NULL;
+    return name;
+}
+static __attribute__((unused)) int64_t elf_tmp_dirents(struct vm *vm,unsigned fd,uint64_t buffer,uint64_t capacity){
+    const uint64_t virt=UINT64_C(1)<<62;
+    struct elf_file *f=&vm->linux_files[fd-3];
+    uint64_t used=0;
+    const char *dir=f->path;
+    size_t dirlen=strlen(dir);while(dirlen>1&&dir[dirlen-1]=='/')--dirlen;
+    for(;;){
+        uint64_t cursor=f->offset,next=0,ino=0;
+        unsigned type=8;const char *name=NULL;char diskname[64];
+        if(cursor<2){
+            name=cursor?"..":".";type=4;next=cursor+1;ino=f->node.cluster;
+            if(cursor){
+                char parent[GUEST_PATH_MAX];struct exfat_node node;
+                if(!elf_resolve_at_path(vm,fd,"..",parent)||!disk_system_stat(parent,&node))
+                    return used?(int64_t)used:-5;
+                ino=node.cluster;
+            }
+        }else if(cursor<virt){
+            uint64_t physical=cursor-2;
+            struct exfat_node child;
+            if(!exfat_entry(&f->node,&physical,&child,diskname)){
+                f->offset=virt;continue;
+            }
+            next=physical+2;name=diskname;type=child.directory?4:8;
+            ino=child.cluster?child.cluster:physical;
+            /* A boot-local file shadows a physical regular file of the same
+               path, not a physical directory; emit it once in the RAM phase. */
+            size_t n=strlen(name);
+            if(!child.directory&&dirlen+1+n<ELF_TMP_PATH){
+                char path[ELF_TMP_PATH];memcpy(path,dir,dirlen);path[dirlen]='/';
+                memcpy(path+dirlen+1,name,n+1);
+                int tmp=elf_tmp_find(path,false);
+                if(tmp&&elf_tmp_files[tmp-1].guest_owned){f->offset=next;continue;}
+            }
+        }else{
+            uint64_t slot=cursor-virt;
+            if(slot>=ELF_TMP_FILES)break;
+            const struct elf_tmp_file *file=&elf_tmp_files[slot];
+            next=cursor+1;
+            name=elf_tmp_child_name(file,dir);
+            if(!name){f->offset=next;continue;}
+            struct exfat_node physical;
+            if(disk_system_stat(file->path,&physical)&&physical.directory){f->offset=next;continue;}
+            type=file->symlink?10:8;ino=file->inode;
+        }
+        size_t len=strlen(name)+1,record=(19+len+7)&~7u;
+        if(record>capacity-used)return used?(int64_t)used:-22;
+        if(buffer>UINT64_MAX-used)return used?(int64_t)used:-14;
+        uint8_t *out=memory(vm,buffer+used,record);
+        if(!out)return used?(int64_t)used:-14;
+        memset(out,0,record);put_pointer(out,ino,8);put_pointer(out+8,next,8);
+        put_pointer(out+16,record,2);out[18]=type;memcpy(out+19,name,len);
+        f->offset=next;used+=record;
+    }
+    return (int64_t)used;
+}
 static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
     uint64_t *r=vm->cpu.r;
     unsigned word=vm->long_mode?8:4;
@@ -11754,6 +11822,8 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             out[18]=type;memcpy(out+19,name,n);++*offset;used+=record;
                         }
                         r[AX]=used;
+                    } else if(eq(vm->linux_files[fd-3].path,"/tmp")||starts(vm->linux_files[fd-3].path,"/tmp/")){
+                        r[AX]=(uint64_t)elf_tmp_dirents(vm,(unsigned)fd,r[SI],r[DX]);
                     } else {
                         uint64_t *offset=&vm->linux_files[fd-3].offset;
                         uint64_t used=0;
