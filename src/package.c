@@ -31,6 +31,7 @@ size_t unxz(const uint8_t *src,size_t length,uint8_t *out,size_t capacity) {
 struct package_files {
     struct package_files *next;
     size_t count;
+    char digest[65];
     struct file entries[];
 };
 static struct package_files *packages;
@@ -163,7 +164,8 @@ static bool package_entries(const uint8_t *tar,size_t size,size_t *count,struct 
             }
             if(file_data){
                 if (entries) {
-                    if (installed_find(name)) return false;
+                    const struct file *prior=installed_find(name);
+                    if(prior&&(prior->size!=file_size||memcmp(prior->data,file_data,file_size)))return false;
                     for (size_t j=0;j<*count;++j) if (eq(entries[j].name,name)) return false;
                     entries[*count]=(struct file){name,file_data,file_size};
                 }
@@ -195,7 +197,13 @@ void package_list(void) {
             print("/"); print(p->entries[i].name); print("\n");
         }
 }
+bool package_digest_installed(const char *digest){
+    for(struct package_files *p=packages;p;p=p->next)if(eq(p->digest,digest))return true;
+    return false;
+}
 static bool load_package(const struct file *deb,bool report) {
+    char digest[65];package_digest_hex(deb->data,deb->size,digest);
+    if(package_digest_installed(digest))return true;
     size_t length=0,available;
     bool compressed=false;
     const uint8_t *data=deb_payload(deb,&length,&compressed);
@@ -239,6 +247,7 @@ static bool load_package(const struct file *deb,bool report) {
         }
     }
     p->count=count;
+    memcpy(p->digest,digest,sizeof digest);
     p->next=packages;
     packages=p;
     package_commit_space(start);
@@ -247,16 +256,17 @@ static bool load_package(const struct file *deb,bool report) {
 void package_restore(const struct file *deb) {
     (void)load_package(deb,false);
 }
-void package_install(const struct file *deb) {
-    if (!security_authorized()) { print(tr("Paket kurmak için sudo gerekli.\n","Use sudo to install packages.\n")); return; }
-    if (!deb) { print(tr("Paket bulunamadı.\n","Package not found.\n")); return; }
-    if (eq(deb->name,"hello.deb")&&installed_find("hello")) {
-        print(tr("hello 1.0 zaten kurulu.\n","hello 1.0 is already installed.\n")); return;
+bool package_install_checked(const struct file *deb) {
+    if (!security_authorized()) { print(tr("Paket kurmak için sudo gerekli.\n","Use sudo to install packages.\n")); return false; }
+    if (!deb) { print(tr("Paket bulunamadı.\n","Package not found.\n")); return false; }
+    char digest[65];package_digest_hex(deb->data,deb->size,digest);
+    if(package_digest_installed(digest)){
+        print(deb->name);print(tr(" zaten kurulu.\n"," already installed.\n"));return true;
     }
     if (!load_package(deb,true)) {
         print(tr("Paket açılamadı. data.tar veya data.tar.xz içinde desteklenen Debian dizinleri bekleniyor.\n",
                  "Cannot open package. Expected supported Debian directories in data.tar or data.tar.xz.\n"));
-        return;
+        return false;
     }
     char name[64];
     strcopy(name,deb->name,sizeof(name));
@@ -265,4 +275,6 @@ void package_install(const struct file *deb) {
     print(name);
     print(saved?tr(" kuruldu ve diske kaydedildi.\n"," installed and saved to disk.\n"):
                 tr(" RAM'e kuruldu. Diske kaydedilemedi.\n"," installed for this session. Could not save to disk.\n"));
+    return true;
 }
+void package_install(const struct file *deb){(void)package_install_checked(deb);}

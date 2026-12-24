@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+#include "guest_disk.h"
 static bool deb_name(const char *s) {
     size_t n=strlen(s);
     return n>4&&eq(s+n-4,".deb");
@@ -37,40 +38,91 @@ static const struct file *local_package(const char *name) {
 static const struct catalog_entry {
     const char *name,*path;
     unsigned size;
-    const char *digest;
+    const char *digest,*version,*dependencies,*unresolved;
 } catalog[]={
 #include "debian_catalog.inc"
 };
+static const struct runtime_provider {
+    const char *name,*version,*path;
+    unsigned size;
+    const char *digest;
+} runtime_providers[]={
+#define ORUX_CATALOG_RUNTIME
+#include "debian_catalog.inc"
+#undef ORUX_CATALOG_RUNTIME
+};
 static char apt_proxy[160];
-static bool install_remote(const char *name) {
-    const char *mirror="http://deb.debian.org/debian";
-    for (unsigned i=0;i<sizeof(catalog)/sizeof(*catalog);++i) {
-        const struct catalog_entry *entry=&catalog[i];
-        if (!eq(name,entry->name)) continue;
-        char url[384],filename[64];
-        size_t n=strlen(mirror),len=strlen(entry->path);
-        if (!starts(mirror,"http://")||n+len+2>sizeof(url)) {
-            print("Invalid mirror URL\n");
-            return true;
-        }
-        memcpy(url,mirror,n);
-        if (url[n-1]!='/') url[n++]='/';
-        memcpy(url+n,entry->path,len+1);
-        size_t available=0;
-        uint8_t *buffer=package_workspace(&available);
-        if (!buffer||available<entry->size+2u) { print("Not enough package workspace\n"); return true; }
-        print("GET "); print(url); print("\n");
-        const char *error=http_package(url,buffer,entry->size,entry->digest,*apt_proxy?apt_proxy:NULL);
-        if (error) { print(error); print("\n"); return true; }
-        n=strlen(name);
-        if (n+5>sizeof(filename)) return true;
-        memcpy(filename,name,n);
-        memcpy(filename+n,".deb",5);
-        const struct file deb={filename,buffer,entry->size};
-        package_install(&deb);
+enum { CATALOG_COUNT=sizeof(catalog)/sizeof(*catalog) };
+static int catalog_find(const char *name){
+    for(unsigned i=0;i<CATALOG_COUNT;i++)if(eq(name,catalog[i].name))return (int)i;
+    return -1;
+}
+static bool runtime_abi_provided(const struct catalog_entry *entry){
+    unsigned matches=0;
+    for(unsigned i=0;i<sizeof(runtime_providers)/sizeof(*runtime_providers);i++){
+        const struct runtime_provider *p=&runtime_providers[i];
+        if(!eq(p->name,entry->name)||!eq(p->version,entry->version))continue;
+        ++matches;
+        struct exfat_node node;
+        size_t available;uint8_t *buffer=package_workspace(&available);
+        if(!buffer||p->size>available||!disk_system_file(p->path,&node)||node.length!=p->size||
+           !exfat_read(&node,0,buffer,p->size)||!package_digest_ok(buffer,p->size,p->digest))return false;
+    }
+    if(matches){
+        print("APT runtime ABI verified: ");print(entry->name);print(" ");print(entry->version);print("\n");
         return true;
     }
     return false;
+}
+static bool download_entry(const struct catalog_entry *entry){
+    const char *mirror="http://deb.debian.org/debian";
+    char url[384],filename[64];
+    size_t n=strlen(mirror),len=strlen(entry->path);
+    if(n+len+2>sizeof(url))return false;
+    memcpy(url,mirror,n);url[n++]='/';memcpy(url+n,entry->path,len+1);
+    size_t available=0;
+    uint8_t *buffer=package_workspace(&available);
+    if(!buffer||available<entry->size+2u){print("Not enough package workspace\n");return false;}
+    print("GET ");print(url);print("\n");
+    const char *error=http_package(url,buffer,entry->size,entry->digest,*apt_proxy?apt_proxy:NULL);
+    if(error){print(error);print("\n");return false;}
+    n=strlen(entry->name);
+    if(n+5>sizeof(filename))return false;
+    memcpy(filename,entry->name,n);memcpy(filename+n,".deb",5);
+    const struct file deb={filename,buffer,entry->size};
+    return package_install_checked(&deb)&&package_digest_installed(entry->digest);
+}
+static bool apt_visit(unsigned index,uint8_t marks[CATALOG_COUNT]){
+    const struct catalog_entry *entry=&catalog[index];
+    if(marks[index]==2||package_digest_installed(entry->digest)){marks[index]=2;return true;}
+    if(marks[index]==1){print("Unsupported cyclic dependency: ");print(entry->name);print("\n");return false;}
+    if(runtime_abi_provided(entry)){marks[index]=2;return true;}
+    if(*entry->unresolved){print("Unresolved signed dependency: ");print(entry->unresolved);print("\n");return false;}
+    marks[index]=1;
+    const char *next=entry->dependencies;
+    while(*next){
+        char dependency[64];size_t n=0;
+        while(*next&&*next!=','){if(n+1>=sizeof(dependency))return false;dependency[n++]=*next++;}
+        if(*next==',')++next;
+        dependency[n]=0;
+        int child=catalog_find(dependency);
+        if(child<0||!apt_visit((unsigned)child,marks)){
+            print("APT dependency not installed: ");print(dependency);print("\n");return false;
+        }
+    }
+    if(!download_entry(entry))return false;
+    marks[index]=2;return true;
+}
+static bool install_remote(const char *name){
+    int index=catalog_find(name);if(index<0)return false;
+    uint8_t marks[CATALOG_COUNT]={0};
+    print("APT dependency plan (signed pinned versions): ");print(name);print("\n");
+    if(apt_visit((unsigned)index,marks)){
+        print("APT dependency plan complete: ");print(name);print("\n");
+    }else{
+        print("APT installation incomplete: ");print(name);print("\n");
+    }
+    return true;
 }
 #endif
 static void apt_command(char *arg) {
