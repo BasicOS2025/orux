@@ -586,14 +586,14 @@ static void dock(void) {
     }
 }
 static uint32_t guest_pixels[800*600];
-static bool guest_visible,guest_window_grab,guest_server_decorated=true;
+static bool guest_visible,guest_window_grab,guest_server_decorated=true,guest_maximized;
 enum { GUEST_X=112,GUEST_Y=89,GUEST_W=800,GUEST_H=600 };
 static unsigned guest_frame_client,guest_frame_surface;
 static int guest_frame_slot=-1;
 static struct ui_window_registry guest_windows;
 static struct guest_window_frame {
     uint32_t pixels[800*600];
-    bool server_decorated;
+    bool server_decorated,maximized;
     char title[96];
 } guest_window_frames[UI_WINDOW_SLOTS];
 /* Store global layer pixels at canvas resolution once per SHM frame.
@@ -635,6 +635,7 @@ static void guest_select_window(void){
         guest_window_grab=false;dirty=true;
     }
     guest_frame_slot=slot;guest_frame_client=key->client;guest_frame_surface=key->surface;
+    if(guest_maximized!=f->maximized){guest_maximized=f->maximized;dirty=true;}
     guest_server_decorated=f->server_decorated;
     ui_guest_title(f->title);
     if(!guest_visible){guest_visible=true;dirty=true;}
@@ -648,6 +649,23 @@ bool ui_guest_wayland_activate(unsigned client,unsigned surface){
     if(!uiw_activate(&guest_windows,client,surface))return false;
     guest_select_window();if(dirty)ui_draw();return true;
 }
+bool ui_guest_wayland_cycle(unsigned *client,unsigned *surface){
+    if(!uiw_cycle(&guest_windows,client,surface))return false;
+    guest_select_window();if(dirty)ui_draw();return true;
+}
+bool ui_guest_wayland_minimize(unsigned client,unsigned surface){
+    int old=uiw_active(&guest_windows);
+    if(!uiw_minimize(&guest_windows,client,surface))return false;
+    if(old!=uiw_active(&guest_windows)){guest_select_window();if(dirty)ui_draw();}
+    return true;
+}
+bool ui_guest_wayland_maximize(unsigned client,unsigned surface,bool max){
+    int slot=uiw_find(&guest_windows,client,surface);
+    if(slot<0)return false;
+    guest_window_frames[slot].maximized=max;
+    if(uiw_active(&guest_windows)==slot){guest_select_window();if(dirty)ui_draw();}
+    return true;
+}
 void ui_guest_wayland_drop_window(unsigned client,unsigned surface){
     int old=uiw_active(&guest_windows);
     if(uiw_remove(&guest_windows,client,surface)&&old!=uiw_active(&guest_windows)){
@@ -655,7 +673,7 @@ void ui_guest_wayland_drop_window(unsigned client,unsigned surface){
     }
 }
 void ui_guest_reset(void){
-    guest_visible=guest_window_grab=false;guest_frame_client=guest_frame_surface=0;guest_frame_slot=-1;
+    guest_visible=guest_window_grab=guest_maximized=false;guest_frame_client=guest_frame_surface=0;guest_frame_slot=-1;
     memset(&guest_windows,0,sizeof(guest_windows));
     guest_layer_used=layer_grab_client=layer_grab_surface=0;memset(guest_layers,0,sizeof(guest_layers));dirty=true;
 }
@@ -667,26 +685,28 @@ void ui_guest_frame(const uint8_t *pixels,unsigned w,unsigned h,unsigned channel
             guest_pixels[y*800+x]=0xff000000u|(rgb[0]<<16)|(rgb[1]<<8)|rgb[2];
         }
     guest_frame_client=guest_frame_surface=0;guest_frame_slot=-1;
-    guest_server_decorated=true;
+    guest_server_decorated=true;guest_maximized=false;
     dirty=guest_visible=true;
     ui_draw();
 }
 bool ui_guest_wayland_frame(const uint8_t *pixels,unsigned w,unsigned h,unsigned stride,bool opaque,
-                            unsigned client,unsigned surface,bool server_decorated,const char *title) {
+                            unsigned client,unsigned surface,bool server_decorated,bool maximized,bool minimized,const char *title) {
     if (!pixels||!w||!h||w>4096||h>4096||stride<w*4u||!client||!surface)return false;
+    int old_active=uiw_active(&guest_windows);
     int slot=uiw_present(&guest_windows,client,surface);
     if(slot<0)return false;
+    if(minimized)(void)uiw_minimize(&guest_windows,client,surface);
     struct guest_window_frame *f=&guest_window_frames[slot];
     const char *name=title&&*title?title:tr("Uygulama","Application");
     bool changed=guest_frame_slot!=slot||f->server_decorated!=server_decorated||!eq(f->title,name);
-    f->server_decorated=server_decorated;strcopy(f->title,name,sizeof(f->title));
+    f->server_decorated=server_decorated;f->maximized=maximized;strcopy(f->title,name,sizeof(f->title));
     for (unsigned y=0;y<600;y++)
         for (unsigned x=0;x<800;x++) {
             const uint8_t *bgra=pixels+(y*h/600)*stride+(x*w/800)*4;
             uint32_t value=((uint32_t)(opaque?255:bgra[3])<<24)|((uint32_t)bgra[2]<<16)|((uint32_t)bgra[1]<<8)|bgra[0];
             if(f->pixels[y*800+x]!=value){f->pixels[y*800+x]=value;changed=true;}
         }
-    if(uiw_active(&guest_windows)==slot){
+    if(uiw_active(&guest_windows)==slot||old_active!=uiw_active(&guest_windows)){
         guest_select_window();if(changed)dirty=true;
         if(dirty)ui_draw();
     }
@@ -787,6 +807,32 @@ static void draw_guest_layers(unsigned min_order,unsigned max_order){
             }
         }
 }
+static struct area guest_frame_area(void){
+    if(!guest_maximized)return (struct area){111,40,802,650};
+    unsigned left=0,top=0,right=WIDTH,bottom=HEIGHT;
+    /* Keep actual long edge panels usable above maximized windows.
+       Short docks and popup overlays remain overlays, not reserved space. */
+    for(unsigned i=0;i<GUEST_LAYERS;i++){
+        const struct guest_layer_state *l=&guest_layers[i];
+        if(!l->client||l->root||l->order!=2)continue;
+        if(l->w>=400&&l->h<=100){
+            if(!l->y&&l->py+l->ph>top)top=l->py+l->ph;
+            if(l->y+l->h==600&&l->py<bottom)bottom=l->py;
+        }
+        if(l->h>=300&&l->w<=100){
+            if(!l->x&&l->px+l->pw>left)left=l->px+l->pw;
+            if(l->x+l->w==800&&l->px<right)right=l->px;
+        }
+    }
+    if(right<=left||bottom<=top+49)return (struct area){0,0,WIDTH,HEIGHT};
+    return (struct area){left,top,right-left,bottom-top};
+}
+static struct area guest_body_area(void){
+    if(!guest_maximized)return (struct area){GUEST_X,GUEST_Y,GUEST_W,GUEST_H};
+    struct area frame=guest_frame_area();
+    int title=guest_server_decorated?49:0;
+    return (struct area){frame.x,frame.y+title,frame.w,frame.h-title};
+}
 static uint32_t guest_over(uint32_t p,uint32_t behind){
     unsigned a=p>>24;if(!a)return behind;if(a==255)return p&0xffffffu;
     uint32_t out=0;
@@ -800,9 +846,19 @@ static void draw_guest_subsurfaces(unsigned order){
     for(unsigned i=0;i<GUEST_LAYERS;i++){
         const struct guest_layer_state *l=&guest_layers[i];
         if(l->client!=guest_frame_client||!l->client||l->order!=order||l->root!=guest_frame_surface)continue;
-        for(unsigned y=0;y<l->h;y++)for(unsigned x=0;x<l->w;x++){
-            uint32_t *dst=canvas+(89+l->y+y)*WIDTH+112+l->x+x;
-            *dst=guest_over(guest_layer_pool[l->offset+y*l->w+x],*dst);
+        if(!guest_maximized){
+            for(unsigned y=0;y<l->h;y++)for(unsigned x=0;x<l->w;x++){
+                uint32_t *dst=canvas+(89+l->y+y)*WIDTH+112+l->x+x;
+                *dst=guest_over(guest_layer_pool[l->offset+y*l->w+x],*dst);
+            }
+            continue;
+        }
+        struct area body=guest_body_area();
+        unsigned px=l->x*(unsigned)body.w/800,py=l->y*(unsigned)body.h/600;
+        unsigned dw=(l->x+l->w)*(unsigned)body.w/800-px,dh=(l->y+l->h)*(unsigned)body.h/600-py;
+        for(unsigned y=0;y<dh;y++)for(unsigned x=0;x<dw;x++){
+            uint32_t *dst=canvas+(body.y+py+y)*WIDTH+body.x+px+x;
+            *dst=guest_over(guest_layer_pool[l->offset+(y*l->h/dh)*l->w+x*l->w/dw],*dst);
         }
     }
 }
@@ -2621,12 +2677,24 @@ void ui_draw(void) {
         draw_guest_layers(0,1);
         if (current==DESKTOP&&!external_desktop&&!lxqt_default_mode) { widgets(); desktop_files(); }
         if (guest_visible) {
-            if(guest_server_decorated)chrome((struct area){111,40,802,650});
+            if(guest_server_decorated)chrome(guest_frame_area());
             draw_guest_subsurfaces(4);
             const uint32_t *shown=guest_frame_slot>=0?guest_window_frames[guest_frame_slot].pixels:guest_pixels;
-            for(unsigned y=0;y<600;y++)for(unsigned x=0;x<800;x++){
-                uint32_t *dst=canvas+(89+y)*WIDTH+112+x;
-                *dst=guest_over(shown[y*800+x],*dst);
+            if(!guest_maximized){
+                for(unsigned y=0;y<600;y++)for(unsigned x=0;x<800;x++){
+                    uint32_t *dst=canvas+(89+y)*WIDTH+112+x;
+                    *dst=guest_over(shown[y*800+x],*dst);
+                }
+            }else{
+                struct area body=guest_body_area();
+                /* Compute each horizontal sample once, not for every pixel. */
+                static unsigned xmap[WIDTH];
+                for(int x=0;x<body.w;x++)xmap[x]=(unsigned)x*800/(unsigned)body.w;
+                for(int y=0;y<body.h;y++){
+                    const uint32_t *row=shown+(y*600/body.h)*800;
+                    uint32_t *dst=canvas+(body.y+y)*WIDTH+body.x;
+                    for(int x=0;x<body.w;x++)dst[x]=guest_over(row[xmap[x]],dst[x]);
+                }
             }
             draw_guest_subsurfaces(5);
         } else if (current!=DESKTOP) {
@@ -3095,8 +3163,7 @@ static void open_file(const struct file *file) {
 }
 static bool guest_window_contains(void){
     if(!guest_visible)return false;
-    if(guest_server_decorated)return contains((struct area){111,40,802,650},mouse_x,mouse_y);
-    return contains((struct area){GUEST_X,GUEST_Y,GUEST_W,GUEST_H},mouse_x,mouse_y);
+    return contains(guest_server_decorated?guest_frame_area():guest_body_area(),mouse_x,mouse_y);
 }
 static bool guest_layer_mouse(unsigned buttons){
     unsigned x=(unsigned)mouse_x*800/WIDTH,y=(unsigned)mouse_y*600/HEIGHT;
@@ -3131,11 +3198,14 @@ void ui_mouse(int dx,int dy,unsigned buttons) {
         mouse_down=left;right_down=right;dirty=true;ui_draw();return;
     }
     if(guest_input){
-        bool inside=contains((struct area){GUEST_X,GUEST_Y,GUEST_W,GUEST_H},mouse_x,mouse_y);
-        if(guest_server_decorated&&!guest_window_grab&&left&&!mouse_down&&hovered(control((struct area){111,40,802,650},2)))wayland_guest_close();
+        struct area body=guest_body_area(),window=guest_frame_area();
+        bool inside=contains(body,mouse_x,mouse_y);
+        if(guest_server_decorated&&!guest_window_grab&&left&&!mouse_down&&hovered(control(window,2)))wayland_guest_close();
+        else if(guest_server_decorated&&!guest_window_grab&&left&&!mouse_down&&hovered(control(window,1)))wayland_guest_toggle_maximize();
+        else if(guest_server_decorated&&!guest_window_grab&&left&&!mouse_down&&hovered(control(window,0)))wayland_guest_minimize();
         else {
             if(inside&&buttons)guest_window_grab=true;
-            wayland_guest_pointer(mouse_x-GUEST_X,mouse_y-GUEST_Y,inside,buttons);
+            wayland_guest_pointer((mouse_x-body.x)*800/body.w,(mouse_y-body.y)*600/body.h,inside,buttons);
             if(!buttons)guest_window_grab=false;
         }
         mouse_down=left;right_down=right;dirty=true;ui_draw();return;

@@ -17,5 +17,11 @@ int main(void){
     int old=uiw_find(&r,UI_WINDOW_SLOTS,7);assert(uiw_remove(&r,UI_WINDOW_SLOTS,7));
     assert(uiw_present(&r,99,7)==old&&uiw_find(&r,UI_WINDOW_SLOTS,7)<0&&uiw_active(&r)==old);
     assert(uiw_remove(&r,99,7)&&uiw_active(&r)==uiw_find(&r,UI_WINDOW_SLOTS-1,7));
+    struct ui_window_registry q={0};unsigned client=0,surface=0;
+    assert(uiw_present(&q,1,1)>=0&&uiw_present(&q,2,2)>=0);
+    assert(uiw_minimize(&q,2,2)&&uiw_active(&q)==uiw_find(&q,1,1));
+    assert(uiw_cycle(&q,&client,&surface)&&client==2&&surface==2&&uiw_active(&q)==uiw_find(&q,2,2));
+    assert(uiw_minimize(&q,1,1)&&uiw_minimize(&q,2,2)&&uiw_active(&q)<0);
+    assert(uiw_cycle(&q,&client,&surface)&&client==2&&surface==2&&uiw_active(&q)>=0);
     puts("UI_NATIVE_WINDOW_REGISTRY_OK");return 0;
 }

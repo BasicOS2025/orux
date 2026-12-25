@@ -30,6 +30,7 @@ void orux_wl_grow_shm(struct orux_wl *w,const uint8_t *base,size_t size){
         if(o->id&&o->type==POOL&&o->pixels==base&&o->backing_capacity<size)o->backing_capacity=size;
     }
 }
+void orux_wl_window_actions(struct orux_wl *w,orux_wl_window_action action){w->window_action=action;}
 void orux_wl_external_focus(struct orux_wl *w,bool enabled){w->external_focus=enabled;}
 void orux_wl_set_frame_time(struct orux_wl *w,uint32_t monotonic_ms){w->frame_time_ms=monotonic_ms;}
 static bool event(orux_wl_emit emit,void *ctx,uint32_t id,unsigned op,const uint8_t *args,unsigned size) {
@@ -112,13 +113,16 @@ static unsigned placement(int value,unsigned max) {
    Mode takes effect only when the matching configure is acked and committed. */
 static bool configure_toplevel(struct orux_wl *w,struct orux_wl_object *xdg,
                                 struct orux_wl_object *top,orux_wl_emit emit,void *ctx){
-    uint8_t cfg[16]={0};put(cfg,800);put(cfg+4,600);
+    uint8_t cfg[20]={0};put(cfg,800);put(cfg+4,600);
     bool activated=orux_wl_toplevel_root(w,w->focused)==xdg->attached;
-    if(activated){put(cfg+8,4);put(cfg+12,4);} /* xdg_toplevel.activated */
+    unsigned states=0;
+    if(top->window_maximized){put(cfg+12+states,1);states+=4;}
+    if(activated){put(cfg+12+states,4);states+=4;}
+    put(cfg+8,states);
     bool decoration_changed=top->decoration_id&&top->decoration_requested!=top->decoration_sent;
     uint32_t serial=++w->serial;
     if(decoration_changed&&!value(emit,ctx,top->decoration_id,0,top->decoration_requested))return false;
-    if(!event(emit,ctx,top->id,0,cfg,activated?16:12)||!value(emit,ctx,xdg->id,0,serial))return false;
+    if(!event(emit,ctx,top->id,0,cfg,12+states)||!value(emit,ctx,xdg->id,0,serial))return false;
     if(decoration_changed){top->decoration_sent=top->decoration_requested;top->decoration_serial=serial;}
     return true;
 }
@@ -284,6 +288,28 @@ uint32_t orux_wl_toplevel_root(struct orux_wl *w,uint32_t surface){
         return 0;
     }
     return 0;
+}
+static struct orux_wl_object *toplevel_for_surface(struct orux_wl *w,uint32_t surface,
+                                                 struct orux_wl_object **xdg){
+    struct orux_wl_object *s=find(w,surface);
+    *xdg=s&&s->type==SURFACE?find(w,s->parent):NULL;
+    struct orux_wl_object *top=*xdg&&(*xdg)->type==XDG_SURFACE?find(w,(*xdg)->parent):NULL;
+    return top&&top->type==TOPLEVEL?top:NULL;
+}
+unsigned orux_wl_toplevel_state(struct orux_wl *w,uint32_t surface){
+    struct orux_wl_object *xdg,*top=toplevel_for_surface(w,surface,&xdg);
+    return top?((top->window_maximized?ORUX_WL_MAXIMIZED:0)|(top->window_minimized?ORUX_WL_MINIMIZED:0)):0;
+}
+bool orux_wl_toplevel_change(struct orux_wl *w,uint32_t surface,unsigned action,orux_wl_emit emit,void *ctx){
+    struct orux_wl_object *xdg,*top=toplevel_for_surface(w,surface,&xdg);
+    if(!top)return false;
+    if(action==ORUX_WL_MINIMIZE||action==ORUX_WL_RESTORE){top->window_minimized=action==ORUX_WL_MINIMIZE;return true;}
+    if(action!=ORUX_WL_MAXIMIZE&&action!=ORUX_WL_UNMAXIMIZE)return false;
+    bool value=action==ORUX_WL_MAXIMIZE;
+    if(value==top->window_maximized)return true;
+    top->window_maximized=value;
+    struct orux_wl_object *s=find(w,surface);
+    return !s||!s->configured||configure_toplevel(w,xdg,top,emit,ctx);
 }
 bool orux_wl_toplevel_close(struct orux_wl *w,uint32_t surface,orux_wl_emit emit,void *ctx){
     struct orux_wl_object *s=find(w,surface),*role=s&&s->parent?find(w,s->parent):NULL;
@@ -758,7 +784,17 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
             return true;
         }
         if((op==7||op==8)&&argc==8) return true;
-        if((op==9||op==10||op==12||op==13)&&!argc) return true;
+        if((op==9||op==10||op==13)&&!argc){
+            struct orux_wl_object *xdg=find(w,o->parent);
+            if(!xdg||xdg->type!=XDG_SURFACE)return false;
+            unsigned action=op==9?ORUX_WL_MAXIMIZE:op==10?ORUX_WL_UNMAXIMIZE:ORUX_WL_MINIMIZE;
+            if(w->window_action)return w->window_action(ctx,xdg->attached,action);
+            return true; /* compositor can decline a request */
+        }
+        /* Fullscreen is not implemented; accept valid requests but do not
+           advertise fullscreen state or pretend to alter geometry. */
+        if(op==11&&argc==4)return !id||(find(w,id)&&find(w,id)->type==OUTPUT);
+        if(op==12&&!argc)return true;
     }
     return false;
 }

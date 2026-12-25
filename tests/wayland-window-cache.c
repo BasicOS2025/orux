@@ -12,9 +12,12 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
-struct client {int sock,mem;uint32_t *pixels;unsigned cb;bool activated;};
+struct client {int sock,mem;uint32_t *pixels;unsigned cb;bool activated,maximized;};
 #ifndef REQUIRE_ACTIVATION
 #define REQUIRE_ACTIVATION 0
+#endif
+#ifndef REQUIRE_ACTIONS
+#define REQUIRE_ACTIONS 0
 #endif
 static void check_activation(bool actual,bool expected,const char *stage){
     if(REQUIRE_ACTIVATION&&actual!=expected){fprintf(stderr,"Wrong xdg activation at %s: %d expected %d\n",stage,actual,expected);exit(6);}
@@ -54,8 +57,8 @@ static uint32_t serial(struct client *c,uint32_t target){
         if(h[0]==11&&op==0&&bytes>=20){
             unsigned count=data[2];
             if(count>bytes-20||count%4)exit(7);
-            c->activated=false;
-            for(unsigned k=0;k<count/4;k++)if(data[3+k]==4)c->activated=true;
+            c->activated=c->maximized=false;
+            for(unsigned k=0;k<count/4;k++){if(data[3+k]==4)c->activated=true;if(data[3+k]==1)c->maximized=true;}
         }
         if(h[0]==target&&op==0&&bytes==12)return data[0];
         if(h[0]==10&&op==0&&bytes==12)request(c,10,4,data,1,-1);
@@ -114,6 +117,24 @@ int main(void){
     paint(&a,0xff00ff00);
     check_activation(a.activated,false,"background repaint");
     puts("NATIVE_WINDOW_A_REPAINT");sleep(6);
+#if REQUIRE_ACTIONS
+    request(&b,11,9,NULL,0,-1);roundtrip(&b);
+    if(!b.maximized)exit(10);
+    puts("NATIVE_WINDOW_B_MAXIMIZED");sleep(6);
+    request(&b,11,10,NULL,0,-1);roundtrip(&b);
+    if(b.maximized)exit(11);
+    puts("NATIVE_WINDOW_B_NORMAL");sleep(6);
+    request(&b,11,13,NULL,0,-1);roundtrip(&b);roundtrip(&a);
+    check_activation(a.activated,true,"minimized B restore A");
+    check_activation(b.activated,false,"minimized B");
+    puts("NATIVE_WINDOW_B_MINIMIZED");sleep(8);
+    /* Host test sends the actual compositor Alt+Tab shortcut. */
+    roundtrip(&a);roundtrip(&b);
+    check_activation(b.activated,true,"Alt+Tab restored B");
+    check_activation(a.activated,false,"Alt+Tab background A");
+    puts("NATIVE_XDG_ACTIONS_OK");
+    puts("NATIVE_WINDOW_B_RESTORED");sleep(6);
+#endif
     close_window(&b);roundtrip(&a);
     check_activation(a.activated,true,"restore A");
     if(REQUIRE_ACTIVATION)puts("NATIVE_XDG_ACTIVATION_STATE_OK");

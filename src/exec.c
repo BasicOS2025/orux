@@ -620,7 +620,52 @@ static void wayland_guest_sync_toplevel(void){
     active_toplevel_socket=client;active_toplevel_surface=surface;
     if(client||had_focus)wayland_guest_focus(client,surface);
 }
+static bool elf_wayland_window_action(void *context,uint32_t surface,unsigned action){
+    struct elf_socket *sock=context;
+    if(!sock||!sock->wayland)return false;
+    unsigned client=(unsigned)(sock-elf_sockets)+1;
+    struct orux_wl *w=&wayland_connections[sock->wayland-1].state;
+    if(action==ORUX_WL_MINIMIZE)(void)ui_guest_wayland_minimize(client,surface);
+    else if(action==ORUX_WL_RESTORE)(void)ui_guest_wayland_activate(client,surface);
+    else if(action==ORUX_WL_MAXIMIZE||action==ORUX_WL_UNMAXIMIZE)
+        (void)ui_guest_wayland_maximize(client,surface,action==ORUX_WL_MAXIMIZE);
+    else return false;
+    if(!orux_wl_toplevel_change(w,surface,action,elf_wayland_emit,sock))return false;
+    wayland_guest_sync_toplevel();return true;
+}
+void wayland_guest_minimize(void){
+    if(wayland_guest_window_active())
+        (void)elf_wayland_window_action(&elf_sockets[active_toplevel_socket-1],active_toplevel_surface,ORUX_WL_MINIMIZE);
+}
+void wayland_guest_toggle_maximize(void){
+    if(!wayland_guest_window_active())return;
+    struct elf_socket *sock=&elf_sockets[active_toplevel_socket-1];
+    unsigned state=orux_wl_toplevel_state(&wayland_connections[sock->wayland-1].state,active_toplevel_surface);
+    (void)elf_wayland_window_action(sock,active_toplevel_surface,state&ORUX_WL_MAXIMIZED?ORUX_WL_UNMAXIMIZE:ORUX_WL_MAXIMIZE);
+}
+static bool switch_alt_down,switch_tab_down,switch_alt_consumed;
 bool wayland_guest_scan(uint8_t scan,bool extended){
+    unsigned raw=scan&127u;bool down=(scan&128u)==0;
+    if(!extended&&raw==0x38){
+        if(down){if(!switch_alt_down)switch_alt_consumed=false;switch_alt_down=true;}
+        else {switch_alt_down=false;if(switch_alt_consumed){switch_alt_consumed=false;return true;}}
+    }
+    if(!extended&&raw==0x0f){
+        if(!down&&switch_tab_down){switch_tab_down=false;return true;}
+        if(down&&switch_alt_down){
+            if(switch_tab_down)return true;
+            unsigned client=0,surface=0;
+            if(ui_guest_wayland_cycle(&client,&surface)&&client&&client<=ELF_FD_SLOTS&&elf_sockets[client-1].wayland){
+                if(wayland_guest_active()){
+                    struct elf_socket *old=&elf_sockets[active_wayland_socket-1];
+                    (void)orux_wl_key(&wayland_connections[old->wayland-1].state,56,false,wayland_time(),elf_wayland_emit,old);
+                }
+                switch_tab_down=switch_alt_consumed=true;
+                (void)elf_wayland_window_action(&elf_sockets[client-1],surface,ORUX_WL_RESTORE);
+                return true;
+            }
+        }
+    }
     if(!wayland_guest_active())return false;
     unsigned key=scan&127u;
     if(extended){switch(key){case 0x1c:key=96;break;case 0x1d:key=97;break;case 0x35:key=98;break;case 0x38:key=100;break;
@@ -685,8 +730,10 @@ static void elf_wayland_frame(void *context,const uint8_t *pixels,unsigned width
         unsigned id=(unsigned)(sock-elf_sockets)+1;
         struct orux_wl *w=&wayland_connections[sock->wayland-1].state;
         if(!pixels){ui_guest_wayland_drop_window(id,w->frame_surface);wayland_guest_sync_toplevel();return;}
+        unsigned state=orux_wl_toplevel_state(w,w->frame_surface);
         if(!ui_guest_wayland_frame(pixels,width,height,stride,opaque,id,w->frame_surface,
                                   w->frame_decoration==ORUX_WL_SSD,
+                                  (state&ORUX_WL_MAXIMIZED)!=0,(state&ORUX_WL_MINIMIZED)!=0,
                                   w->frame_title[0]?w->frame_title:sock->client_title))return;
         wayland_guest_sync_toplevel();
     }
@@ -4500,6 +4547,7 @@ static int elf_unix_socket(struct vm *vm,uint64_t *r) {
                 wayland_connections[index].trace_count=0;
                 orux_wl_init(&wayland_connections[index].state);
                 orux_wl_external_focus(&wayland_connections[index].state,true);
+                orux_wl_window_actions(&wayland_connections[index].state,elf_wayland_window_action);
                 orux_wl_seat_enable(&wayland_connections[index].state,wayland_keymap_size,elf_wayland_keymap_fd);
                 elf_sockets[id]=(struct elf_socket){.references=1,.peer=handle,.flags=2};
                 s->peer=id+1;s->wayland=index+1;
@@ -14918,7 +14966,8 @@ static void execute_source(const struct executable *source) {
     elf_tmp_root_transition();
     ui_guest_reset();
     scratch_alias_reset();
-    active_wayland_socket=active_toplevel_socket=active_toplevel_surface=active_layer_pointer_socket=0;wayland_prepare_keymap();
+    active_wayland_socket=active_toplevel_socket=active_toplevel_surface=active_layer_pointer_socket=0;
+    switch_alt_down=switch_tab_down=switch_alt_consumed=false;wayland_prepare_keymap();
     next_namespace_id=1;pidns_count=0;
     for(unsigned i=0;i<RENDER_SLOTS;i++){nested_cow_clear(i);elf_share_unmap(i);}
     running_elf=source; scheduled_exec_slot=NULL;exec_pending=false; high_remaining=high_capacity; next_guest_tid=1024; memset(render_slots,0,sizeof(render_slots));memset(retired_arena,0,sizeof(retired_arena));

@@ -6,7 +6,7 @@
 /* Fixed, independent frame slots. MRU order changes only on first map or
    explicit activation, never on a background buffer commit. */
 enum { UI_WINDOW_SLOTS=8 };
-struct ui_window_key { unsigned client,surface; };
+struct ui_window_key { unsigned client,surface; bool minimized; };
 struct ui_window_registry {
     struct ui_window_key keys[UI_WINDOW_SLOTS];
     unsigned order[UI_WINDOW_SLOTS],count;
@@ -18,7 +18,8 @@ static inline int uiw_find(const struct ui_window_registry *r,unsigned client,un
     return -1;
 }
 static inline int uiw_active(const struct ui_window_registry *r){
-    return r->count?(int)r->order[r->count-1]:-1;
+    for(unsigned n=r->count;n>0;n--)if(!r->keys[r->order[n-1]].minimized)return (int)r->order[n-1];
+    return -1;
 }
 static inline bool uiw_activate(struct ui_window_registry *r,unsigned client,unsigned surface){
     int slot=uiw_find(r,client,surface);
@@ -28,6 +29,7 @@ static inline bool uiw_activate(struct ui_window_registry *r,unsigned client,uns
     if(pos==r->count)return false;
     for(unsigned i=pos;i+1<r->count;i++)r->order[i]=r->order[i+1];
     r->order[r->count-1]=(unsigned)slot;
+    r->keys[slot].minimized=false;
     return true;
 }
 static inline int uiw_present(struct ui_window_registry *r,unsigned client,unsigned surface){
@@ -35,11 +37,26 @@ static inline int uiw_present(struct ui_window_registry *r,unsigned client,unsig
     if(slot>=0)return slot;
     if(!client||!surface||r->count==UI_WINDOW_SLOTS)return -1;
     for(unsigned i=0;i<UI_WINDOW_SLOTS;i++)if(!r->keys[i].client){
-        r->keys[i]=(struct ui_window_key){client,surface};
+        r->keys[i]=(struct ui_window_key){client,surface,false};
         r->order[r->count++]=i;
         return (int)i;
     }
     return -1;
+}
+static inline bool uiw_minimize(struct ui_window_registry *r,unsigned client,unsigned surface){
+    int slot=uiw_find(r,client,surface);
+    if(slot<0)return false;
+    r->keys[slot].minimized=true;return true;
+}
+static inline bool uiw_cycle(struct ui_window_registry *r,unsigned *client,unsigned *surface){
+    int current=uiw_active(r);
+    for(unsigned n=r->count;n>0;n--){
+        unsigned slot=r->order[n-1];
+        if((int)slot==current)continue;
+        *client=r->keys[slot].client;*surface=r->keys[slot].surface;
+        return uiw_activate(r,*client,*surface);
+    }
+    return false;
 }
 static inline bool uiw_remove(struct ui_window_registry *r,unsigned client,unsigned surface){
     int slot=uiw_find(r,client,surface);if(slot<0)return false;
@@ -48,7 +65,7 @@ static inline bool uiw_remove(struct ui_window_registry *r,unsigned client,unsig
     if(pos==r->count)return false;
     for(unsigned i=pos;i+1<r->count;i++)r->order[i]=r->order[i+1];
     r->order[--r->count]=0;
-    r->keys[slot]=(struct ui_window_key){0,0};
+    r->keys[slot]=(struct ui_window_key){0,0,false};
     return true;
 }
 static inline void uiw_drop_client(struct ui_window_registry *r,unsigned client){
