@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "wayland.h"
-enum { DISPLAY=1,REGISTRY,COMPOSITOR,SURFACE,REGION,SHM,POOL,BUFFER,CALLBACK,XDG_BASE,XDG_SURFACE,TOPLEVEL,OUTPUT,LAYER_SHELL,LAYER_SURFACE,SEAT,POINTER,KEYBOARD,XDG_POSITIONER,XDG_POPUP,SUBCOMPOSITOR,SUBSURFACE,DECORATION_MANAGER,DECORATION };
+enum { DISPLAY=1,REGISTRY,COMPOSITOR,SURFACE,REGION,SHM,POOL,BUFFER,CALLBACK,XDG_BASE,XDG_SURFACE,TOPLEVEL,OUTPUT,LAYER_SHELL,LAYER_SURFACE,SEAT,POINTER,KEYBOARD,XDG_POSITIONER,XDG_POPUP,SUBCOMPOSITOR,SUBSURFACE,DECORATION_MANAGER,DECORATION,DATA_MANAGER,DATA_SOURCE,DATA_DEVICE,DATA_OFFER };
 static void bytes(uint8_t *d,const uint8_t *s,size_t n) {while(n--) *d++=*s++;}
 static void clear(void *p,size_t n) {uint8_t *d=p;while(n--) *d++=0;}
 static uint32_t u32(const uint8_t *p) {return (uint32_t)p[0]|(uint32_t)p[1]<<8|(uint32_t)p[2]<<16|(uint32_t)p[3]<<24;}
@@ -16,6 +16,15 @@ static struct orux_wl_object *create(struct orux_wl *w,uint32_t id,unsigned type
         clear(&w->objects[i],sizeof(w->objects[i])); w->objects[i].id=id; w->objects[i].type=(uint8_t)type; w->objects[i].version=1; w->objects[i].scale=1; return &w->objects[i];
     }
     return 0;
+}
+static struct orux_wl_object *create_server(struct orux_wl *w,unsigned type){
+    if(w->next_server_id<0xff000000u)w->next_server_id=0xff000000u;
+    if(w->next_server_id==0xffffffffu)return NULL;
+    for(unsigned i=1;i<ORUX_WL_OBJECTS;i++)if(!w->objects[i].id){
+        struct orux_wl_object *o=&w->objects[i];clear(o,sizeof(*o));
+        o->id=w->next_server_id++;o->type=(uint8_t)type;o->version=1;return o;
+    }
+    return NULL;
 }
 void orux_wl_init(struct orux_wl *w) {
     clear(w,sizeof(*w)); w->objects[0].id=1; w->objects[0].type=DISPLAY;
@@ -43,7 +52,7 @@ static bool value(orux_wl_emit emit,void *ctx,uint32_t id,unsigned op,uint32_t v
     uint8_t p[4]; put(p,v); return event(emit,ctx,id,op,p,4);
 }
 static bool destroy(struct orux_wl_object *obj,orux_wl_emit emit,void *ctx) {
-    uint32_t id=obj->id; clear(obj,sizeof(*obj)); return value(emit,ctx,1,1,id);
+    uint32_t id=obj->id; clear(obj,sizeof(*obj)); return id>=0xff000000u||value(emit,ctx,1,1,id);
 }
 /* wl_callback.done for frame requests carries milliseconds, not a
    protocol serial. Callback objects form an ordered, bounded list on
@@ -90,10 +99,91 @@ static bool frame_request(struct orux_wl *w,struct orux_wl_object *surface,uint3
     *tail=id;
     return true;
 }
+/* Clipboard-only Wayland data-device v1. Data stays inside the guest:
+   no host clipboard, no invented MIME types, no direct file reads. */
+static bool wl_string(const uint8_t *a,unsigned argc,bool nullable,const char **out){
+    if(argc<4)return false;
+    unsigned sl=u32(a);
+    if(!sl){*out=NULL;return nullable&&argc==4;}
+    if(sl>argc-4||argc!=4+((sl+3)&~3u)||a[4+sl-1])return false;
+    for(unsigned i=0;i+1<sl;i++)if(!a[4+i])return false;
+    *out=(const char *)a+4;return true;
+}
+static bool string_event(orux_wl_emit emit,void *ctx,uint32_t id,unsigned op,const char *str){
+    uint8_t a[ORUX_WL_MIME_BYTES+4]={0};unsigned n=(unsigned)len(str)+1,pad=(n+3)&~3u;
+    if(n>ORUX_WL_MIME_BYTES)return false;
+    put(a,n);bytes(a+4,(const uint8_t *)str,n);return event(emit,ctx,id,op,a,4+pad);
+}
+void orux_wl_clipboard_enable(struct orux_wl *w,orux_wl_clip_set set,orux_wl_clip_receive receive,
+                              orux_wl_clip_sync sync,orux_wl_pipe_hold hold,orux_wl_pipe_release release){
+    w->clip_set=set;w->clip_receive=receive;w->clip_sync=sync;w->pipe_hold=hold;w->pipe_release=release;
+}
+static struct orux_wl_clip_source *clip_source(struct orux_wl *w,uint32_t id){
+    if(!id)return NULL;
+    for(unsigned i=0;i<ORUX_WL_CLIP_SOURCES;i++)if(w->clip_sources[i].id==id)return &w->clip_sources[i];
+    return NULL;
+}
+const struct orux_wl_clip_source *orux_wl_clipboard_source(const struct orux_wl *w,uint32_t id){
+    if(!id)return NULL;
+    for(unsigned i=0;i<ORUX_WL_CLIP_SOURCES;i++)if(w->clip_sources[i].id==id)return &w->clip_sources[i];
+    return NULL;
+}
+bool orux_wl_clipboard_has_mime(const struct orux_wl_clip_source *s,const char *mime){
+    if(!s||!mime)return false;
+    size_t n=len(mime);if(n>=ORUX_WL_MIME_BYTES)return false;
+    for(unsigned i=0;i<s->count;i++){
+        if(len(s->mime[i])!=n)continue;
+        unsigned j=0;while(j<n&&s->mime[i][j]==mime[j])j++;
+        if(j==n)return true;
+    }
+    return false;
+}
+bool orux_wl_clipboard_selection(struct orux_wl *w,uint64_t token,const struct orux_wl_clip_source *source,
+                                orux_wl_emit emit,void *ctx){
+    if(!w->clip_set)return true;
+    if(!w->focused||!source||!source->count)token=0;
+    for(unsigned i=0;i<ORUX_WL_OBJECTS;i++){
+        struct orux_wl_object *device=&w->objects[i];
+        if(!device->id||device->type!=DATA_DEVICE||(device->clip_sent&&device->clip_token==token))continue;
+        uint32_t offer_id=0;
+        if(token){
+            struct orux_wl_object *offer=create_server(w,DATA_OFFER);
+            if(!offer)return false;
+            offer->clip_token=token;offer_id=offer->id;
+            if(!value(emit,ctx,device->id,0,offer_id))return false;
+            for(unsigned j=0;j<source->count;j++)if(!string_event(emit,ctx,offer_id,0,source->mime[j]))return false;
+        }
+        if(!value(emit,ctx,device->id,5,offer_id))return false;
+        device->clip_sent=true;device->clip_token=token;
+    }
+    return true;
+}
+bool orux_wl_clipboard_send(struct orux_wl *w,uint32_t id,const char *mime,orux_wl_emit emit,void *ctx){
+    return orux_wl_clipboard_has_mime(orux_wl_clipboard_source(w,id),mime)&&string_event(emit,ctx,id,1,mime);
+}
+bool orux_wl_clipboard_cancel(struct orux_wl *w,uint32_t id,orux_wl_emit emit,void *ctx){
+    return !orux_wl_clipboard_source(w,id)||event(emit,ctx,id,2,0,0);
+}
+static void input_serial(struct orux_wl *w,uint32_t serial){
+    w->input_serials[w->input_serial_next++%8]=serial;
+}
+bool orux_wl_clipboard_serial(const struct orux_wl *w,uint32_t serial){
+    if(!serial||!w->focused)return false;
+    for(unsigned i=0;i<8;i++)if(w->input_serials[i]==serial)return true;
+    return false;
+}
+static void pop_fd(struct orux_wl *w,void *ctx){
+    if(!w->fd_count)return;
+    if(w->fds[0].pipe&&w->pipe_release)w->pipe_release(ctx,w->fds[0].pipe);
+    for(unsigned i=1;i<w->fd_count;i++)w->fds[i-1]=w->fds[i];
+    --w->fd_count;w->fds[w->fd_count]=(struct orux_wl_fd){0};
+}
+void orux_wl_release_pending_fds(struct orux_wl *w,void *ctx){while(w->fd_count)pop_fd(w,ctx);}
+
 /* Core Wayland XML and wlr-layer-shell-unstable-v1.xml, versioned to implemented requests. */
-static const char *const globals[]={"wl_compositor","wl_shm","xdg_wm_base","wl_output","zwlr_layer_shell_v1","wl_seat","wl_subcompositor","zxdg_decoration_manager_v1"};
-static const unsigned types[]={COMPOSITOR,SHM,XDG_BASE,OUTPUT,LAYER_SHELL,SEAT,SUBCOMPOSITOR,DECORATION_MANAGER};
-static const unsigned versions[]={4,1,1,2,4,4,1,1};
+static const char *const globals[]={"wl_compositor","wl_shm","xdg_wm_base","wl_output","zwlr_layer_shell_v1","wl_seat","wl_subcompositor","zxdg_decoration_manager_v1","wl_data_device_manager"};
+static const unsigned types[]={COMPOSITOR,SHM,XDG_BASE,OUTPUT,LAYER_SHELL,SEAT,SUBCOMPOSITOR,DECORATION_MANAGER,DATA_MANAGER};
+static const unsigned versions[]={4,1,1,2,4,4,1,1,1};
 static bool output_info(struct orux_wl_object *o,orux_wl_emit emit,void *ctx) {
     uint8_t g[48]={0},mode[16]={0};
     put(g+8,280);put(g+12,210);put(g+20,8);bytes(g+24,(const uint8_t *)"BasicOS",8);
@@ -204,6 +294,7 @@ static void popup_hide(struct orux_wl *w,struct orux_wl_object *popup,orux_wl_fr
 static bool registry(struct orux_wl *w,orux_wl_emit emit,void *ctx,uint32_t id) {
     for(unsigned i=0;i<sizeof(types)/sizeof(*types);i++) {
         if(types[i]==SEAT&&!w->keymap_fd)continue;
+        if(types[i]==DATA_MANAGER&&!w->clip_set)continue;
         uint8_t p[48]={0}; size_t n=len(globals[i])+1; unsigned padded=(unsigned)(n+3)&~3u;
         put(p,i+1); put(p+4,(uint32_t)n); bytes(p+8,(const uint8_t *)globals[i],n); put(p+8+padded,versions[i]);
         if(!event(emit,ctx,id,0,p,12+padded)) return false;
@@ -223,7 +314,7 @@ static bool keyboard_mods(struct orux_wl *w,struct orux_wl_object *k,orux_wl_emi
 }
 static bool keyboard_enter(struct orux_wl *w,struct orux_wl_object *k,orux_wl_emit emit,void *ctx){
     if(!w->focused)return true;
-    uint8_t p[112]={0};unsigned n=0;put(p,++w->serial);put(p+4,w->focused);
+    uint8_t p[112]={0};unsigned n=0;put(p,++w->serial);input_serial(w,w->serial);put(p+4,w->focused);
     for(unsigned i=1;i<256&&n<24;i++)if(w->keys[i]){put(p+12+n*4,i);++n;}
     put(p+8,n*4);
     return event(emit,ctx,k->id,1,p,12+n*4)&&keyboard_mods(w,k,emit,ctx);
@@ -234,6 +325,7 @@ bool orux_wl_focus(struct orux_wl *w,uint32_t surface,orux_wl_emit emit,void *ct
     if(!previous||previous->type!=SURFACE)w->focused=0;
     if(w->focused==surface)return true;
     uint32_t old=w->focused,old_root=orux_wl_toplevel_root(w,old);
+    clear(w->input_serials,sizeof(w->input_serials));
     w->focused=surface;
     uint32_t new_root=orux_wl_toplevel_root(w,surface);
     if(old)for(unsigned i=0;i<ORUX_WL_OBJECTS;i++)if(w->objects[i].id&&w->objects[i].type==KEYBOARD){
@@ -263,7 +355,7 @@ bool orux_wl_key(struct orux_wl *w,unsigned key,bool down,uint32_t time,orux_wl_
     if(down&&key==58)w->locked_mods^=2u;
     if(down&&key==69)w->locked_mods^=16u;
     for(unsigned i=0;i<ORUX_WL_OBJECTS;i++)if(w->objects[i].id&&w->objects[i].type==KEYBOARD){
-        uint8_t p[16];put(p,++w->serial);put(p+4,time);put(p+8,key);put(p+12,down?1u:0u);
+        uint8_t p[16];put(p,++w->serial);input_serial(w,w->serial);put(p+4,time);put(p+8,key);put(p+12,down?1u:0u);
         if(!event(emit,ctx,w->objects[i].id,3,p,16))return false;
         if((prior!=modifiers(w)||locked!=w->locked_mods)&&!keyboard_mods(w,&w->objects[i],emit,ctx))return false;
     }
@@ -419,7 +511,7 @@ bool orux_wl_pointer_surface(struct orux_wl *w,uint32_t surface,int x,int y,bool
         if(desired&&w->pointer_focus!=desired){put(p,++w->serial);put(p+4,desired);put(p+8,(uint32_t)(x*256));put(p+12,(uint32_t)(y*256));if(!event(emit,ctx,id,0,p,16))return false;}
         if(desired){put(p,time);put(p+4,(uint32_t)(x*256));put(p+8,(uint32_t)(y*256));if(!event(emit,ctx,id,2,p,12))return false;
             for(unsigned b=0;b<3;b++)if((buttons^w->buttons)&(1u<<b)){
-                put(p,++w->serial);put(p+4,time);put(p+8,272+b);put(p+12,(buttons&(1u<<b))?1u:0u);
+                put(p,++w->serial);input_serial(w,w->serial);put(p+4,time);put(p+8,272+b);put(p+12,(buttons&(1u<<b))?1u:0u);
                 if(!event(emit,ctx,id,3,p,16))return false;
             }
         }
@@ -448,6 +540,7 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
         struct orux_wl_object *bound_object=create(w,object_id,types[g-1]);
         if(!bound_object) return false;
         bound_object->version=(uint8_t)version;
+        if(bound_object->type==DATA_MANAGER&&!w->clip_set)return false;
         if(bound_object->type==OUTPUT)return output_info(bound_object,emit,ctx);
         if(bound_object->type==SEAT){
             if(!w->keymap_fd||!value(emit,ctx,object_id,0,3))return false;
@@ -455,6 +548,52 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
             return version<2||event(emit,ctx,object_id,1,name,12);
         }
         return g!=2||(value(emit,ctx,object_id,0,0)&&value(emit,ctx,object_id,0,1));
+    } else if(o->type==DATA_MANAGER){
+        if(op==0&&argc==4){
+            unsigned i=0;while(i<ORUX_WL_CLIP_SOURCES&&w->clip_sources[i].id)i++;
+            if(i==ORUX_WL_CLIP_SOURCES||!create(w,id,DATA_SOURCE))return false;
+            clear(&w->clip_sources[i],sizeof(w->clip_sources[i]));w->clip_sources[i].id=id;return true;
+        }
+        if(op==1&&argc==8){
+            struct orux_wl_object *seat=find(w,u32(a+4));
+            struct orux_wl_object *device=seat&&seat->type==SEAT?create(w,id,DATA_DEVICE):NULL;
+            if(!device)return false;
+            device->parent=seat->id;if(w->clip_sync)w->clip_sync(ctx);return true;
+        }
+    } else if(o->type==DATA_SOURCE){
+        struct orux_wl_clip_source *src=clip_source(w,o->id);
+        if(!src)return false;
+        if(op==0){
+            const char *mime;if(!wl_string(a,argc,false,&mime))return false;
+            unsigned n=(unsigned)len(mime);
+            if(n&&n<ORUX_WL_MIME_BYTES&&src->count<ORUX_WL_CLIP_MIMES&&!orux_wl_clipboard_has_mime(src,mime))
+                bytes((uint8_t *)src->mime[src->count++],(const uint8_t *)mime,n+1);
+            return true;
+        }
+        if(op==1&&!argc){
+            if(w->clip_set&&!w->clip_set(ctx,o->id,0,true))return false;
+            clear(src,sizeof(*src));return destroy(o,emit,ctx);
+        }
+    } else if(o->type==DATA_DEVICE){
+        if(op==0&&argc==16){
+            struct orux_wl_object *src=find(w,id),*origin=find(w,u32(a+4)),*icon=find(w,u32(a+8));
+            if((id&&(!src||src->type!=DATA_SOURCE))||!origin||origin->type!=SURFACE||
+               (u32(a+8)&&(!icon||icon->type!=SURFACE)))return false;
+            /* Drag and drop is declined; selection transfer remains real. */
+            return !id||orux_wl_clipboard_cancel(w,id,emit,ctx);
+        }
+        if(op==1&&argc==8){
+            if(id&&!clip_source(w,id))return false;
+            return !w->clip_set||w->clip_set(ctx,id,u32(a+4),false);
+        }
+    } else if(o->type==DATA_OFFER){
+        if(op==0&&argc>=8){const char *mime;return wl_string(a+4,argc-4,true,&mime);}
+        if(op==1){
+            const char *mime;if(!wl_string(a,argc,false,&mime)||!w->fd_count||!w->fds[0].pipe)return false;
+            bool ok=!w->clip_receive||w->clip_receive(ctx,o->clip_token,mime,w->fds[0].pipe);
+            pop_fd(w,ctx);return ok;
+        }
+        if(op==2&&!argc)return destroy(o,emit,ctx);
     } else if(o->type==SEAT&&argc==4&&op<=1){
         struct orux_wl_object *device=create(w,id,op==0?POINTER:KEYBOARD);
         if(!device)return false;
@@ -522,8 +661,7 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
         if(!w->fd_count||!w->fds[0].pixels||!size||size>w->fds[0].size) return false;
         struct orux_wl_object *pool=create(w,id,POOL); if(!pool) return false;
         pool->pixels=w->fds[0].pixels;pool->capacity=size;pool->backing_capacity=w->fds[0].size;
-        for(unsigned i=1;i<w->fd_count;i++)w->fds[i-1]=w->fds[i];
-        --w->fd_count;w->fds[w->fd_count]=(struct orux_wl_fd){0};return true;
+        pop_fd(w,ctx);return true;
     } else if(o->type==POOL) {
         if(op==1&&!argc) return destroy(o,emit,ctx);
         if(op==0&&argc==24) {
@@ -803,7 +941,14 @@ bool orux_wl_feed_fds(struct orux_wl *w,const uint8_t *data,size_t size,
     /* Stream ancillary descriptors are ordered independently of message byte
        boundaries; a single sendmsg may supply several future pool requests. */
     if(w->failed||size>ORUX_WL_WIRE-w->length||count>ORUX_WL_FDS-w->fd_count||(count&&!fds)) return false;
-    for(unsigned i=0;i<count;i++)if(!fds[i].pixels||!fds[i].size)return false;
+    for(unsigned i=0;i<count;i++)if(fds[i].pipe?(!w->pipe_hold||!w->pipe_release):(!fds[i].pixels||!fds[i].size))return false;
+    unsigned acquired=0;
+    for(;acquired<count;acquired++){
+        if(fds[acquired].pipe&&!w->pipe_hold(ctx,fds[acquired].pipe)){
+            for(unsigned j=0;j<acquired;j++)if(fds[j].pipe)w->pipe_release(ctx,fds[j].pipe);
+            return false;
+        }
+    }
     for(unsigned i=0;i<count;i++)w->fds[w->fd_count++]=fds[i];
     bytes(w->pending+w->length,data,size);w->length+=(unsigned)size;
     while(w->length>=8) {
@@ -823,6 +968,6 @@ bool orux_wl_feed_fds(struct orux_wl *w,const uint8_t *data,size_t size,
 
 bool orux_wl_feed(struct orux_wl *w,const uint8_t *data,size_t size,
                   const uint8_t *fd,size_t fd_size,orux_wl_emit emit,orux_wl_frame frame,void *ctx) {
-    struct orux_wl_fd one={fd,fd_size};
+    struct orux_wl_fd one={.pixels=fd,.size=fd_size};
     return orux_wl_feed_fds(w,data,size,fd?&one:0,fd?1:0,emit,frame,ctx);
 }

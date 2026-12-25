@@ -10,6 +10,13 @@ enum { ORUX_WL_CSD=1, ORUX_WL_SSD=2 };
 enum { ORUX_WL_MAXIMIZED=1, ORUX_WL_MINIMIZED=2 };
 enum { ORUX_WL_MAXIMIZE, ORUX_WL_UNMAXIMIZE, ORUX_WL_MINIMIZE, ORUX_WL_RESTORE };
 typedef bool (*orux_wl_window_action)(void *,uint32_t,unsigned);
+enum { ORUX_WL_CLIP_SOURCES=8, ORUX_WL_CLIP_MIMES=16, ORUX_WL_MIME_BYTES=96 };
+struct orux_wl_clip_source { uint32_t id;unsigned count;char mime[ORUX_WL_CLIP_MIMES][ORUX_WL_MIME_BYTES]; };
+typedef bool (*orux_wl_clip_set)(void *,uint32_t,uint32_t,bool);
+typedef bool (*orux_wl_clip_receive)(void *,uint64_t,const char *,unsigned);
+typedef void (*orux_wl_clip_sync)(void *);
+typedef bool (*orux_wl_pipe_hold)(void *,unsigned);
+typedef void (*orux_wl_pipe_release)(void *,unsigned);
 typedef bool (*orux_wl_emit_fd)(void *);
 struct orux_wl_position { int32_t ax,ay,aw,ah,ox,oy; uint32_t anchor,gravity,constraint; };
 struct orux_wl_object {
@@ -29,9 +36,10 @@ struct orux_wl_object {
     uint8_t type, configured, version, entered, keyboard_interactivity,cursor_surface;
     const uint8_t *pixels;
     size_t capacity,backing_capacity;
+    uint64_t clip_token;bool clip_sent;
     char title[96];
 };
-struct orux_wl_fd { const uint8_t *pixels; size_t size; };
+struct orux_wl_fd { const uint8_t *pixels; size_t size;unsigned pipe; };
 struct orux_wl {
     struct orux_wl_object objects[ORUX_WL_OBJECTS];
     uint8_t pending[ORUX_WL_WIRE];
@@ -42,6 +50,13 @@ struct orux_wl {
     unsigned keymap_size;
     orux_wl_emit_fd keymap_fd;
     orux_wl_window_action window_action;
+    orux_wl_clip_set clip_set;
+    orux_wl_clip_receive clip_receive;
+    orux_wl_clip_sync clip_sync;
+    orux_wl_pipe_hold pipe_hold;
+    orux_wl_pipe_release pipe_release;
+    struct orux_wl_clip_source clip_sources[ORUX_WL_CLIP_SOURCES];
+    uint32_t input_serials[8],input_serial_next,next_server_id;
     unsigned error_object,error_type,error_opcode,error_size;
     uint32_t frame_surface,frame_layer;
     uint8_t frame_decoration;
@@ -56,6 +71,14 @@ typedef void (*orux_wl_frame)(void *,const uint8_t *,unsigned,unsigned,unsigned,
 void orux_wl_init(struct orux_wl *);
 void orux_wl_external_focus(struct orux_wl *,bool);
 void orux_wl_window_actions(struct orux_wl *,orux_wl_window_action);
+void orux_wl_clipboard_enable(struct orux_wl *,orux_wl_clip_set,orux_wl_clip_receive,orux_wl_clip_sync,orux_wl_pipe_hold,orux_wl_pipe_release);
+const struct orux_wl_clip_source *orux_wl_clipboard_source(const struct orux_wl *,uint32_t);
+bool orux_wl_clipboard_has_mime(const struct orux_wl_clip_source *,const char *);
+bool orux_wl_clipboard_selection(struct orux_wl *,uint64_t,const struct orux_wl_clip_source *,orux_wl_emit,void *);
+bool orux_wl_clipboard_send(struct orux_wl *,uint32_t,const char *,orux_wl_emit,void *);
+bool orux_wl_clipboard_cancel(struct orux_wl *,uint32_t,orux_wl_emit,void *);
+bool orux_wl_clipboard_serial(const struct orux_wl *,uint32_t);
+void orux_wl_release_pending_fds(struct orux_wl *,void *);
 void orux_wl_grow_shm(struct orux_wl *,const uint8_t *,size_t);
 void orux_wl_set_frame_time(struct orux_wl *,uint32_t);
 void orux_wl_seat_enable(struct orux_wl *,unsigned,orux_wl_emit_fd);

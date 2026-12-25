@@ -115,7 +115,7 @@ int main(void){
     uint8_t second[64],batch[32];memset(second,0x7a,sizeof second);
     put(batch,4);put(batch+4,16u<<16);put(batch+8,23);put(batch+12,sizeof pixels);
     put(batch+16,4);put(batch+20,16u<<16);put(batch+24,24);put(batch+28,sizeof second);
-    struct orux_wl_fd fds[2]={{pixels,sizeof pixels},{second,sizeof second}};
+    struct orux_wl_fd fds[2]={{.pixels=pixels,.size=sizeof pixels},{.pixels=second,.size=sizeof second}};
     assert(orux_wl_feed_fds(&w,batch,21,fds,2,emit,frame,0)&&w.fd_count==1&&w.fds[0].pixels==second);
     assert(orux_wl_feed(&w,batch+21,11,0,0,emit,frame,0)&&w.fd_count==0);
     bool first_pool=false,second_pool=false;

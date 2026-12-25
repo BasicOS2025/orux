@@ -600,6 +600,77 @@ static bool elf_wayland_emit(void *context,const uint8_t *data,size_t size) {
     socket->length+=(unsigned)size;
     return true;
 }
+/* One guest-only selection. Offers are capability tokens tied to the
+   current source and keyboard-focused client. Never expose host clipboard. */
+static struct { unsigned client,source;uint64_t token; } elf_clipboard;
+static void elf_socket_close(unsigned);
+static bool elf_wayland_pipe_hold(void *ctx,unsigned pipe){
+    (void)ctx;
+    if(!pipe||pipe>ELF_FD_SLOTS)return false;
+    struct elf_socket *s=&elf_sockets[pipe-1];
+    if(!s->references||!s->pipe||(s->flags&3)!=1||s->references==UINT32_MAX)return false;
+    ++s->references;return true;
+}
+static void elf_wayland_pipe_release(void *ctx,unsigned pipe){(void)ctx;elf_socket_close(pipe);}
+static struct orux_wl *elf_wayland_live(unsigned client){
+    if(!client||client>ELF_FD_SLOTS)return NULL;
+    struct elf_socket *s=&elf_sockets[client-1];
+    if(!s->references||!s->wayland||s->wayland>ORUX_WL_CONNECTIONS||!wayland_connections[s->wayland-1].used)return NULL;
+    return &wayland_connections[s->wayland-1].state;
+}
+static void elf_wayland_clip_sync(void *ctx){
+    (void)ctx;
+    struct orux_wl *owner=elf_wayland_live(elf_clipboard.client);
+    const struct orux_wl_clip_source *src=owner?orux_wl_clipboard_source(owner,elf_clipboard.source):NULL;
+    for(unsigned i=0;i<ELF_FD_SLOTS;i++){
+        struct elf_socket *sock=&elf_sockets[i];
+        struct orux_wl *w=elf_wayland_live(i+1);
+        if(!w||w->failed)continue;
+        /* A full socket queue is backpressure, not a fake delivered offer.
+           Retry on focus or the next native Wayland request. */
+        if(sizeof(sock->data)-sock->length<4096)continue;
+        const struct orux_wl_clip_source *visible=active_wayland_socket==i+1?src:NULL;
+        (void)orux_wl_clipboard_selection(w,visible?elf_clipboard.token:0,visible,elf_wayland_emit,sock);
+    }
+}
+static bool elf_wayland_clip_set(void *ctx,uint32_t source,uint32_t serial,bool destroyed){
+    struct elf_socket *sock=ctx;
+    unsigned client=(unsigned)(sock-elf_sockets)+1;
+    struct orux_wl *w=elf_wayland_live(client);
+    if(!w)return false;
+    if(destroyed){
+        if(elf_clipboard.client==client&&elf_clipboard.source==source){
+            elf_clipboard.client=elf_clipboard.source=0;
+            if(++elf_clipboard.token==0)++elf_clipboard.token;
+            elf_wayland_clip_sync(NULL);
+        }
+        return true;
+    }
+    if(active_wayland_socket!=client||!orux_wl_clipboard_serial(w,serial))return true;
+    if(source&&!orux_wl_clipboard_source(w,source))return false;
+    if(elf_clipboard.client==client&&elf_clipboard.source==source)return true;
+    struct orux_wl *old=elf_wayland_live(elf_clipboard.client);
+    if(old&&elf_clipboard.source)
+        (void)orux_wl_clipboard_cancel(old,elf_clipboard.source,elf_wayland_emit,&elf_sockets[elf_clipboard.client-1]);
+    elf_clipboard.client=source?client:0;elf_clipboard.source=source;
+    if(++elf_clipboard.token==0)++elf_clipboard.token;
+    elf_wayland_clip_sync(NULL);return true;
+}
+static bool elf_wayland_clip_receive(void *ctx,uint64_t token,const char *mime,unsigned pipe){
+    struct elf_socket *target=ctx;
+    unsigned client=(unsigned)(target-elf_sockets)+1;
+    if(client!=active_wayland_socket||!token||token!=elf_clipboard.token)return true;
+    struct orux_wl *owner=elf_wayland_live(elf_clipboard.client);
+    if(!owner||!orux_wl_clipboard_has_mime(orux_wl_clipboard_source(owner,elf_clipboard.source),mime))return true;
+    struct elf_socket *sock=&elf_sockets[elf_clipboard.client-1];
+    if(sock->rights_count>=16||sizeof(sock->data)-sock->length<128||!elf_wayland_pipe_hold(NULL,pipe))return true;
+    struct elf_file *f=&sock->rights[sock->rights_count++];
+    *f=(struct elf_file){.open=true,.socket=pipe,.open_flags=1};
+    if(!orux_wl_clipboard_send(owner,elf_clipboard.source,mime,elf_wayland_emit,sock)){
+        --sock->rights_count;elf_wayland_pipe_release(NULL,pipe);
+    }
+    return true;
+}
 bool wayland_guest_active(void){return active_wayland_socket&&elf_sockets[active_wayland_socket-1].wayland;}
 bool wayland_guest_window_active(void){return active_toplevel_socket&&elf_sockets[active_toplevel_socket-1].wayland;}
 static void wayland_guest_focus(unsigned client,unsigned surface){
@@ -610,6 +681,7 @@ static void wayland_guest_focus(unsigned client,unsigned surface){
     active_wayland_socket=client;
     if(client){struct elf_socket *sock=&elf_sockets[client-1];
         (void)orux_wl_focus(&wayland_connections[sock->wayland-1].state,surface,elf_wayland_emit,sock);}
+    elf_wayland_clip_sync(NULL);
 }
 static void wayland_guest_sync_toplevel(void){
     unsigned client=0,surface=0;
@@ -773,13 +845,14 @@ static int elf_wayland_send_fds(struct elf_socket *socket,const uint8_t *data,si
         print("Wayland rejected wire request object=");number(state->error_object);
         print(" type=");number(state->error_type);print(" opcode=");number(state->error_opcode);
         print(" size=");number(state->error_size);print(" pending fds=");number(state->fd_count);
-        print("\n");return -71;
+        print("\n");orux_wl_release_pending_fds(state,socket);return -71;
     }
+    elf_wayland_clip_sync(NULL);
     return (int)size;
 }
 static int elf_wayland_send(struct elf_socket *socket,const uint8_t *data,size_t size,
                            const uint8_t *pixels,size_t capacity) {
-    struct orux_wl_fd fd={pixels,capacity};
+    struct orux_wl_fd fd={.pixels=pixels,.size=capacity};
     return elf_wayland_send_fds(socket,data,size,pixels?&fd:NULL,pixels?1:0);
 }
 enum { ELF_TMP_FILES=1024, ELF_TMP_PATH=256, ELF_TMP_CAPACITY=16384 };
@@ -1332,8 +1405,12 @@ static void elf_socket_close(unsigned id) {
         if(active_wayland_socket==id)active_wayland_socket=0;
         if(active_layer_pointer_socket==id)active_layer_pointer_socket=0;
         ui_guest_wayland_drop(id);
+        orux_wl_release_pending_fds(&wayland_connections[socket->wayland-1].state,socket);
         wayland_connections[socket->wayland-1].used=false;
-        wayland_guest_sync_toplevel();
+        if(elf_clipboard.client==id){
+            elf_clipboard.client=elf_clipboard.source=0;if(++elf_clipboard.token==0)++elf_clipboard.token;
+        }
+        wayland_guest_sync_toplevel();elf_wayland_clip_sync(NULL);
         if (socket->peer) memset(&elf_sockets[socket->peer-1],0,sizeof(elf_sockets[0]));
     } else if (socket->peer) elf_sockets[socket->peer-1].peer=0;
     for(unsigned i=0;i<socket->pending_count;i++)elf_socket_close(socket->pending_connections[i]);
@@ -3696,11 +3773,14 @@ static int elf_message(struct vm *vm,uint64_t fd,uint64_t ptr,unsigned flags,boo
                     if(from<3||from>=ELF_FD_LIMIT||!vm->linux_files[from-3].open)return -9;
                     const struct elf_file *file=&vm->linux_files[from-3];
                     if(file->memfd&&file->mem_data&&file->mem_size){
-                        fds[fd_count++]=(struct orux_wl_fd){file->mem_data,(size_t)file->mem_size};
+                        fds[fd_count++]=(struct orux_wl_fd){.pixels=file->mem_data,.size=(size_t)file->mem_size};
                     }else if(file->temporary){
                         struct elf_tmp_file *tmp=&elf_tmp_files[file->temp_slot-1];
                         if(!tmp->length||!elf_tmp_reserve(vm,tmp,tmp->length,true))return -12;
-                        tmp->mapped=true;fds[fd_count++]=(struct orux_wl_fd){tmp->data,tmp->length};
+                        tmp->mapped=true;fds[fd_count++]=(struct orux_wl_fd){.pixels=tmp->data,.size=tmp->length};
+                    }else if(file->socket&&file->socket<=ELF_FD_SLOTS&&elf_sockets[file->socket-1].pipe&&
+                              (elf_sockets[file->socket-1].flags&3)==1){
+                        fds[fd_count++]=(struct orux_wl_fd){.pipe=file->socket};
                     }else return -95;
                 }
                 size_t span=((size_t)len+7u)&~(size_t)7u;
@@ -4548,6 +4628,8 @@ static int elf_unix_socket(struct vm *vm,uint64_t *r) {
                 orux_wl_init(&wayland_connections[index].state);
                 orux_wl_external_focus(&wayland_connections[index].state,true);
                 orux_wl_window_actions(&wayland_connections[index].state,elf_wayland_window_action);
+                orux_wl_clipboard_enable(&wayland_connections[index].state,elf_wayland_clip_set,elf_wayland_clip_receive,
+                                         elf_wayland_clip_sync,elf_wayland_pipe_hold,elf_wayland_pipe_release);
                 orux_wl_seat_enable(&wayland_connections[index].state,wayland_keymap_size,elf_wayland_keymap_fd);
                 elf_sockets[id]=(struct elf_socket){.references=1,.peer=handle,.flags=2};
                 s->peer=id+1;s->wayland=index+1;
@@ -14967,7 +15049,7 @@ static void execute_source(const struct executable *source) {
     ui_guest_reset();
     scratch_alias_reset();
     active_wayland_socket=active_toplevel_socket=active_toplevel_surface=active_layer_pointer_socket=0;
-    switch_alt_down=switch_tab_down=switch_alt_consumed=false;wayland_prepare_keymap();
+    switch_alt_down=switch_tab_down=switch_alt_consumed=false;memset(&elf_clipboard,0,sizeof(elf_clipboard));wayland_prepare_keymap();
     next_namespace_id=1;pidns_count=0;
     for(unsigned i=0;i<RENDER_SLOTS;i++){nested_cow_clear(i);elf_share_unmap(i);}
     running_elf=source; scheduled_exec_slot=NULL;exec_pending=false; high_remaining=high_capacity; next_guest_tid=1024; memset(render_slots,0,sizeof(render_slots));memset(retired_arena,0,sizeof(retired_arena));
