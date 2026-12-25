@@ -1,0 +1,247 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Standalone signed-BusyBox echo experiment, not a production Linux ABI. */
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include <cpuid.h>
+#define P 4096u
+#define MASK UINT64_C(0x000ffffffffff000)
+#define NX (UINT64_C(1)<<63)
+#define ELF_MIN UINT64_C(0x400000)
+#define ELF_MAX UINT64_C(0x600000)
+#define HEAP_MAX UINT64_C(0xa00000)
+#define MMAP_MIN UINT64_C(0x10000000)
+#define MMAP_MAX UINT64_C(0x11000000)
+#define STACK_MIN UINT64_C(0x70000000)
+#define STACK_MAX UINT64_C(0x70010000)
+#define U 4u
+#define W 2u
+#define PRESENT 1u
+static uint8_t pool[12*1024*1024] __attribute__((section(".native_user_pool"),aligned(P)));
+static unsigned pages;
+static uint64_t tables[16][512] __attribute__((aligned(P)));
+static unsigned table_count;
+static uint64_t root[512] __attribute__((aligned(P)));
+static uint64_t pdpt[512] __attribute__((aligned(P)));
+static uint64_t pd[2][512] __attribute__((aligned(P)));
+static uint64_t entry,phdr,heap_base,heap_end,mmap_next=MMAP_MIN,tid_address,robust_address;
+static unsigned phnum;
+static uint8_t process_name[16]="busybox";
+static uint8_t ex_stack[32768] __attribute__((aligned(16)));
+struct __attribute__((packed)) tss64 { uint32_t reserved0;uint64_t rsp[3];uint64_t reserved1,ist[7],reserved2;uint16_t reserved3,iomap; };
+static struct tss64 tss;
+static uint64_t gdt[7] __attribute__((aligned(16)));
+struct __attribute__((packed)) table_ptr {uint16_t limit;uint64_t address;};
+struct __attribute__((packed)) idt_gate {uint16_t low,selector;uint8_t ist,type;uint16_t mid;uint32_t high,zero;};
+static struct idt_gate idt[256] __attribute__((aligned(16)));
+struct fault_frame {uint64_t error,ip,cs,flags,sp,ss;};
+extern void ring3_enter(uint64_t,uint64_t),ring3_syscall(void),ring3_page_fault(void);
+static inline void outb(uint16_t p,uint8_t v){__asm__ volatile("outb %0,%1"::"a"(v),"Nd"(p));}
+static inline uint8_t inb(uint16_t p){uint8_t v;__asm__ volatile("inb %1,%0":"=a"(v):"Nd"(p));return v;}
+static void put(char c){while(!(inb(0x3fd)&0x20)){}outb(0x3f8,(uint8_t)c);}
+static void str(const char*s){while(*s)put(*s++);}
+static void hex(uint64_t n){for(int i=15;i>=0;i--)put("0123456789abcdef"[(n>>(i*4))&15]);}
+static _Noreturn void stop(unsigned status){outb(0xf4,(uint8_t)status);for(;;)__asm__ volatile("cli; hlt");}
+static _Noreturn void fail(const char*s){str("NATIVE_BUSYBOX_FAIL ");str(s);put('\n');stop(0x11);}
+static uint64_t rdmsr(uint32_t m){uint32_t lo,hi;__asm__ volatile("rdmsr":"=a"(lo),"=d"(hi):"c"(m));return ((uint64_t)hi<<32)|lo;}
+static void wrmsr(uint32_t m,uint64_t v){__asm__ volatile("wrmsr"::"c"(m),"a"((uint32_t)v),"d"((uint32_t)(v>>32)));}
+static uint16_t le16(const uint8_t*p){return (uint16_t)p[0]|(uint16_t)p[1]<<8;}
+static uint32_t le32(const uint8_t*p){return (uint32_t)le16(p)|(uint32_t)le16(p+2)<<16;}
+static uint64_t le64(const uint8_t*p){return (uint64_t)le32(p)|(uint64_t)le32(p+4)<<32;}
+static void put64(uint8_t*p,uint64_t n){for(unsigned i=0;i<8;i++)p[i]=(uint8_t)(n>>(8*i));}
+static void zero(void*p,size_t n){uint8_t*b=p;while(n--)*b++=0;}
+static bool allowed(uint64_t va){return (va>=ELF_MIN&&va<HEAP_MAX)||(va>=MMAP_MIN&&va<MMAP_MAX)||(va>=STACK_MIN&&va<STACK_MAX);}
+static uint64_t *pte(uint64_t va,bool create){
+    if(!allowed(va))return NULL;
+    unsigned a=(unsigned)(va>>30),b=(unsigned)(va>>21)&511,c=(unsigned)(va>>12)&511;
+    if(a>1)return NULL;
+    if(!(pd[a][b]&U)){
+        if(!create||table_count==16)return NULL;
+        uint64_t *t=tables[table_count++];
+        zero(t,P);pd[a][b]=(uintptr_t)t|7;
+    }
+    uint64_t *table=(void *)(uintptr_t)(pd[a][b]&MASK);
+    return &table[c];
+}
+static bool map_page(uint64_t va,unsigned prot){
+    if((prot&6)==6||va%P)return false;
+    uint64_t *p=pte(va,true);if(!p||*p||pages>=sizeof(pool)/P)return false;
+    uint8_t *b=pool+pages++*P;zero(b,P);
+    *p=(uintptr_t)b|PRESENT|(prot?U:0)|(prot&2?W:0)|(prot&4?0:NX);
+    __asm__ volatile("invlpg (%0)"::"r"(va):"memory");
+    return true;
+}
+static uint8_t *user_ptr(uint64_t va,bool write){
+    uint64_t *p=pte(va,false);
+    if(!p||!(*p&PRESENT)||!(*p&U)||(write&&!(*p&W)))return NULL;
+    return (uint8_t *)(uintptr_t)((*p&MASK)+(va&(P-1)));
+}
+static bool copyout(uint64_t va,const void *in,size_t n){
+    const uint8_t *s=in;if(n>UINT64_MAX-va)return false;
+    for(size_t i=0;i<n;i++){uint8_t *d=user_ptr(va+i,true);if(!d)return false;*d=s[i];}
+    return true;
+}
+static bool copyin(void *out,uint64_t va,size_t n){
+    uint8_t *d=out;if(n>UINT64_MAX-va)return false;
+    for(size_t i=0;i<n;i++){uint8_t *s=user_ptr(va+i,false);if(!s)return false;d[i]=*s;}
+    return true;
+}
+/* Loader may populate its own user pages through the supervisor alias.
+   Ring3 never receives access to that alias. */
+static bool load_copy(uint64_t va,const uint8_t *s,size_t n){
+    for(size_t i=0;i<n;i++){uint8_t*d=user_ptr(va+i,false);if(!d)return false;*d=s[i];}
+    return true;
+}
+static bool mapped_range(uint64_t va,size_t n,bool write){
+    if(n==0)return true;
+    if(n>UINT64_MAX-va)return false;
+    uint64_t end=va+n;
+    for(uint64_t at=va;at<end;){if(!user_ptr(at,write))return false;uint64_t next=(at&~(uint64_t)(P-1))+P;at=next<end?next:end;}
+    return true;
+}
+static void install_page_root(void){
+    uint64_t cr3;__asm__ volatile("mov %%cr3,%0":"=r"(cr3));
+    uint64_t *o=(void *)(uintptr_t)(cr3&MASK),*op=(void *)(uintptr_t)(o[0]&MASK);
+    for(unsigned i=0;i<512;i++){root[i]=o[i];pdpt[i]=op[i];}
+    root[0]=(uintptr_t)pdpt|7;
+    for(unsigned a=0;a<2;a++){
+        uint64_t *old=(void *)(uintptr_t)(op[a]&MASK);
+        for(unsigned j=0;j<512;j++)pd[a][j]=old[j];
+        pdpt[a]=(uintptr_t)pd[a]|7;
+    }
+    __asm__ volatile("mov %0,%%cr3"::"r"((uint64_t)(uintptr_t)root):"memory");
+}
+static void install_tables(void){
+    gdt[1]=UINT64_C(0x00af9a000000ffff);gdt[2]=UINT64_C(0x00cf92000000ffff);
+    gdt[3]=UINT64_C(0x00cff2000000ffff);gdt[4]=UINT64_C(0x00affa000000ffff);
+    uint64_t b=(uintptr_t)&tss,l=sizeof(tss)-1;
+    gdt[5]=(l&0xffff)|((b&0xffffff)<<16)|(UINT64_C(0x89)<<40)|((l&0xf0000)<<32)|((b&0xff000000)<<32);gdt[6]=b>>32;
+    tss.rsp[0]=(uintptr_t)(ex_stack+sizeof(ex_stack));tss.iomap=sizeof(tss);
+    struct table_ptr gd={sizeof(gdt)-1,(uintptr_t)gdt};__asm__ volatile("lgdt %0; mov $0x28,%%ax; ltr %%ax"::"m"(gd):"rax","memory");
+    uint64_t h=(uintptr_t)ring3_page_fault;
+    idt[14]=(struct idt_gate){(uint16_t)h,8,0,0x8e,(uint16_t)(h>>16),(uint32_t)(h>>32),0};
+    struct table_ptr id={sizeof(idt)-1,(uintptr_t)idt};__asm__ volatile("lidt %0"::"m"(id):"memory");
+}
+static const uint8_t *module(uintptr_t mb,size_t *size){
+    const uint8_t*m=(const uint8_t*)mb;uint32_t total=le32(m);const uint8_t*out=NULL;
+    if(total<16||total>1024*1024)fail("multiboot size");
+    for(uint32_t o=8;o+8<=total;){
+        unsigned t=le32(m+o),n=le32(m+o+4);if(n<8||n>total-o)fail("tag");if(!t)break;
+        if(t==3){if(n<16||out)fail("module count");uint32_t lo=le32(m+o+8),hi=le32(m+o+12);if(hi<=lo||hi-lo>8*1024*1024)fail("module bounds");out=(const uint8_t*)(uintptr_t)lo;*size=hi-lo;}
+        uint32_t step=(n+7)&~7u;if(step>total-o)break;o+=step;
+    }
+    if(!out)fail("module missing");
+    return out;
+}
+static void load_elf(const uint8_t *e,size_t n){
+    if(n<64||le32(e)!=0x464c457f||e[4]!=2||e[5]!=1||e[6]!=1||le16(e+16)!=2||le16(e+18)!=62||le32(e+20)!=1||le16(e+52)!=64||le16(e+54)!=56)fail("ELF header");
+    uint64_t off=le64(e+32);phnum=le16(e+56);entry=le64(e+24);
+    if(!phnum||phnum>32||off<64||off>n||phnum>(n-off)/56)fail("phdr bounds");
+    bool entry_ok=false;
+    for(unsigned i=0;i<phnum;i++){
+        const uint8_t*p=e+off+i*56;unsigned type=le32(p),flags=le32(p+4);
+        if(type==2||type==3)fail("dynamic ELF unsupported");
+        if(type!=1)continue;
+        uint64_t foff=le64(p+8),va=le64(p+16),files=le64(p+32),mem=le64(p+40);
+        if(!(flags&4)||(flags&~7u)||(flags&3)==3||!mem||files>mem||foff>n||files>n-foff||va<ELF_MIN||va>=ELF_MAX||mem>ELF_MAX-va||(foff&4095)!=(va&4095))fail("ELF permissions/bounds");
+        unsigned prot=1|(flags&2?2:0)|(flags&1?4:0);
+        for(uint64_t a=va&~(uint64_t)(P-1);a<va+mem;a+=P)if(!map_page(a,prot))fail("overlap/page");
+        if(!load_copy(va,e+foff,(size_t)files))fail("copy");
+        if((flags&1)&&entry>=va&&entry-va<files)entry_ok=true;
+        if(off>=foff&&off-foff<=files&&phnum*56<=files-(off-foff))phdr=va+off-foff;
+        if(va+mem>heap_base)heap_base=va+mem;
+    }
+    if(!entry_ok||!phdr)fail("entry/phdr");
+    heap_base=(heap_base+P-1)&~(uint64_t)(P-1);heap_end=heap_base;
+    str("NATIVE_BUSYBOX_ELF_LOAD_OK\n");
+}
+static bool random64(uint64_t *v){
+    unsigned a,b,c,d;if(!__get_cpuid(1,&a,&b,&c,&d)||!(c&(1u<<30)))return false;
+    for(unsigned i=0;i<16;i++){uint8_t ok;__asm__ volatile("rdrand %0; setc %1":"=r"(*v),"=qm"(ok)::"cc");if(ok)return true;}return false;
+}
+static uint64_t stack_string(uint64_t *sp,const char*s){size_t n=1;while(s[n-1])n++;*sp-=n;if(!copyout(*sp,s,n))fail("stack string");return *sp;}
+static uint64_t init_stack(void){
+    for(uint64_t va=STACK_MIN;va<STACK_MAX;va+=P)if(!map_page(va,3))fail("stack map");
+    uint64_t sp=STACK_MAX;
+    uint64_t arg3=stack_string(&sp,"BASICOS_NATIVE_BUSYBOX_OK"),arg2=stack_string(&sp,"echo"),arg1=stack_string(&sp,"/usr/bin/busybox"),env=stack_string(&sp,"PATH=/usr/bin");
+    uint64_t rand[2];if(!random64(&rand[0])||!random64(&rand[1]))fail("rng");
+    sp=(sp-16)&~UINT64_C(15);if(!copyout(sp,rand,16))fail("random stack");uint64_t at_random=sp;
+    uint64_t v[]={3,arg1,arg2,arg3,0,env,0,3,phdr,4,56,5,phnum,6,P,7,0,9,entry,11,1000,12,1000,13,1000,14,1000,23,0,25,at_random,31,arg1,0,0};
+    sp=(sp-sizeof(v))&~UINT64_C(15);if(!copyout(sp,v,sizeof(v)))fail("auxv");return sp;
+}
+static long console_write(uint64_t fd,uint64_t p,uint64_t n){
+    if(fd!=1&&fd!=2)return -9;
+    if(n>65536||!mapped_range(p,(size_t)n,false))return -14;
+    for(uint64_t i=0;i<n;i++)put((char)*user_ptr(p+i,false));
+    return (long)n;
+}
+static bool user_eq(uint64_t p,const char*s){if(p>UINT64_MAX-128)return false;for(unsigned i=0;i<128;i++){uint8_t b;if(!copyin(&b,p+i,1)||b!=(uint8_t)s[i])return false;if(!b)return true;}return false;}
+static long guest_stat(uint64_t fd,uint64_t p){if(fd>2)return -9;uint8_t b[144];zero(b,sizeof b);
+    put64(b+8,1);put64(b+16,1);b[24]=0x80;b[25]=0x21;/* char device 0600 */put64(b+40,0x440);put64(b+56,4096);
+    return copyout(p,b,sizeof b)?0:-14;}
+long linux_dispatch(uint64_t nr,uint64_t a,uint64_t b,uint64_t c,uint64_t d,uint64_t e,uint64_t f){
+    (void)f;long result=-38;
+    switch(nr){
+    case 1:return console_write(a,b,c);
+    case 20:{if(c>64||b>UINT64_MAX-c*16)return -22;long total=0;for(uint64_t i=0;i<c;i++){uint64_t vec[2];if(!copyin(vec,b+i*16,16))return -14;long k=console_write(a,vec[0],vec[1]);if(k<0)return k;total+=k;}return total;}
+    case 60:case 231:if(a)fail("guest exit");str("\nNATIVE_BUSYBOX_RING3_OK\n");stop(0x10);
+    case 12:{
+        if(!a||a<heap_base||a>HEAP_MAX)return (long)heap_end;
+        uint64_t old=(heap_end+P-1)&~(uint64_t)(P-1),end=(a+P-1)&~(uint64_t)(P-1);
+        for(uint64_t va=old;va<end;va+=P)if(!map_page(va,3))return (long)heap_end;
+        /* Test heap only grows; a shrink returns the unchanged break. */
+        if(a>=heap_end)heap_end=a;
+        return (long)heap_end;}
+    case 9:{
+        if(a||!b||b>MMAP_MAX-MMAP_MIN||(c&~7u)||(c&6)==6||d!=0x22||(int32_t)e!=-1)return -22;
+        uint64_t end=(b+P-1)&~(uint64_t)(P-1),start=mmap_next;
+        if(end>MMAP_MAX-start)return -12;
+        for(uint64_t x=start;x<start+end;x+=P)if(!map_page(x,(unsigned)c))return -12;
+        mmap_next+=end;return (long)start;}
+    case 10:{
+        if((a&(P-1))||!b||b>UINT64_MAX-a||(c&~7u)||(c&6)==6)return -22;
+        uint64_t end=a+b;
+        for(uint64_t x=a;x<end;x+=P){uint64_t*p=pte(x,false);if(!p||!(*p&PRESENT))return -12;}
+        for(uint64_t x=a;x<end;x+=P){uint64_t*p=pte(x,false);if(!c)*p=(*p&MASK)|PRESENT|NX;else*p=(*p&MASK)|PRESENT|U|(c&2?W:0)|(c&4?0:NX);__asm__ volatile("invlpg (%0)"::"r"(x):"memory");}
+        return 0;}
+    case 157:
+        if(a==16)return copyout(b,process_name,sizeof(process_name))?0:-14;
+        if(a==15){
+            uint8_t name[16]={0};
+            for(unsigned i=0;i<15;i++){if(!copyin(&name[i],b+i,1))return -14;if(!name[i])break;}
+            for(unsigned i=0;i<16;i++)process_name[i]=name[i];
+            return 0;
+        }
+        return -38;
+    case 158:if(a==0x1002&&user_ptr(b,false)){wrmsr(0xc0000100,b);return 0;}return -22;
+    case 218:if(a&&!mapped_range(a,4,true))return -14;tid_address=a;return 1;
+    case 273:if(b!=24||!mapped_range(a,24,false))return -22;robust_address=a;return 0;
+    case 334:return -38; /* rseq unsupported, libc fallback */
+    case 318:{
+        if(c&~3u||b>4096||!mapped_range(a,(size_t)b,true))return -22;
+        for(uint64_t i=0;i<b;){uint64_t v;if(!random64(&v))return i?(long)i:-5;for(unsigned j=0;j<8&&i<b;j++,i++)*user_ptr(a+i,true)=(uint8_t)(v>>(8*j));}
+        return (long)b;}
+    case 89:case 267:{uint64_t path=nr==89?a:b,dst=nr==89?b:c,n=nr==89?c:d;const char s[]="/usr/bin/busybox";size_t count=sizeof s-1;if(!user_eq(path,"/proc/self/exe"))return -2;if(n<count)count=(size_t)n;return copyout(dst,s,count)?(long)count:-14;}
+    case 302:{if(a>1||c||!d)return -22;uint64_t limit[2]={UINT64_MAX,UINT64_MAX};if(b==3)limit[0]=limit[1]=STACK_MAX-STACK_MIN;else if(b==7)limit[0]=limit[1]=3;else if(b==4)limit[0]=limit[1]=0;else return -22;return copyout(d,limit,16)?0:-14;}
+    case 5:return guest_stat(a,b);
+    case 262:if(d==0x1000&&user_eq(b,""))return guest_stat(a,c);return -2;
+    case 16:return -25;
+    case 39:case 186:return 1;
+    case 102:case 104:case 107:case 108:return 1000;
+    case 105:case 106:return a==1000?0:-1;
+    case 24:return 0;
+    case 202:return -38;
+    default:break;
+    }
+    str("NATIVE_BUSYBOX_UNSUPPORTED_SYSCALL ");hex(nr);put(' ');hex(a);put('\n');return result;
+}
+void linux_fault(struct fault_frame*f){uint64_t a;__asm__ volatile("mov %%cr2,%0":"=r"(a));str("NATIVE_BUSYBOX_USER_FAULT ");hex(a);put(' ');hex(f->ip);put(' ');hex(f->error);put('\n');fail("user fault");}
+void kernel_main(uintptr_t mb,uint32_t magic){
+    outb(0x3f9,0);outb(0x3fb,0x80);outb(0x3f8,1);outb(0x3f9,0);outb(0x3fb,3);outb(0x3fa,0xc7);outb(0x3fc,0x0b);
+    if(magic!=0x36d76289)fail("boot");
+    unsigned a,b,c,d;if(!__get_cpuid(0x80000001,&a,&b,&c,&d)||!(d&(1u<<20))||!(d&(1u<<11)))fail("NX/SYSCALL unavailable");
+    wrmsr(0xc0000080,rdmsr(0xc0000080)|UINT64_C(0x801));install_tables();install_page_root();
+    size_t n=0;const uint8_t*e=module(mb,&n);load_elf(e,n);uint64_t sp=init_stack();
+    wrmsr(0xc0000081,(UINT64_C(0x10)<<48)|(UINT64_C(8)<<32));wrmsr(0xc0000082,(uintptr_t)ring3_syscall);wrmsr(0xc0000084,0x700);
+    str("NATIVE_BUSYBOX_RING3_ENTER\n");ring3_enter(entry,sp);fail("returned");
+}
