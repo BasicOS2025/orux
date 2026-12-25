@@ -592,7 +592,8 @@ static struct elf_socket *elf_path_socket(const char *path){
     }
     return NULL;
 }
-static uint8_t wayland_keymap_page[4096] __attribute__((aligned(4096)));
+#include "wayland_keymap.h"
+static uint8_t wayland_keymap_page[ORUX_WL_KEYMAP_CAPACITY] __attribute__((aligned(4096)));
 #ifdef __x86_64__
 static bool elf_monotonic_time(uint64_t *,uint64_t *);
 static uint32_t wayland_time(void){uint64_t sec,ns;return elf_monotonic_time(&sec,&ns)?(uint32_t)(sec*1000+ns/1000000):0;}
@@ -600,14 +601,9 @@ static uint32_t wayland_time(void){uint64_t sec,ns;return elf_monotonic_time(&se
 static uint32_t wayland_time(void){return 0;} /* ELF Wayland runner is x86_64. */
 #endif
 static void wayland_prepare_keymap(void){
-    /* xkbcommon resolves the installed xkeyboard-config includes. The
-       selected native keyboard layout is one of the trusted locale codes. */
-    const char *prefix="xkb_keymap { xkb_keycodes { include \"evdev+aliases(qwerty)\" }; xkb_types { include \"complete\" }; xkb_compatibility { include \"complete\" }; xkb_symbols { include \"pc+";
-    const char *suffix="+inet(evdev)\" }; };";
-    const char *layout=option_code(true);size_t n=strlen(prefix),m=strlen(layout),k=strlen(suffix);
+    /* Resolved XKB keymap, no guest include lookup. */
     memset(wayland_keymap_page,0,sizeof(wayland_keymap_page));
-    memcpy(wayland_keymap_page,prefix,n);memcpy(wayland_keymap_page+n,layout,m);memcpy(wayland_keymap_page+n+m,suffix,k);
-    wayland_keymap_size=(unsigned)(n+m+k+1);
+    wayland_keymap_size=(unsigned)orux_wl_keymap_build(current_option(true),wayland_keymap_page,sizeof(wayland_keymap_page));
 }
 static bool elf_wayland_keymap_fd(void *context){
     struct elf_socket *sock=context;

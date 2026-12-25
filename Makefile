@@ -34,10 +34,11 @@ iso: build/BasicOS.iso
 build/32 build/64 build/boot build/res:
 	mkdir -p $@
 
-build/res/keymaps.h: tools/keymaps.py | build/res
+build/res/keymaps.h build/res/wayland-keymap-data.h &: tools/keymaps.py | build/res
 	$(PYTHON) tools/keymaps.py build/res
 
 build/32/locale.o build/64/locale.o: build/res/keymaps.h
+build/32/exec.o build/64/exec.o: build/res/wayland-keymap-data.h src/wayland_keymap.h
 
 .PHONY: force-ahci-bulk
 force-ahci-bulk:
@@ -166,7 +167,7 @@ build/boot/native-abi.elf: tools/native-abi.S | build/boot build/64
 	$(LD) -m elf_x86_64 build/64/native-abi.o -o $@
 
 .PHONY: verify-native
-verify-native:
+verify-native: build/res/wayland-keymap-data.h
 	mkdir -p build/check
 	$(CC) -std=c11 -Wall -Wextra -Werror src/ramzip.c tests/ramzip.c -o build/check/ramzip-test
 	build/check/ramzip-test
@@ -176,6 +177,7 @@ verify-native:
 	build/check/chrome-shell-args-test
 	$(CC) -O2 -std=c11 -Wall -Wextra -Werror tests/exec-reuse.c -o build/check/exec-reuse-test
 	build/check/exec-reuse-test
+	$(PYTHON) tests/wayland-keymaps.py
 	$(CC) -std=c11 -Wall -Wextra -Werror src/wayland.c tests/wayland.c -o build/check/wayland-test
 	build/check/wayland-test
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/wayland-viewport.c -o build/check/wayland-viewport-test
