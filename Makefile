@@ -181,6 +181,8 @@ verify-native:
 	build/check/ui-scale-test
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/ui-window.c -o build/check/ui-window-test
 	build/check/ui-window-test
+	$(CC) -std=c11 -Wall -Wextra -Werror tests/boot-aux-gate.c -o build/check/boot-aux-gate-test
+	build/check/boot-aux-gate-test
 	$(CC) -O2 -std=c11 -Wall -Wextra -Werror tests/sector-codec.c -o build/check/sector-codec-test
 	build/check/sector-codec-test
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/disk-read-span.c -o build/check/disk-read-span-test

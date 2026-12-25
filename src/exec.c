@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "os.h"
 #include "exec_reuse.h"
+#include "boot-aux-gate.h"
 #include "ramzip.h"
 #include "wayland.h"
 #include "va_range.h"
@@ -8539,6 +8540,10 @@ static void elf_ui_input_progress(struct elf_socket *sock){
 }
 /* Root process owns event collection. Poll before and during each peer
    round, not only after many full rounds of busy guest work. */
+static bool elf_boot_auxiliary(const struct vm *task){
+    return task->elf_path&&(eq(task->elf_path,"/usr/bin/lxqt-notificationd")||
+                            eq(task->elf_path,"/usr/bin/lxqt-runner"));
+}
 static bool elf_schedule_peers(struct vm *root){
     if(root->elf_child_process)return true;
     if(guest_cancel_requested()){root->process_exit=true;return false;}
@@ -8558,33 +8563,29 @@ static bool elf_schedule_peers(struct vm *root){
 
     /* The real session manager still creates and supervises every module.
      * Notification and runner need no CPU before the two genuine desktop
-     * surfaces are ready, but a 45 s watchdog releases them even if the
-     * compositor cannot become ready. PolicyKit and D-Bus are not deferred. */
+     * surfaces are ready, but a 45 s watchdog from their actual appearance
+     * releases them even if the compositor cannot become ready. PolicyKit
+     * and D-Bus are not deferred. */
     bool boot_loading=ui_lxqt_boot_loading(),hold_aux=false;
 #ifdef __x86_64__
-    static uint64_t aux_deadline;
-    static bool aux_extended;
-    uint64_t now;
-    if(boot_loading&&guest_monotonic_ms(&now)){
-        if(!aux_deadline){aux_deadline=now+45000;aux_extended=false;}
-        /* Once a real desktop or panel surface has arrived, there is
-           measured forward progress. Give the other critical surface up
-           to 15 more seconds before optional disk-heavy services run.
-           Maximum 60 seconds; no extension if no real progress. */
-        if(!aux_extended&&ui_lxqt_boot_progress()&&now<aux_deadline){
-            aux_deadline+=15000;aux_extended=true;
-            print("LXQt boot progress: optional services deferred within 60s watchdog\n");
-        }
-        hold_aux=now<aux_deadline;
-    }else{aux_deadline=0;aux_extended=false;}
+    static struct boot_aux_gate aux_gate;
+    bool has_aux=false;
+    if(boot_loading&&!aux_gate.started&&!aux_gate.released)
+        for(unsigned i=0;i<RENDER_SLOTS;i++)
+            if(render_slots[i].active&&elf_boot_auxiliary(&render_slots[i].task)){has_aux=true;break;}
+    uint64_t now=0;
+    bool clock_valid=boot_loading&&guest_monotonic_ms(&now);
+    bool was_extended=aux_gate.extended;
+    hold_aux=boot_aux_hold(&aux_gate,boot_loading,has_aux,clock_valid,now,boot_loading&&ui_lxqt_boot_progress());
+    if(hold_aux&&!was_extended&&aux_gate.extended)
+        print("LXQt boot progress: optional services deferred within 60s watchdog\n");
 #endif
     static uint32_t deferred_mask;
     if(!hold_aux&&deferred_mask){print("LXQt deferred services released\n");deferred_mask=0;}
     unsigned since_input=0;
     for(unsigned k=0;k<RENDER_SLOTS;k++)if(render_slots[k].active){
         struct render_slot *slot=&render_slots[k];
-        if(hold_aux&&slot->task.elf_path&&
-           (eq(slot->task.elf_path,"/usr/bin/lxqt-notificationd")||eq(slot->task.elf_path,"/usr/bin/lxqt-runner"))){
+        if(hold_aux&&elf_boot_auxiliary(&slot->task)){
             uint32_t bit=UINT32_C(1)<<k;
             if(!(deferred_mask&bit)){deferred_mask|=bit;print("LXQt deferred module ");print(slot->task.elf_path);print("\n");}
             continue;
