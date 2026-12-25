@@ -224,7 +224,7 @@ def main():
         supervisor=Path(__file__).resolve().parent/"lxqt-session-supervisor.S"
         with tempfile.TemporaryDirectory() as tmp:
             binary=Path(tmp)/"basicos-lxqt-session"
-            subprocess.run(["gcc","-nostdlib","-static","-no-pie",str(supervisor),"-o",str(binary)],check=True)
+            subprocess.run(["gcc","-nostdlib","-static","-no-pie",str(supervisor),str(supervisor.with_name("lxqt-user-dirs.S")),"-o",str(binary)],check=True)
             safe_copy(binary,Path("usr/bin/basicos-lxqt-session"))
         for required in ("usr/bin/lxqt-session","usr/bin/lxqt-panel","usr/bin/dbus-daemon"):
             if not (target/required).is_file():

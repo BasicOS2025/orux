@@ -4,6 +4,20 @@
 .section .text
 .global _start
 _start:
+    call basicos_lxqt_user_dirs
+    test %rax,%rax
+    js profile_warning
+    lea profile_ready(%rip),%rsi
+    mov $profile_ready_end-profile_ready,%edx
+    mov $1,%edi
+    jmp profile_report
+profile_warning:
+    lea profile_error(%rip),%rsi
+    mov $profile_error_end-profile_error,%edx
+    mov $2,%edi
+profile_report:
+    mov $1,%eax
+    syscall
     mov $57,%eax
     syscall
     test %rax,%rax
@@ -49,6 +63,10 @@ finish:
     mov $60,%eax
     syscall
 .section .rodata
+profile_ready: .ascii "BASICOS_LXQT_XDG_USER_DIRS_READY\n"
+profile_ready_end:
+profile_error: .ascii "BasicOS: LXQt XDG user directories unavailable\n"
+profile_error_end:
 dbus: .asciz "/usr/bin/dbus-daemon"
 lxqt: .asciz "/usr/bin/lxqt-session"
 session_flag: .asciz "--session"
@@ -67,6 +85,7 @@ platform: .asciz "QT_QPA_PLATFORM_PLUGIN_PATH=/usr/lib/x86_64-linux-gnu/qt6/plug
 session_type: .asciz "XDG_SESSION_TYPE=wayland"
 desktop: .asciz "XDG_CURRENT_DESKTOP=LXQt"
 config: .asciz "XDG_CONFIG_DIRS=/etc/xdg"
+config_home: .asciz "XDG_CONFIG_HOME=/tmp/.config"
 data: .asciz "XDG_DATA_DIRS=/usr/local/share:/usr/share"
 runtime: .asciz "XDG_RUNTIME_DIR=/tmp/orux-runtime"
 bus_address: .asciz "DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/basicos-session-bus"
@@ -82,6 +101,6 @@ fontdir: .asciz "QT_QPA_FONTDIR=/usr/share/fonts"
 .balign 8
 bus_argv: .quad dbus,session_flag,nofork,address_arg,nopid,print_address,0
 session_argv: .quad lxqt,0
-envp: .quad path,home,shell,lang,wayland,qpa,plugins,platform,session_type,desktop,config,data,runtime,bus_address,theme,menu_prefix,cursor_theme,cursor_size,cursor_path,fontfile,fontpath,fontdir,0
+envp: .quad path,home,shell,lang,wayland,qpa,plugins,platform,session_type,desktop,config,config_home,data,runtime,bus_address,theme,menu_prefix,cursor_theme,cursor_size,cursor_path,fontfile,fontpath,fontdir,0
 delay: .quad 1,0
 status: .long 0
