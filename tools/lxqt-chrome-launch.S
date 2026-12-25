@@ -87,10 +87,10 @@ site:.asciz "--site-per-process"
 /* Speculative spare renderer is optional, not site isolation. */
 spare:.asciz "--disable-features=SpareRendererForSitePerProcess,OptimizationHints,MediaRouter,OptimizationGuideOnDeviceModel,WebUIOmniboxFullPopup"
 quic:.asciz "--disable-quic"
-http2:.asciz "--disable-http2"
 timeout:.asciz "--ipc-connection-timeout=1800"
 logging:.asciz "--enable-logging=stderr"
-url:.asciz "https://www.google.com/"
+/* Do not start a timed web request before the first real browser surface. */
+url:.asciz "about:blank"
 path:.asciz "PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 home:.asciz "HOME=/tmp"
 lang:.asciz "LANG=C.UTF-8"
@@ -120,6 +120,7 @@ lockrec:.short 1,0
 .long 0,0
 status:.long 0
 .balign 8
-argv:.quad chrome,ui,qt,ozone,gpu,shm,background,update,first,noapps,limit,site,spare,quic,http2,timeout,logging,url,0
+argv:.quad chrome,ui,qt,ozone,gpu,shm,background,update,first,noapps,limit,site,spare,quic,timeout,logging,url,0
 envp:.quad path,home,lang,wayland,qpa,plugins,platform,session_type,desktop,config,data,runtime,bus,fontfile,fontpath,cursor_theme,cursor_size,cursor_path,fontdir,0
 .section .note.GNU-stack,"",@progbits
+
