@@ -555,6 +555,7 @@ static struct elf_socket {
     uint8_t name[108];
     char client_title[64];
     uint64_t counter;
+    uint64_t local_recv_timeout_us,local_send_timeout_us;
     uint8_t data[16384];
 } elf_sockets[ELF_FD_SLOTS];
 static uint32_t elf_pipe_serial __attribute__((unused));
@@ -5073,6 +5074,8 @@ static int elf_unix_socket(struct vm *vm,uint64_t *r) {
             put_u32(size,2);
         }
         id=s->pending_connections[0]-1;
+        elf_sockets[id].local_recv_timeout_us=s->local_recv_timeout_us;
+        elf_sockets[id].local_send_timeout_us=s->local_send_timeout_us;
         --s->pending_count;
         memmove(s->pending_connections,s->pending_connections+1,s->pending_count*sizeof(s->pending_connections[0]));
     }
@@ -11888,7 +11891,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                 if(vm->elf_vfork_child&&(r[AX]==322||(r[AX]==59&&vm->elf_shared_cwd))){
                     r[AX]=(uint64_t)(int64_t)-38;continue;
                 }
-                uint64_t fd_trace_nr=r[AX],fd_trace_a0=r[DI],fd_trace_a1=r[SI];
+                uint64_t fd_trace_nr=r[AX],fd_trace_a0=r[DI],fd_trace_a1=r[SI],syscall_resume_ip=vm->cpu.ip;
                 if(vm->cpu.inet_wait_active&&(vm->cpu.inet_wait_ip!=vm->instruction_start||
                    vm->cpu.inet_wait_nr!=fd_trace_nr))vm->cpu.inet_wait_active=false;
                 if(fd_trace_nr==11||fd_trace_nr==12||fd_trace_nr==25||fd_trace_nr==59||fd_trace_nr==322)
@@ -12015,18 +12018,9 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                 } else if ((r[AX]>=253&&r[AX]<=255)||r[AX]==294) {
                     r[AX]=(uint64_t)(int64_t)elf_inotify(vm,r);
                 } else if (r[AX]==46||r[AX]==47) {
-                    int rc=elf_message(vm,r[DI],r[SI],r[DX],r[AX]==46);
-                    /* A blocking UNIX message waits for the peer, allowing the
-                       regular scheduler to run. MSG_DONTWAIT and O_NONBLOCK
-                       preserve immediate EAGAIN. Never invent an EOF. */
-                    if(rc==-11&&sid&&!(r[DX]&0x40)&&!(elf_sockets[sid-1].flags&0x800)&&
-                       (!vm->elf_child_process||(vm->pid>=2&&vm->pid<2+RENDER_SLOTS&&vm==&render_slots[vm->pid-2].task))){
-                        vm->cpu.ip-=2;
-                        if(vm->linux_thread_count>1)(void)elf_thread_schedule(vm);
-                        if(vm->elf_child_process){renderer_yield=true;return true;}
-                        if(!elf_schedule_peers(vm))return true;
-                        continue;
-                    }else r[AX]=(int64_t)rc;
+                    /* The common blocking replay path below preserves the
+                       original message, per-thread timeout and flags. */
+                    r[AX]=(int64_t)elf_message(vm,r[DI],r[SI],r[DX],r[AX]==46);
                 } else if (r[AX]==41||r[AX]==42||r[AX]==43||(r[AX]>=49&&r[AX]<=52)||r[AX]==288) {
                     r[AX]=(uint64_t)(int64_t)elf_unix_socket(vm,r);
                 } else if (r[AX]==290&&vm->elf_dynamic) {
@@ -12281,7 +12275,39 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     uint64_t fd=r[DI];
                     unsigned id=fd>=3&&fd<ELF_FD_LIMIT&&vm->linux_files[fd-3].open?vm->linux_files[fd-3].socket:0;
                     if (!id) r[AX]=(uint64_t)(int64_t)-88;
-                    else if(r[AX]==55&&r[SI]==1&&r[DX]==17){
+                    else if(r[SI]==1&&(r[DX]==20||r[DX]==21||r[DX]==66||r[DX]==67)){
+#ifndef __x86_64__
+                        r[AX]=(uint64_t)(int64_t)-92;
+#else
+                        struct elf_socket *sock=&elf_sockets[id-1];
+                        if(sock->pipe||sock->pty||sock->event||sock->notify||sock->network||sock->netlink)r[AX]=(uint64_t)(int64_t)-88;
+                        else {
+                            uint64_t *timeout=(r[DX]==20||r[DX]==66)?&sock->local_recv_timeout_us:&sock->local_send_timeout_us;
+                            if(r[AX]==54){
+                                const uint8_t *p=r[8]>=16?read_memory(vm,r[10],16):NULL;
+                                if(r[8]<16)r[AX]=(uint64_t)(int64_t)-22;
+                                else if(!p)r[AX]=(uint64_t)(int64_t)-14;
+                                else {
+                                    uint64_t sec=disk_le64(p),usec=disk_le64(p+8);
+                                    if((int64_t)sec<0||usec>=1000000||sec>(UINT64_MAX-usec)/1000000)r[AX]=(uint64_t)(int64_t)-22;
+                                    else {*timeout=sec*1000000+usec;r[AX]=0;}
+                                }
+                            }else{
+                                uint8_t *len=memory(vm,r[8],4);
+                                if(!len)r[AX]=(uint64_t)(int64_t)-14;
+                                else {
+                                    unsigned size=le32(len);if(size>16)size=16;
+                                    uint8_t *out=size?memory(vm,r[10],size):NULL;
+                                    if(size&&!out)r[AX]=(uint64_t)(int64_t)-14;
+                                    else {uint8_t value[16];put_pointer(value,*timeout/1000000,8);put_pointer(value+8,*timeout%1000000,8);
+                                        if(size)memcpy(out,value,size);
+                                        put_u32(len,size);r[AX]=0;}
+                                }
+                            }
+                        }
+
+#endif
+                    }else if(r[AX]==55&&r[SI]==1&&r[DX]==17){
                         struct elf_socket *sock=&elf_sockets[id-1];
                         uint8_t *length=memory(vm,r[8],4);
                         if(!sock->peer_credentials)r[AX]=(uint64_t)(int64_t)-107;
@@ -12889,8 +12915,9 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         else if (!(socket->flags&0x800)&&vm->linux_thread_count>1&&
                                  ((socket->event&&requested>=8&&!socket->counter)||
                                   (!socket->event&&requested&&!socket->length&&(socket->peer||socket->notify)))) {
-                            /* Retry the read after other guest threads can run. */
-                            vm->cpu.ip=vm->instruction_start;
+                            /* The common readiness replay handles blocking
+                               sockets/events without losing their deadline. */
+                            r[AX]=(uint64_t)(int64_t)-11;
                         }
                         else if (socket->event) {
                             uint8_t *out=memory(vm,r[SI],8);
@@ -14648,26 +14675,29 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         r[AX]=vm->image_used;
                     }
                 } else { print("syscall "); number((uint32_t)r[AX]); print("\n"); r[AX]=(uint64_t)(int64_t)-38; }
-                /* Real blocking IPv4 calls must wait for readiness, not
-                   leak EAGAIN merely because the next packet has not
-                   arrived. Keep the retry deadline per saved CPU context
-                   so thread switches do not extend SO_RCVTIMEO/SO_SNDTIMEO. */
-                bool inet_retry=false;
+                /* Real blocking Internet and local stream/message calls
+                   wait for readiness. Each saved CPU context owns its exact
+                   deadline, so peer scheduling and thread changes do not
+                   extend SO_RCVTIMEO/SO_SNDTIMEO. */
+                bool io_retry=false;
                 struct elf_socket *wait_socket=sid?&elf_sockets[sid-1]:NULL;
-                if(wait_socket&&wait_socket->network&&!wait_socket->netlink&&
-                   !(wait_socket->flags&0x800)&&
-                   (fd_trace_nr==0||fd_trace_nr==1||fd_trace_nr==19||fd_trace_nr==20||
-                    fd_trace_nr==44||fd_trace_nr==45||fd_trace_nr==46||fd_trace_nr==47)&&
-                   !((fd_trace_nr==44||fd_trace_nr==45)&&((r[10]&0x40)||(r[10]&0x2000)))&&
-                   !((fd_trace_nr==46||fd_trace_nr==47)&&((r[DX]&0x40)||(r[DX]&0x2000)))&&
-                   (int64_t)r[AX]==-11){
+                bool io_call=fd_trace_nr==0||fd_trace_nr==1||fd_trace_nr==19||fd_trace_nr==20||
+                    fd_trace_nr==44||fd_trace_nr==45||fd_trace_nr==46||fd_trace_nr==47;
+                bool accept_call=fd_trace_nr==43||fd_trace_nr==288;
+                bool scheduled_wait=!vm->elf_child_process||(vm->pid>=2&&vm->pid<2+RENDER_SLOTS&&vm==&render_slots[vm->pid-2].task);
+                bool flags_nowait=((fd_trace_nr==44||fd_trace_nr==45)&&(r[10]&(0x40u|0x2000u)))||
+                                  ((fd_trace_nr==46||fd_trace_nr==47)&&(r[DX]&(0x40u|0x2000u)));
+                if(wait_socket&&!wait_socket->netlink&&!(wait_socket->flags&0x800)&&!flags_nowait&&scheduled_wait&&
+                   (io_call||(!wait_socket->network&&wait_socket->listening&&accept_call))&&
+                   ((int64_t)r[AX]==-11||(!wait_socket->network&&vm->cpu.ip==vm->instruction_start))){
                     bool sending=fd_trace_nr==1||fd_trace_nr==20||fd_trace_nr==44||fd_trace_nr==46;
-                    uint64_t timeout=sending?wait_socket->endpoint.send_timeout_us:wait_socket->endpoint.recv_timeout_us;
-                    inet_retry=true;
+                    uint64_t timeout=wait_socket->network?(sending?wait_socket->endpoint.send_timeout_us:wait_socket->endpoint.recv_timeout_us):
+                        (sending?wait_socket->local_send_timeout_us:wait_socket->local_recv_timeout_us);
+                    io_retry=true;
                     if(timeout){
 #ifdef __x86_64__
                         uint64_t now;
-                        if(!guest_monotonic_ms(&now))inet_retry=false;
+                        if(!guest_monotonic_ms(&now))io_retry=false;
                         else{
                             if(!vm->cpu.inet_wait_active||vm->cpu.inet_wait_ip!=vm->instruction_start||
                                vm->cpu.inet_wait_sid!=sid||vm->cpu.inet_wait_nr!=fd_trace_nr){
@@ -14676,24 +14706,16 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                                 vm->cpu.inet_wait_sid=sid;vm->cpu.inet_wait_nr=(unsigned)fd_trace_nr;
                                 vm->cpu.inet_wait_deadline=ms>UINT64_MAX-now?UINT64_MAX:now+ms;
                             }
-                            if(now>=vm->cpu.inet_wait_deadline)inet_retry=false;
+                            if(now>=vm->cpu.inet_wait_deadline)io_retry=false;
                         }
 #else
-                        inet_retry=false;
+                        io_retry=false;
 #endif
-                    }
+                    }else vm->cpu.inet_wait_active=false;
+                    if(!io_retry){r[AX]=(uint64_t)(int64_t)-11;vm->cpu.ip=syscall_resume_ip;}
                 }
-                if(!inet_retry)vm->cpu.inet_wait_active=false;
-                /* Local blocking socket behavior is unchanged. Both paths
-                   preserve the exact syscall and give runnable peers a
-                   quantum; nonblocking and MSG_DONTWAIT return EAGAIN. */
-                if((inet_retry||(sid&&!elf_sockets[sid-1].network&&!elf_sockets[sid-1].netlink&&
-                    !(elf_sockets[sid-1].flags&0x800)&&
-                    (fd_trace_nr==0||fd_trace_nr==1||fd_trace_nr==19||fd_trace_nr==20||
-                     fd_trace_nr==44||fd_trace_nr==45)&&
-                    ((fd_trace_nr!=44&&fd_trace_nr!=45)||!(r[10]&0x40))&&
-                    ((int64_t)r[AX]==-11||vm->cpu.ip==vm->instruction_start)))&&
-                    (!vm->elf_child_process||(vm->pid>=2&&vm->pid<2+RENDER_SLOTS&&vm==&render_slots[vm->pid-2].task))){
+                if(!io_retry)vm->cpu.inet_wait_active=false;
+                if(io_retry){
                     r[AX]=fd_trace_nr;vm->cpu.ip=vm->instruction_start;
                     if(vm->linux_thread_count>1)(void)elf_thread_schedule(vm);
                     if(vm->elf_child_process){renderer_yield=true;return true;}
