@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "wayland_viewport.h"
 /* A native, bounded Wayland v1 SHM compositor. No Linux server or libraries. */
 enum { ORUX_WL_OBJECTS=128, ORUX_WL_WIRE=4096, ORUX_WL_FDS=16 };
 enum { ORUX_WL_CSD=1, ORUX_WL_SSD=2 };
@@ -23,6 +24,7 @@ struct orux_wl_foreign_window {uint64_t token;char title[96],app_id[96];unsigned
 typedef bool (*orux_wl_foreign_action)(void *,uint64_t,unsigned);
 typedef bool (*orux_wl_emit_fd)(void *);
 struct orux_wl_position { int32_t ax,ay,aw,ah,ox,oy; uint32_t anchor,gravity,constraint; };
+struct orux_wl_snapshot {const uint8_t *pixels;size_t capacity;uint32_t width,height,stride,format;};
 struct orux_wl_object {
     uint32_t id, parent, attached, callback, frame_committed, offset, width, height, stride;
     uint32_t anchor, scale, layer, format;
@@ -45,6 +47,13 @@ struct orux_wl_object {
     unsigned foreign_state,foreign_output;bool foreign_sent,foreign_closed;
     int32_t foreign_rectangle[4];unsigned foreign_surface;
     char title[96],app_id[96];
+    struct orux_vp_state vp_pending,vp_current,vp_cached;
+    struct orux_vp_geometry vp_geometry;
+    uint32_t viewport_id;bool vp_dirty,vp_cached_dirty;
+    unsigned pending_scale,cached_scale;
+    unsigned vp_display_width,vp_display_height,vp_clip_x,vp_clip_y;
+    struct orux_wl_snapshot sub_snapshot;
+    uint32_t sub_cached_buffer;bool sub_cached_attach;
 };
 struct orux_wl_fd { const uint8_t *pixels; size_t size;unsigned pipe; };
 struct orux_wl {
@@ -72,11 +81,18 @@ struct orux_wl {
     unsigned fd_count;
     bool failed,external_focus;
     char frame_title[96];
+    void *(*snapshot_allocate)(size_t);
+    void (*snapshot_release)(void *,size_t);
+    size_t snapshot_bytes;
+    struct orux_vp_geometry frame_viewport;
+    bool frame_cropped;
 };
 typedef bool (*orux_wl_emit)(void *,const uint8_t *,size_t);
 typedef void (*orux_wl_frame)(void *,const uint8_t *,unsigned,unsigned,unsigned,
                               unsigned,unsigned,unsigned,unsigned,bool,bool);
 void orux_wl_init(struct orux_wl *);
+void orux_wl_viewport_enable(struct orux_wl *,void *(*)(size_t),void (*)(void *,size_t));
+void orux_wl_release_surfaces(struct orux_wl *);
 void orux_wl_external_focus(struct orux_wl *,bool);
 void orux_wl_window_actions(struct orux_wl *,orux_wl_window_action);
 void orux_wl_clipboard_enable(struct orux_wl *,orux_wl_clip_set,orux_wl_clip_receive,orux_wl_clip_sync,orux_wl_pipe_hold,orux_wl_pipe_release);

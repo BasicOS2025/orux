@@ -863,7 +863,7 @@ static void elf_wayland_frame(void *context,const uint8_t *pixels,unsigned width
         struct orux_wl *w=&wayland_connections[sock->wayland-1].state;
         if(!pixels){ui_guest_wayland_drop_surface((unsigned)(sock-elf_sockets)+1,w->frame_surface);return;}
         ui_guest_wayland_layer(pixels,width,height,stride,x,y,logical_width,logical_height,opaque,
-                              (unsigned)(sock-elf_sockets)+1,w->frame_surface,w->frame_layer,orux_wl_toplevel_root(w,w->frame_surface));
+                              (unsigned)(sock-elf_sockets)+1,w->frame_surface,w->frame_layer,orux_wl_toplevel_root(w,w->frame_surface),w->frame_cropped?&w->frame_viewport:NULL);
     }
     else {
         unsigned id=(unsigned)(sock-elf_sockets)+1;
@@ -873,7 +873,7 @@ static void elf_wayland_frame(void *context,const uint8_t *pixels,unsigned width
         if(!ui_guest_wayland_frame(pixels,width,height,stride,opaque,id,w->frame_surface,
                                   w->frame_decoration==ORUX_WL_SSD,
                                   (state&ORUX_WL_MAXIMIZED)!=0,(state&ORUX_WL_MINIMIZED)!=0,
-                                  w->frame_title[0]?w->frame_title:sock->client_title))return;
+                                  w->frame_title[0]?w->frame_title:sock->client_title,w->frame_cropped?&w->frame_viewport:NULL))return;
         wayland_guest_sync_toplevel();
     }
     orux_wl_set_frame_time(&wayland_connections[sock->wayland-1].state,wayland_time());
@@ -1020,6 +1020,25 @@ void ui_window_backing_release(void *data,size_t bytes){
         tmp_global_release(data,rounded);
         print("BASICOS_WINDOW_BACKING_RELEASE KiB ");number((uint32_t)(rounded>>10));print("\n");
     }
+}
+/* Charge retained viewport content separately from visible UI frames and
+   limit all connections together, not just each client. Guest-controlled
+   dimensions cannot reserve unbounded high physical memory. */
+static size_t viewport_snapshot_bytes;
+static void *elf_viewport_snapshot_allocate(size_t bytes){
+    if(!bytes||bytes>SIZE_MAX-4095)return NULL;
+    size_t rounded=(bytes+4095)&~(size_t)4095;
+    const size_t cap=64u*1024u*1024u;
+    if(rounded>cap||viewport_snapshot_bytes>cap-rounded)return NULL;
+    void *p=ui_window_backing_allocate(bytes);
+    if(p)viewport_snapshot_bytes+=rounded;
+    return p;
+}
+static void elf_viewport_snapshot_release(void *p,size_t bytes){
+    if(!p||!bytes||bytes>SIZE_MAX-4095)return;
+    size_t rounded=(bytes+4095)&~(size_t)4095;
+    if(rounded>viewport_snapshot_bytes)return;
+    viewport_snapshot_bytes-=rounded;ui_window_backing_release(p,bytes);
 }
 /* Shared file storage is process-independent. Relocation is permitted only
    when all live aliases can be updated and no raw external pointer pins it. */
@@ -1570,6 +1589,7 @@ static void elf_socket_close(unsigned id) {
         if(active_layer_pointer_socket==id)active_layer_pointer_socket=0;
         ui_guest_wayland_drop(id);
         orux_wl_release_pending_fds(&wayland_connections[socket->wayland-1].state,socket);
+        orux_wl_release_surfaces(&wayland_connections[socket->wayland-1].state);
         wayland_connections[socket->wayland-1].used=false;
         if(elf_clipboard.client==id){
             elf_clipboard.client=elf_clipboard.source=0;if(++elf_clipboard.token==0)++elf_clipboard.token;
@@ -2751,7 +2771,7 @@ static bool elf_load(const struct executable *source,struct vm *vm) {
             if(pages&7)vm->elf_space->write_blocked[pages>>3]=(uint8_t)((1u<<(pages&7))-1);
         }
         vm->elf_space->size=ARENA;
-        if (!vm->elf_child_process) { memset(elf_sockets,0,sizeof(elf_sockets)); memset(wayland_connections,0,sizeof(wayland_connections)); }
+        if (!vm->elf_child_process) { for(unsigned i=0;i<ORUX_WL_CONNECTIONS;i++)if(wayland_connections[i].used)orux_wl_release_surfaces(&wayland_connections[i].state); memset(elf_sockets,0,sizeof(elf_sockets)); memset(wayland_connections,0,sizeof(wayland_connections)); }
         if (!vm->elf_child_process) memset(elf_watches,0,sizeof(elf_watches));
         vm->elf_space->next_reservation=UINT64_C(1)<<32;
     }
@@ -4989,6 +5009,7 @@ static int elf_unix_socket(struct vm *vm,uint64_t *r) {
                 wayland_connections[index].layer_seen=wayland_connections[index].toplevel_seen=false;
                 wayland_connections[index].trace_count=0;
                 orux_wl_init(&wayland_connections[index].state);
+                orux_wl_viewport_enable(&wayland_connections[index].state,elf_viewport_snapshot_allocate,elf_viewport_snapshot_release);
                 orux_wl_external_focus(&wayland_connections[index].state,true);
                 orux_wl_window_actions(&wayland_connections[index].state,elf_wayland_window_action);
                 orux_wl_clipboard_enable(&wayland_connections[index].state,elf_wayland_clip_set,elf_wayland_clip_receive,

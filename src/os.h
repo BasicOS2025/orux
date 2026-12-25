@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
+#include "wayland_viewport.h"
 
 static inline void outb(uint16_t p, uint8_t v) { __asm__ volatile("outb %0,%1" :: "a"(v), "Nd"(p)); }
 static inline void outw(uint16_t p, uint16_t v) { __asm__ volatile("outw %0,%1" :: "a"(v), "Nd"(p)); }
@@ -206,7 +207,7 @@ uint32_t resident_kib(void);
 bool rtc_epoch(uint64_t *epoch);
 bool png_present(const uint8_t *,size_t);
 void ui_guest_frame(const uint8_t *,unsigned,unsigned,unsigned,unsigned);
-bool ui_guest_wayland_frame(const uint8_t *,unsigned,unsigned,unsigned,bool,unsigned,unsigned,bool,bool,bool,const char *);
+bool ui_guest_wayland_frame(const uint8_t *,unsigned,unsigned,unsigned,bool,unsigned,unsigned,bool,bool,bool,const char *,const struct orux_vp_geometry *);
 bool ui_guest_wayland_selected(unsigned *,unsigned *);
 struct ui_guest_window_info {unsigned client,surface;uint64_t token;bool minimized,maximized;};
 unsigned ui_guest_wayland_windows(struct ui_guest_window_info *,unsigned);
@@ -223,7 +224,7 @@ void wayland_guest_toggle_maximize(void);
 bool wayland_guest_scan(uint8_t,bool);
 void wayland_guest_pointer(int,int,bool,unsigned);
 void wayland_guest_layer_pointer(unsigned,unsigned,int,int,unsigned);
-void ui_guest_wayland_layer(const uint8_t *,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,bool,unsigned,unsigned,unsigned,unsigned);
+void ui_guest_wayland_layer(const uint8_t *,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,bool,unsigned,unsigned,unsigned,unsigned,const struct orux_vp_geometry *);
 void ui_guest_wayland_drop(unsigned);
 void ui_guest_wayland_drop_surface(unsigned,unsigned);
 void ui_guest_title(const char *);

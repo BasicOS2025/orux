@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "wayland.h"
-enum { DISPLAY=1,REGISTRY,COMPOSITOR,SURFACE,REGION,SHM,POOL,BUFFER,CALLBACK,XDG_BASE,XDG_SURFACE,TOPLEVEL,OUTPUT,LAYER_SHELL,LAYER_SURFACE,SEAT,POINTER,KEYBOARD,XDG_POSITIONER,XDG_POPUP,SUBCOMPOSITOR,SUBSURFACE,DECORATION_MANAGER,DECORATION,DATA_MANAGER,DATA_SOURCE,DATA_DEVICE,DATA_OFFER,FOREIGN_MANAGER,FOREIGN_HANDLE };
+enum { DISPLAY=1,REGISTRY,COMPOSITOR,SURFACE,REGION,SHM,POOL,BUFFER,CALLBACK,XDG_BASE,XDG_SURFACE,TOPLEVEL,OUTPUT,LAYER_SHELL,LAYER_SURFACE,SEAT,POINTER,KEYBOARD,XDG_POSITIONER,XDG_POPUP,SUBCOMPOSITOR,SUBSURFACE,DECORATION_MANAGER,DECORATION,DATA_MANAGER,DATA_SOURCE,DATA_DEVICE,DATA_OFFER,FOREIGN_MANAGER,FOREIGN_HANDLE,VIEWPORTER,VIEWPORT };
 static void bytes(uint8_t *d,const uint8_t *s,size_t n) {while(n--) *d++=*s++;}
 static void clear(void *p,size_t n) {uint8_t *d=p;while(n--) *d++=0;}
 static uint32_t u32(const uint8_t *p) {return (uint32_t)p[0]|(uint32_t)p[1]<<8|(uint32_t)p[2]<<16|(uint32_t)p[3]<<24;}
@@ -29,6 +29,98 @@ static struct orux_wl_object *create_server(struct orux_wl *w,unsigned type){
 void orux_wl_init(struct orux_wl *w) {
     clear(w,sizeof(*w)); w->objects[0].id=1; w->objects[0].type=DISPLAY;
 }
+/* Keep the last actual client pixels for a viewport-only commit, including
+   clients that acquire a viewport after their first buffer. Storage is
+   bounded per connection and independent of wl_buffer lifetime. */
+void orux_wl_viewport_enable(struct orux_wl *w,void *(*allocate)(size_t),void (*release)(void *,size_t)){
+    if(allocate&&release){w->snapshot_allocate=allocate;w->snapshot_release=release;}
+}
+static void surface_snapshot_drop(struct orux_wl *w,struct orux_wl_object *s){
+    if(!s->pixels)return;
+    if(w->snapshot_release){w->snapshot_release((void *)s->pixels,s->capacity);w->snapshot_bytes-=s->capacity;}
+    s->pixels=NULL;s->capacity=0;s->width=s->height=s->stride=s->format=0;
+}
+static void queued_snapshot_drop(struct orux_wl *w,struct orux_wl_object *s){
+    struct orux_wl_snapshot *q=&s->sub_snapshot;
+    if(q->pixels&&w->snapshot_release){w->snapshot_release((void *)q->pixels,q->capacity);w->snapshot_bytes-=q->capacity;}
+    *q=(struct orux_wl_snapshot){0};
+}
+static bool queued_snapshot(struct orux_wl *w,struct orux_wl_object *s,const struct orux_wl_object *b){
+    struct orux_wl_snapshot *q=&s->sub_snapshot;
+    if(!b){queued_snapshot_drop(w,s);return true;}
+    size_t stride=(size_t)b->width*4u,needed=stride*b->height;
+    if(!needed||needed>64u*1024u*1024u||w->snapshot_bytes-q->capacity>64u*1024u*1024u-needed)return false;
+    if(q->capacity!=needed){
+        uint8_t *next=w->snapshot_allocate(needed);if(!next)return false;
+        queued_snapshot_drop(w,s);q->pixels=next;q->capacity=needed;w->snapshot_bytes+=needed;
+    }
+    if(stride==b->stride)__builtin_memcpy((void *)q->pixels,b->pixels,needed);
+    else for(unsigned y=0;y<b->height;y++)__builtin_memcpy((uint8_t *)q->pixels+y*stride,b->pixels+(size_t)y*b->stride,stride);
+    q->width=b->width;q->height=b->height;q->stride=(uint32_t)stride;q->format=b->format;return true;
+}
+static void queued_snapshot_apply(struct orux_wl *w,struct orux_wl_object *s){
+    surface_snapshot_drop(w,s);
+    struct orux_wl_snapshot *q=&s->sub_snapshot;
+    s->pixels=q->pixels;s->capacity=q->capacity;s->width=q->width;s->height=q->height;
+    s->stride=q->stride;s->format=q->format;*q=(struct orux_wl_snapshot){0};
+}
+void orux_wl_release_surfaces(struct orux_wl *w){
+    for(unsigned i=0;i<ORUX_WL_OBJECTS;i++)if(w->objects[i].id&&w->objects[i].type==SURFACE){
+        surface_snapshot_drop(w,&w->objects[i]);queued_snapshot_drop(w,&w->objects[i]);
+    }
+}
+static bool surface_snapshot(struct orux_wl *w,struct orux_wl_object *s,const struct orux_wl_object *b){
+    if(!w->snapshot_allocate)return true;
+    if(!b){surface_snapshot_drop(w,s);return true;}
+    size_t stride=(size_t)b->width*4u,needed=stride*b->height;
+    if(!needed||needed>64u*1024u*1024u||w->snapshot_bytes-s->capacity>64u*1024u*1024u-needed)return false;
+    if(s->capacity!=needed){
+        uint8_t *next=w->snapshot_allocate(needed);if(!next)return false;
+        surface_snapshot_drop(w,s);s->pixels=next;s->capacity=needed;w->snapshot_bytes+=needed;
+    }
+    if(stride==b->stride)__builtin_memcpy((void *)s->pixels,b->pixels,needed);
+    else for(unsigned y=0;y<b->height;y++)__builtin_memcpy((uint8_t *)s->pixels+y*stride,b->pixels+(size_t)y*b->stride,stride);
+    s->width=b->width;s->height=b->height;s->stride=(uint32_t)stride;s->format=b->format;return true;
+}
+static bool viewport_error(orux_wl_emit,void *,uint32_t,unsigned,const char *);
+static bool viewport_resolve(const struct orux_vp_state *state,unsigned width,unsigned height,unsigned scale,
+                             struct orux_vp_geometry *geo,orux_wl_emit emit,void *ctx,uint32_t object){
+    if(!width||!height||(!state->source_set&&!state->dest_set))return true;
+    enum orux_vp_result status=orux_vp_resolve(state,width,height,scale?scale:1,geo);
+    if(status==ORUX_VP_OK)return true;
+    if(!object)return false;
+    if(status==ORUX_VP_BAD_SIZE)return viewport_error(emit,ctx,object,1,"non-integral viewport size");
+    if(status==ORUX_VP_OUT_OF_BUFFER)return viewport_error(emit,ctx,object,2,"source outside buffer");
+    return viewport_error(emit,ctx,object,0,"invalid viewport value");
+}
+static bool surface_viewport(struct orux_wl_object *s,const struct orux_wl_object *b,orux_wl_emit emit,void *ctx){
+    return !b||!b->pixels||viewport_resolve(&s->vp_current,b->width,b->height,s->scale,&s->vp_geometry,emit,ctx,s->viewport_id);
+}
+static void frame_crop(struct orux_wl *w,const struct orux_wl_object *s){
+    w->frame_cropped=s->vp_current.source_set||s->vp_current.dest_set;
+    if(w->frame_cropped)w->frame_viewport=s->vp_geometry;
+}
+static void viewport_display(struct orux_wl_object *s,unsigned width,unsigned height,unsigned clip_x,unsigned clip_y){
+    s->vp_display_width=width;s->vp_display_height=height;s->vp_clip_x=clip_x;s->vp_clip_y=clip_y;
+}
+static uint32_t viewport_coordinate(int at,unsigned clip,unsigned logical,unsigned display){
+    int64_t pos=(int64_t)at+clip;
+    uint64_t magnitude=(uint64_t)(pos<0?-pos:pos)*logical;
+    unsigned d=display?display:1;
+    uint64_t whole=magnitude/d;
+    uint64_t value=whole>8388608u?UINT64_C(0x80000000):whole*256+(magnitude%d)*256/d;
+    uint64_t limit=pos<0?UINT64_C(0x80000000):INT32_MAX;
+    if(value>limit)value=limit;
+    return pos<0?0u-(uint32_t)value:(uint32_t)value;
+}
+static void frame_clip(struct orux_wl *w,unsigned left,unsigned top,unsigned right,unsigned bottom,unsigned width,unsigned height){
+    struct orux_vp_geometry *g=&w->frame_viewport;
+    uint32_t x0=(uint32_t)((uint64_t)g->width*left/width),x1=(uint32_t)((uint64_t)g->width*right/width);
+    uint32_t y0=(uint32_t)((uint64_t)g->height*top/height),y1=(uint32_t)((uint64_t)g->height*bottom/height);
+    if(x1==x0)x1=x0+1;
+    if(y1==y0)y1=y0+1;
+    g->x+=x0;g->y+=y0;g->width=x1-x0;g->height=y1-y0;
+}
 /* The kernel calls this only after the real shared file has grown in-place.
    The protocol pool still changes size only on a valid resize request. */
 void orux_wl_grow_shm(struct orux_wl *w,const uint8_t *base,size_t size){
@@ -47,6 +139,12 @@ static bool event(orux_wl_emit emit,void *ctx,uint32_t id,unsigned op,const uint
     if(size>sizeof(out)-8||size%4) return false;
     put(out,id); put(out+4,((size+8)<<16)|op); if(size) bytes(out+8,args,size);
     return emit(ctx,out,size+8);
+}
+static bool viewport_error(orux_wl_emit emit,void *ctx,uint32_t id,unsigned code,const char *message){
+    uint8_t args[112]={0};unsigned n=(unsigned)len(message)+1,pad=(n+3)&~3u;
+    if(pad<=sizeof(args)-12){put(args,id);put(args+4,code);put(args+8,n);bytes(args+12,(const uint8_t *)message,n);
+        (void)event(emit,ctx,1,0,args,12+pad);}
+    return false; /* wl_display.error is fatal to this connection */
 }
 static bool value(orux_wl_emit emit,void *ctx,uint32_t id,unsigned op,uint32_t v) {
     uint8_t p[4]; put(p,v); return event(emit,ctx,id,op,p,4);
@@ -263,9 +361,9 @@ bool orux_wl_foreign_sync(struct orux_wl *w,const struct orux_wl_foreign_window 
     return true;
 }
 /* Core Wayland XML and wlr-layer-shell-unstable-v1.xml, versioned to implemented requests. */
-static const char *const globals[]={"wl_compositor","wl_shm","xdg_wm_base","wl_output","zwlr_layer_shell_v1","wl_seat","wl_subcompositor","zxdg_decoration_manager_v1","wl_data_device_manager","zwlr_foreign_toplevel_manager_v1"};
-static const unsigned types[]={COMPOSITOR,SHM,XDG_BASE,OUTPUT,LAYER_SHELL,SEAT,SUBCOMPOSITOR,DECORATION_MANAGER,DATA_MANAGER,FOREIGN_MANAGER};
-static const unsigned versions[]={4,1,1,2,4,4,1,1,1,1};
+static const char *const globals[]={"wl_compositor","wl_shm","xdg_wm_base","wl_output","zwlr_layer_shell_v1","wl_seat","wl_subcompositor","zxdg_decoration_manager_v1","wl_data_device_manager","zwlr_foreign_toplevel_manager_v1","wp_viewporter"};
+static const unsigned types[]={COMPOSITOR,SHM,XDG_BASE,OUTPUT,LAYER_SHELL,SEAT,SUBCOMPOSITOR,DECORATION_MANAGER,DATA_MANAGER,FOREIGN_MANAGER,VIEWPORTER};
+static const unsigned versions[]={4,1,1,2,4,4,1,1,1,1,1};
 static bool output_info(struct orux_wl_object *o,orux_wl_emit emit,void *ctx) {
     uint8_t g[48]={0},mode[16]={0};
     put(g+8,280);put(g+12,210);put(g+20,8);bytes(g+24,(const uint8_t *)"BasicOS",8);
@@ -378,6 +476,7 @@ static bool registry(struct orux_wl *w,orux_wl_emit emit,void *ctx,uint32_t id) 
         if(types[i]==SEAT&&!w->keymap_fd)continue;
         if(types[i]==DATA_MANAGER&&!w->clip_set)continue;
         if(types[i]==FOREIGN_MANAGER&&!w->foreign_action)continue;
+        if(types[i]==VIEWPORTER&&!w->snapshot_allocate)continue;
         uint8_t p[64]={0}; size_t n=len(globals[i])+1; unsigned padded=(unsigned)(n+3)&~3u;
         put(p,i+1); put(p+4,(uint32_t)n); bytes(p+8,(const uint8_t *)globals[i],n); put(p+8+padded,versions[i]);
         if(!event(emit,ctx,id,0,p,12+padded)) return false;
@@ -535,30 +634,67 @@ static bool subsurface_draw(struct orux_wl *w,struct orux_wl_object *role,orux_w
     struct orux_wl_object *child=find(w,role->attached);
     if(!child||!role->pixels||!subsurface_origin(w,role,&x,&y)){subsurface_hide(w,role,frame,ctx);return true;}
     unsigned scale=child->scale?child->scale:1;
-    unsigned dw=role->width/scale,dh=role->height/scale;
+    bool viewport=child->vp_current.source_set||child->vp_current.dest_set;
+    unsigned dw=viewport?child->vp_geometry.logical_width:role->width/scale,dh=viewport?child->vp_geometry.logical_height:role->height/scale;
     int64_t right=x+dw,bottom=y+dh;
     unsigned vx=x<0?0:x>800?800:(unsigned)x,vy=y<0?0:y>600?600:(unsigned)y;
     unsigned ex=right<0?0:right>800?800:(unsigned)right,ey=bottom<0?0:bottom>600?600:(unsigned)bottom;
     if(!dw||!dh||ex<=vx||ey<=vy){subsurface_hide(w,role,frame,ctx);return true;}
     unsigned sx=(unsigned)(vx-x)*scale,sy=(unsigned)(vy-y)*scale;
     w->frame_surface=child->id;w->frame_layer=role->sub_below?4:5;
-    if(frame)frame(ctx,role->pixels+(size_t)sy*role->stride+sx*4,(ex-vx)*scale,(ey-vy)*scale,
+    frame_crop(w,child);viewport_display(child,dw,dh,(unsigned)(vx-x),(unsigned)(vy-y));
+    if(frame){
+        if(viewport){frame_clip(w,(unsigned)(vx-x),(unsigned)(vy-y),(unsigned)(ex-x),(unsigned)(ey-y),dw,dh);
+            frame(ctx,role->pixels,role->width,role->height,role->stride,vx,vy,ex-vx,ey-vy,true,role->format==1);}
+        else frame(ctx,role->pixels+(size_t)sy*role->stride+sx*4,(ex-vx)*scale,(ey-vy)*scale,
                    role->stride,vx,vy,ex-vx,ey-vy,true,role->format==1);
+    }
+    w->frame_cropped=false;
     role->mapped=true;return true;
+}
+/* Parent commit must consume exactly the state committed by the child,
+   not a later pending attach. The production compositor owns a bounded
+   pixel copy as soon as the child commits, so wl_buffer destruction or
+   client reuse before the parent commit cannot change displayed bytes. */
+static bool subsurface_stage(struct orux_wl *w,struct orux_wl_object *role,struct orux_wl_object *child,orux_wl_emit emit,void *ctx){
+    if(!child->pending_attach)return true;
+    struct orux_wl_object *b=find(w,child->attached);
+    if(child->attached&&(!b||b->type!=BUFFER))return false;
+    if(w->snapshot_allocate){
+        if(!queued_snapshot(w,child,b))return viewport_error(emit,ctx,1,2,"viewport snapshot budget exhausted");
+        if(b&&!event(emit,ctx,b->id,0,0,0))return false;
+        child->sub_cached_buffer=0; /* compositor no longer needs wl_buffer */
+    }else{
+        struct orux_wl_object *prior=find(w,child->sub_cached_buffer);
+        if(child->sub_cached_attach&&prior&&prior->type==BUFFER&&prior->id!=role->sub_buffer&&prior->id!=child->attached&&
+           !event(emit,ctx,prior->id,0,0,0))return false;
+        child->sub_cached_buffer=child->attached;
+    }
+    child->sub_cached_attach=true;child->attached=0;child->pending_attach=false;return true;
 }
 static bool subsurface_apply(struct orux_wl *w,struct orux_wl_object *role,orux_wl_emit emit,orux_wl_frame frame,void *ctx){
     struct orux_wl_object *child=find(w,role->attached);
     if(!child||child->type!=SURFACE)return false;
-    if(role->sub_cached&&child->pending_attach){
-        struct orux_wl_object *b=find(w,child->attached);
-        if(child->attached&&(!b||b->type!=BUFFER))return false;
-        if(role->sub_buffer!=child->attached&&!subsurface_release(w,role,emit,ctx))return false;
-        if(b){
-            role->sub_buffer=b->id;role->pixels=b->pixels;role->capacity=b->capacity;
-            role->width=b->width;role->height=b->height;role->stride=b->stride;role->format=b->format;
+    if(role->sub_cached&&child->vp_cached_dirty){child->vp_current=child->vp_cached;child->vp_cached_dirty=false;}
+    if(role->sub_cached&&child->cached_scale){child->scale=child->cached_scale;child->cached_scale=0;}
+    if(role->sub_cached&&child->sub_cached_attach){
+        const struct orux_wl_object *content=NULL;
+        if(w->snapshot_allocate){
+            if(!subsurface_release(w,role,emit,ctx))return false;
+            queued_snapshot_apply(w,child);content=child;
+        }else{
+            struct orux_wl_object *b=find(w,child->sub_cached_buffer);
+            if(child->sub_cached_buffer&&(!b||b->type!=BUFFER))return false;
+            if(role->sub_buffer!=child->sub_cached_buffer&&!subsurface_release(w,role,emit,ctx))return false;
+            content=b;role->sub_buffer=b?b->id:0;
         }
-        child->attached=0;child->pending_attach=false;
+        if(content&&content->pixels){
+            role->pixels=content->pixels;role->capacity=content->capacity;
+            role->width=content->width;role->height=content->height;role->stride=content->stride;role->format=content->format;
+        }
+        child->sub_cached_buffer=0;child->sub_cached_attach=false;
     }
+    if(role->sub_cached&&role->pixels&&!surface_viewport(child,role,emit,ctx))return false;
     if(!subsurface_draw(w,role,frame,ctx))return false;
     if(role->sub_cached&&!frame_callbacks(w,child,true,emit,ctx))return false;
     role->sub_cached=false;return true;
@@ -594,11 +730,17 @@ bool orux_wl_pointer_surface(struct orux_wl *w,uint32_t surface,int x,int y,bool
     if(!previous||previous->type!=SURFACE){w->pointer_focus=0;w->buttons=0;}
     uint32_t desired=inside&&target&&target->type==SURFACE?surface:0;
     if(w->buttons&&w->pointer_focus)desired=w->pointer_focus; /* implicit grab */
+    uint32_t fx=(uint32_t)((int64_t)x*256),fy=(uint32_t)((int64_t)y*256);
+    struct orux_wl_object *chosen=find(w,desired);
+    if(chosen&&(chosen->vp_current.source_set||chosen->vp_current.dest_set)&&chosen->vp_display_width&&chosen->vp_display_height){
+        fx=viewport_coordinate(x,chosen->vp_clip_x,chosen->vp_geometry.logical_width,chosen->vp_display_width);
+        fy=viewport_coordinate(y,chosen->vp_clip_y,chosen->vp_geometry.logical_height,chosen->vp_display_height);
+    }
     for(unsigned i=0;i<ORUX_WL_OBJECTS;i++)if(w->objects[i].id&&w->objects[i].type==POINTER){
         uint32_t id=w->objects[i].id;uint8_t p[16];
         if(w->pointer_focus&&w->pointer_focus!=desired){put(p,++w->serial);put(p+4,w->pointer_focus);if(!event(emit,ctx,id,1,p,8))return false;}
-        if(desired&&w->pointer_focus!=desired){put(p,++w->serial);put(p+4,desired);put(p+8,(uint32_t)(x*256));put(p+12,(uint32_t)(y*256));if(!event(emit,ctx,id,0,p,16))return false;}
-        if(desired){put(p,time);put(p+4,(uint32_t)(x*256));put(p+8,(uint32_t)(y*256));if(!event(emit,ctx,id,2,p,12))return false;
+        if(desired&&w->pointer_focus!=desired){put(p,++w->serial);put(p+4,desired);put(p+8,fx);put(p+12,fy);if(!event(emit,ctx,id,0,p,16))return false;}
+        if(desired){put(p,time);put(p+4,fx);put(p+8,fy);if(!event(emit,ctx,id,2,p,12))return false;
             for(unsigned b=0;b<3;b++)if((buttons^w->buttons)&(1u<<b)){
                 put(p,++w->serial);input_serial(w,w->serial);put(p+4,time);put(p+8,272+b);put(p+12,(buttons&(1u<<b))?1u:0u);
                 if(!event(emit,ctx,id,3,p,16))return false;
@@ -630,6 +772,7 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
         if(!bound_object) return false;
         bound_object->version=(uint8_t)version;
         if(bound_object->type==DATA_MANAGER&&!w->clip_set)return false;
+        if(bound_object->type==VIEWPORTER&&!w->snapshot_allocate)return false;
         if(bound_object->type==FOREIGN_MANAGER){
             if(!w->foreign_action)return false;
             if(++w->next_foreign_epoch==0)++w->next_foreign_epoch;
@@ -642,6 +785,30 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
             return version<2||event(emit,ctx,object_id,1,name,12);
         }
         return g!=2||(value(emit,ctx,object_id,0,0)&&value(emit,ctx,object_id,0,1));
+    } else if(o->type==VIEWPORTER){
+        if(op==0&&!argc)return destroy(o,emit,ctx);
+        if(op==1&&argc==8){
+            struct orux_wl_object *s=find(w,u32(a+4));
+            if(!s||s->type!=SURFACE)return false;
+            if(s->viewport_id)return viewport_error(emit,ctx,o->id,0,"surface already has viewport");
+            struct orux_wl_object *vp=create(w,id,VIEWPORT);if(!vp)return false;
+            vp->parent=s->id;s->viewport_id=id;return true;
+        }
+    } else if(o->type==VIEWPORT){
+        struct orux_wl_object *s=find(w,o->parent);
+        if(op==0&&!argc){
+            if(s&&s->type==SURFACE&&s->viewport_id==o->id){s->viewport_id=0;s->vp_pending=(struct orux_vp_state){0};s->vp_dirty=true;}
+            return destroy(o,emit,ctx);
+        }
+        if(!s||s->type!=SURFACE||s->viewport_id!=o->id)return viewport_error(emit,ctx,o->id,3,"surface no longer exists");
+        if(op==1&&argc==16){
+            if(!orux_vp_source(&s->vp_pending,(int32_t)id,(int32_t)u32(a+4),(int32_t)u32(a+8),(int32_t)u32(a+12)))return viewport_error(emit,ctx,o->id,0,"invalid source rectangle");
+            s->vp_dirty=true;return true;
+        }
+        if(op==2&&argc==8){
+            if(!orux_vp_destination(&s->vp_pending,(int32_t)id,(int32_t)u32(a+4)))return viewport_error(emit,ctx,o->id,0,"invalid destination size");
+            s->vp_dirty=true;return true;
+        }
     } else if(o->type==FOREIGN_MANAGER){
         if(op==0&&!argc)return event(emit,ctx,o->id,1,NULL,0)&&destroy(o,emit,ctx);
     } else if(o->type==FOREIGN_HANDLE){
@@ -749,7 +916,12 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
         struct orux_wl_object *child=find(w,o->attached);
         if(op==0&&!argc){
             subsurface_hide(w,o,frame,ctx);
-            if(child){subsurface_hide_children(w,child->id,frame,ctx,0);child->parent=0;}
+            if(child){subsurface_hide_children(w,child->id,frame,ctx,0);child->parent=0;
+                struct orux_wl_object *cached=find(w,child->sub_cached_buffer);
+                if(cached&&cached->type==BUFFER&&cached->id!=o->sub_buffer&&!event(emit,ctx,cached->id,0,0,0))return false;
+                queued_snapshot_drop(w,child);child->sub_cached_buffer=0;child->sub_cached_attach=false;
+                child->vp_cached_dirty=false;child->cached_scale=0;}
+
             if(!subsurface_release(w,o,emit,ctx))return false;
             return destroy(o,emit,ctx);
         }
@@ -806,6 +978,8 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
                dead surface after the corresponding delete_id. */
             if(w->pointer_focus==o->id){w->pointer_focus=0;w->buttons=0;}
             if(w->focused==o->id)w->focused=0;
+            struct orux_wl_object *vp=find(w,o->viewport_id);if(vp&&vp->type==VIEWPORT)vp->parent=0;
+            surface_snapshot_drop(w,o);queued_snapshot_drop(w,o);
             return frame_callbacks(w,o,false,emit,ctx)&&destroy(o,emit,ctx);
         }
         if(op==1&&argc==12) {struct orux_wl_object *b=find(w,id); if(id&&(!b||b->type!=BUFFER)) return false;o->attached=id;o->pending_attach=true;return true;}
@@ -816,10 +990,32 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
             if(!frame_commit_callbacks(w,o))return false;
             struct orux_wl_object *role=o->parent?find(w,o->parent):0;
             if(role&&role->type==SUBSURFACE){
+                if(o->vp_dirty){o->vp_cached=o->vp_pending;o->vp_cached_dirty=true;o->vp_dirty=false;}
+                if(o->pending_scale){o->cached_scale=o->pending_scale;o->pending_scale=0;}
+                if(!subsurface_stage(w,role,o,emit,ctx))return false;
+                const struct orux_vp_state *vp=o->vp_cached_dirty?&o->vp_cached:&o->vp_current;
+                unsigned scale=o->cached_scale?o->cached_scale:o->scale;
+                unsigned bw=o->width,bh=o->height;
+                if(o->sub_cached_attach){
+                    if(w->snapshot_allocate){bw=o->sub_snapshot.width;bh=o->sub_snapshot.height;}
+                    else{struct orux_wl_object *b=find(w,o->sub_cached_buffer);bw=b?b->width:0;bh=b?b->height:0;}
+                }
+                struct orux_vp_geometry pending_geo;
+                if(!viewport_resolve(vp,bw,bh,scale,&pending_geo,emit,ctx,o->viewport_id))return false;
                 role->sub_cached=true;
                 if(subsurface_synced(w,role))return true;
                 return subsurface_apply(w,role,emit,frame,ctx)&&subsurface_children(w,o->id,emit,frame,ctx,0);
             }
+            bool vp_changed=o->vp_dirty;
+            if(vp_changed){o->vp_current=o->vp_pending;o->vp_dirty=false;}
+            if(o->pending_scale){o->scale=o->pending_scale;o->pending_scale=0;
+                if(o->vp_current.source_set||o->vp_current.dest_set)vp_changed=true;}
+            const struct orux_wl_object *new_buffer=o->attached?find(w,o->attached):NULL;
+            if(o->attached&&(!new_buffer||new_buffer->type!=BUFFER))return false;
+            if(o->pending_attach){
+                if(!surface_viewport(o,new_buffer,emit,ctx))return false;
+                if(!surface_snapshot(w,o,new_buffer))return viewport_error(emit,ctx,1,2,"viewport snapshot budget exhausted");
+            }else if(vp_changed&&o->pixels&&!surface_viewport(o,o,emit,ctx))return false;
             bool layer=role&&role->type==LAYER_SURFACE;
             struct orux_wl_object *xdg_child=role&&role->type==XDG_SURFACE?find(w,role->parent):NULL;
             bool popup=xdg_child&&xdg_child->type==XDG_POPUP;
@@ -844,8 +1040,8 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
                 xdg_child->decoration_effective=xdg_child->decoration_acked;
                 xdg_child->decoration_acked=0;
             }
-            if(o->attached) {
-                struct orux_wl_object *b=find(w,o->attached);if(!b||b->type!=BUFFER) return false;
+            if(o->attached||(vp_changed&&o->pixels)) {
+                const struct orux_wl_object *b=o->attached?new_buffer:o;
                 if(!o->entered) {
                     for(unsigned i=0;i<ORUX_WL_OBJECTS;i++) if(w->objects[i].id&&w->objects[i].type==OUTPUT) {
                         if(!value(emit,ctx,o->id,0,w->objects[i].id))return false;
@@ -879,6 +1075,7 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
                         if(!w->external_focus&&!orux_wl_focus(w,o->id,emit,ctx))return false;
                     }
                     w->frame_surface=o->id;w->frame_layer=popup?3:layer?role->layer:0;
+                    frame_crop(w,o);viewport_display(o,width,height,0,0);
                     if(popup){
                         int64_t px=xdg_child->popup_x,py=xdg_child->popup_y;
                         int64_t right=px+width,bottom=py+height;
@@ -886,14 +1083,19 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
                         unsigned ex=right>800?800:right<0?0:(unsigned)right;
                         unsigned ey=bottom>600?600:bottom<0?0:(unsigned)bottom;
                         if(ex>vx&&ey>vy){
+                            viewport_display(o,width,height,(unsigned)(vx-px),(unsigned)(vy-py));
                             unsigned sx=((unsigned)(vx-px)*b->width/width),sy=((unsigned)(vy-py)*b->height/height);
                             unsigned sx1=((unsigned)(ex-px)*b->width/width),sy1=((unsigned)(ey-py)*b->height/height);
-                            if(sx1>sx&&sy1>sy)frame(ctx,b->pixels+(size_t)sy*b->stride+sx*4,sx1-sx,sy1-sy,b->stride,
+                            if(w->frame_cropped){
+                                frame_clip(w,(unsigned)(vx-px),(unsigned)(vy-py),(unsigned)(ex-px),(unsigned)(ey-py),width,height);
+                                frame(ctx,b->pixels,b->width,b->height,b->stride,vx,vy,ex-vx,ey-vy,true,b->format==1);
+                            }else if(sx1>sx&&sy1>sy)frame(ctx,b->pixels+(size_t)sy*b->stride+sx*4,sx1-sx,sy1-sy,b->stride,
                                                    vx,vy,ex-vx,ey-vy,true,b->format==1);
                         }
                     }else frame(ctx,b->pixels,b->width,b->height,b->stride,x,y,width,height,layer,b->format==1);
+                    w->frame_cropped=false;
                 }
-                if(!event(emit,ctx,b->id,0,0,0)) return false;
+                if(o->attached&&!event(emit,ctx,b->id,0,0,0)) return false;
                 o->attached=0;
             }
             o->pending_attach=false;
@@ -901,7 +1103,7 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
             return subsurface_children(w,o->id,emit,frame,ctx,0);
         }
         if(op==7&&argc==4&&o->version>=2)return id==0; /* normal transform */
-        if(op==8&&argc==4&&o->version>=3&&id>=1&&id<=4){o->scale=id;return true;}
+        if(op==8&&argc==4&&o->version>=3&&id>=1&&id<=4){o->pending_scale=id;return true;}
         if(op==9&&argc==16&&o->version>=4)return true;
     } else if(o->type==LAYER_SHELL&&op==1&&!argc&&o->version>=3) {
         return destroy(o,emit,ctx);

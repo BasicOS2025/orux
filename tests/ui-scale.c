@@ -35,5 +35,17 @@ int main(void){
     uint8_t xrgb[4]={0x11,0x22,0x33,0};
     uint32_t opaque=0;
     assert(ui_scale_bgra_cache(xrgb,1,1,4,true,&opaque,1,1,map)&&opaque==0xff332211u);
+    uint32_t crop[2]={0};
+    assert(ui_scale_bgra_rect_cache(source,2,2,12,false,256,0,256,512,crop,1,2,map));
+    assert(crop[0]==0xff0000ffu&&crop[1]==0xffff0000u);
+    assert(!ui_scale_bgra_rect_cache(source,2,2,12,false,256,0,256,512,crop,1,2,map));
+    uint32_t half=0;
+    assert(ui_scale_bgra_rect_cache(alpha,2,1,8,false,128,0,256,256,&half,1,1,map)&&half==0x80800000u);
+    assert(!ui_scale_bgra_rect_cache(source,2,2,12,false,UINT32_MAX,0,512,256,crop,1,2,map));
+    assert(crop[0]==0xff0000ffu&&crop[1]==0xffff0000u);
+    uint32_t red_only[3]={0};
+    assert(ui_scale_bgra_rect_cache(alpha,2,1,8,false,256,0,256,256,red_only,3,1,map));
+    assert(red_only[0]==0xffff0000u&&red_only[1]==0xffff0000u&&red_only[2]==0xffff0000u);
+    puts("UI_VIEWPORT_FRACTIONAL_CROP_OK");
     puts("UI_BILINEAR_PREMULTIPLIED_OK");
 }

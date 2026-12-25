@@ -178,6 +178,10 @@ verify-native:
 	build/check/exec-reuse-test
 	$(CC) -std=c11 -Wall -Wextra -Werror src/wayland.c tests/wayland.c -o build/check/wayland-test
 	build/check/wayland-test
+	$(CC) -std=c11 -Wall -Wextra -Werror tests/wayland-viewport.c -o build/check/wayland-viewport-test
+	build/check/wayland-viewport-test
+	$(CC) -std=c11 -Wall -Wextra -Werror src/wayland.c tests/wayland-viewport-wire.c -o build/check/wayland-viewport-wire-test
+	build/check/wayland-viewport-wire-test
 	$(CC) -std=c11 -Wall -Wextra -Werror src/wayland.c tests/wayland-shm-grow.c -o build/check/wayland-shm-grow-test
 	build/check/wayland-shm-grow-test
 	$(CC) -std=c11 -Wall -Wextra -Werror src/wayland.c tests/wayland-foreign.c -o build/check/wayland-foreign-test

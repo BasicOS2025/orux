@@ -719,7 +719,7 @@ void ui_guest_frame(const uint8_t *pixels,unsigned w,unsigned h,unsigned channel
     ui_draw();
 }
 bool ui_guest_wayland_frame(const uint8_t *pixels,unsigned w,unsigned h,unsigned stride,bool opaque,
-                            unsigned client,unsigned surface,bool server_decorated,bool maximized,bool minimized,const char *title) {
+                            unsigned client,unsigned surface,bool server_decorated,bool maximized,bool minimized,const char *title,const struct orux_vp_geometry *crop) {
     if (!pixels||!w||!h||w>4096||h>4096||stride<w*4u||!client||!surface)return false;
     int old_active=uiw_active(&guest_windows);
     int slot=uiw_present(&guest_windows,client,surface);
@@ -734,7 +734,10 @@ bool ui_guest_wayland_frame(const uint8_t *pixels,unsigned w,unsigned h,unsigned
     const char *name=title&&*title?title:tr("Uygulama","Application");
     bool changed=guest_frame_slot!=slot||f->server_decorated!=server_decorated||!eq(f->title,name);
     f->server_decorated=server_decorated;f->maximized=maximized;strcopy(f->title,name,sizeof(f->title));
-    for (unsigned y=0;y<600;y++)
+    if(crop){
+        if(ui_scale_bgra_rect_cache(pixels,w,h,stride,opaque,crop->x,crop->y,crop->width,crop->height,
+                                    f->pixels,800,600,guest_scale_x))changed=true;
+    }else for (unsigned y=0;y<600;y++)
         for (unsigned x=0;x<800;x++) {
             const uint8_t *bgra=pixels+(y*h/600)*stride+(x*w/800)*4;
             uint32_t value=((uint32_t)(opaque?255:bgra[3])<<24)|((uint32_t)bgra[2]<<16)|((uint32_t)bgra[1]<<8)|bgra[0];
@@ -773,7 +776,7 @@ void ui_guest_wayland_drop_surface(unsigned client,unsigned surface){
 }
 void ui_guest_wayland_layer(const uint8_t *pixels,unsigned w,unsigned h,unsigned stride,
                             unsigned x,unsigned y,unsigned dw,unsigned dh,bool opaque,
-                            unsigned client,unsigned surface,unsigned order,unsigned root) {
+                            unsigned client,unsigned surface,unsigned order,unsigned root,const struct orux_vp_geometry *crop) {
     if(!pixels||!w||!h||w>4096||h>4096||stride<w*4u||!dw||!dh||
        x>800||y>600||dw>800-x||dh>600-y||!client||!surface||order>5)return;
     unsigned slot=GUEST_LAYERS,free_slot=GUEST_LAYERS;
@@ -808,7 +811,10 @@ void ui_guest_wayland_layer(const uint8_t *pixels,unsigned w,unsigned h,unsigned
     entry->client=client;entry->surface=surface;entry->order=order;entry->root=root;
     entry->x=x;entry->y=y;entry->w=dw;entry->h=dh;
     entry->px=px;entry->py=py;entry->pw=pw;entry->ph=ph;
-    if(ui_scale_bgra_cache(pixels,w,h,stride,opaque,guest_layer_pool+entry->offset,pw,ph,guest_scale_x))changed=true;
+    if(crop){
+        if(ui_scale_bgra_rect_cache(pixels,w,h,stride,opaque,crop->x,crop->y,crop->width,crop->height,
+                                    guest_layer_pool+entry->offset,pw,ph,guest_scale_x))changed=true;
+    }else if(ui_scale_bgra_cache(pixels,w,h,stride,opaque,guest_layer_pool+entry->offset,pw,ph,guest_scale_x))changed=true;
     if(changed){dirty=true;ui_draw();}
 }
 static bool guest_desktop_visible(void){

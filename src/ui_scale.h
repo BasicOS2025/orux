@@ -62,4 +62,44 @@ static inline bool ui_scale_bgra_cache(const uint8_t *src,unsigned sw,unsigned s
     }
     return changed;
 }
+/* A source rectangle in 24.8 buffer coordinates. Sample pixel centers
+   directly rather than round fractional edges or create a second scaled
+   image. Clamp at the actual buffer edge, not an unvalidated client rect. */
+static inline struct ui_scale_axis ui_scale_rect_axis(unsigned pixel,unsigned source,unsigned target,
+                                                      uint32_t origin,uint32_t span){
+    uint64_t center=(uint64_t)origin+((uint64_t)(2u*pixel+1u)*span)/(2u*target);
+    /* Clamp filter taps to source-rectangle pixel centers. For a narrow
+       fractional rectangle, sample its center rather than bleed adjacent
+       content outside an integer crop. */
+    uint32_t margin=span<256u?span/2u:128u;
+    uint64_t first=(uint64_t)origin+margin,last=(uint64_t)origin+span-margin;
+    if(center<first)center=first;
+    if(center>last)center=last;
+    uint64_t end=(uint64_t)(source-1u)*256u;
+    uint64_t q=center>128u?center-128u:0;
+    if(q>=end)return (struct ui_scale_axis){source-1u,source-1u,0};
+    return (struct ui_scale_axis){(unsigned)(q>>8),(unsigned)(q>>8)+1u,(unsigned)(q&255u)};
+}
+static inline bool ui_scale_bgra_rect_cache(const uint8_t *src,unsigned sw,unsigned sh,unsigned stride,bool opaque,
+        uint32_t sx,uint32_t sy,uint32_t s_width,uint32_t s_height,uint32_t *dst,unsigned dw,unsigned dh,
+        struct ui_scale_axis *xmap){
+    if(!src||!dst||!xmap||!sw||!sh||!dw||!dh||sw>4096||sh>4096||dw>4096||dh>4096||stride<sw*4u||
+       !s_width||!s_height||(uint64_t)sx+s_width>(uint64_t)sw*256u||(uint64_t)sy+s_height>(uint64_t)sh*256u)return false;
+    if(!sx&&!sy&&s_width==sw*256u&&s_height==sh*256u)
+        return ui_scale_bgra_cache(src,sw,sh,stride,opaque,dst,dw,dh,xmap);
+    bool changed=false;
+    for(unsigned x=0;x<dw;x++)xmap[x]=ui_scale_rect_axis(x,sw,dw,sx,s_width);
+    for(unsigned y=0;y<dh;y++){
+        struct ui_scale_axis ay=ui_scale_rect_axis(y,sh,dh,sy,s_height);
+        const uint8_t *top=src+(size_t)ay.lo*stride,*bottom=src+(size_t)ay.hi*stride;
+        for(unsigned x=0;x<dw;x++){
+            struct ui_scale_axis ax=xmap[x];
+            uint32_t a=ui_bgra_pixel(top+ax.lo*4u,opaque),b=ui_bgra_pixel(top+ax.hi*4u,opaque);
+            uint32_t c=ui_bgra_pixel(bottom+ax.lo*4u,opaque),d=ui_bgra_pixel(bottom+ax.hi*4u,opaque);
+            uint32_t color=ui_mix_premul(ui_mix_premul(a,b,ax.weight),ui_mix_premul(c,d,ax.weight),ay.weight);
+            if(dst[y*dw+x]!=color){dst[y*dw+x]=color;changed=true;}
+        }
+    }
+    return changed;
+}
 #endif
