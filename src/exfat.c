@@ -71,10 +71,11 @@ bool exfat_read(const struct exfat_node *node,uint64_t offset,void *buffer,size_
     size_t initialized=bytes;
     if (initialized>node->valid-offset) initialized=(size_t)(node->valid-offset);
     uint32_t cluster=node->cluster;
-    unsigned shift=0;
-    for (unsigned n=volume.stride*DISK_SECTOR;n>1;n>>=1) ++shift;
+    unsigned shift=0,cluster_bytes=volume.stride*DISK_SECTOR;
+    for (unsigned n=cluster_bytes;n>1;n>>=1) ++shift;
     uint64_t skipped=offset>>shift;
     if (skipped>=volume.count) return false;
+    unsigned visited=(unsigned)skipped;
     if (node->contiguous) {
         if (skipped>UINT32_MAX-cluster) return false;
         cluster+=(uint32_t)skipped;
@@ -82,45 +83,60 @@ bool exfat_read(const struct exfat_node *node,uint64_t offset,void *buffer,size_
         if (!cluster_valid(cluster)) return false;
         cluster=next_cluster(cluster);
     }
-    unsigned within=(unsigned)(offset&((1u<<shift)-1));
-    unsigned visited=0;
-    uint8_t *out=buffer, sector[DISK_SECTOR];
-    while (initialized&&cluster_valid(cluster)&&visited++<volume.count) {
+    unsigned within=(unsigned)(offset&(cluster_bytes-1));
+    uint8_t *out=buffer,sector[DISK_SECTOR];
+    while(initialized&&cluster_valid(cluster)&&visited<volume.count){
         uint64_t start=volume.heap+(uint64_t)(cluster-2)*volume.stride;
-        /* Contiguous files can cross cluster boundaries without a FAT walk.
-         * Read only initialized, aligned sectors; never read outside the volume. */
-        if (volume.read_many&&node->contiguous&&within%DISK_SECTOR==0&&initialized>=DISK_SECTOR) {
-            uint64_t available=(uint64_t)(volume.count-(cluster-2))*volume.stride-within/DISK_SECTOR;
-            size_t full=initialized/DISK_SECTOR;
-            if ((uint64_t)full>available) return false;
-            while (full) {
-                unsigned n=full>8192?8192:(unsigned)full;
-                if (!volume.read_many(start+within/DISK_SECTOR,out,n)) return false;
-                size_t advance=(size_t)n*DISK_SECTOR;
-                out+=advance; initialized-=advance; full-=n;
-                uint64_t next=(uint64_t)within+advance;
-                cluster+=(uint32_t)(next/(volume.stride*DISK_SECTOR));
-                within=(unsigned)(next%(volume.stride*DISK_SECTOR));
-                start=volume.heap+(uint64_t)(cluster-2)*volume.stride;
-            }
-            if (!initialized) break;
-            if (!cluster_valid(cluster)) return false;
-        }
-        for (unsigned i=within/DISK_SECTOR;initialized&&i<volume.stride;++i) {
-            unsigned first=within%DISK_SECTOR;
+        unsigned first=within%DISK_SECTOR;
+        size_t advance;
+        if(first||initialized<DISK_SECTOR){
+            /* Unaligned first or last sector is the only partial copy. */
             unsigned chunk=DISK_SECTOR-first;
-            if (chunk>initialized) chunk=(unsigned)initialized;
-            if (first==0&&chunk==DISK_SECTOR) {
-                if (!volume.read(start+i,out)) return false;
-            } else {
-                if (!volume.read(start+i,sector)) return false;
-                memcpy(out,sector+first,chunk);
+            if(chunk>initialized)chunk=(unsigned)initialized;
+            if(!volume.read(start+within/DISK_SECTOR,sector))return false;
+            memcpy(out,sector+first,chunk);advance=chunk;
+        }else if(volume.read_many){
+            size_t full=initialized/DISK_SECTOR;
+            unsigned limit=full>8192?8192:(unsigned)full;
+            unsigned remain=volume.stride-within/DISK_SECTOR;
+            unsigned n=limit<remain?limit:remain;
+            if(node->contiguous){
+                uint64_t available=(uint64_t)(volume.count-(cluster-2))*volume.stride-within/DISK_SECTOR;
+                if((uint64_t)full>available)return false;
+                n=limit;
+            }else{
+                /* A FAT-chained file may still contain long adjacent runs.
+                   Follow and validate each transition before coalescing.
+                   Never read a gap, an uninitialized tail, or an unknown
+                   next cluster. A nonadjacent link ends this transfer. */
+                uint32_t last=cluster;
+                while(n<limit&&visited+(last-cluster)+1<volume.count){
+                    uint32_t next=next_cluster(last);
+                    if(!cluster_valid(next)||next!=last+1)break;
+                    unsigned count=limit-n;
+                    if(count>volume.stride)count=volume.stride;
+                    n+=count;last=next;
+                }
             }
-            out+=chunk; initialized-=chunk; within=0;
+            if(!volume.read_many(start+within/DISK_SECTOR,out,n))return false;
+            advance=(size_t)n*DISK_SECTOR;
+        }else{
+            if(!volume.read(start+within/DISK_SECTOR,out))return false;
+            advance=DISK_SECTOR;
         }
-        if (initialized) cluster=node->contiguous?cluster+1:next_cluster(cluster);
+        out+=advance;initialized-=advance;
+        if(!initialized)break;
+        uint64_t position=(uint64_t)within+advance;
+        unsigned crossed=(unsigned)(position/cluster_bytes);
+        within=(unsigned)(position%cluster_bytes);
+        if(crossed){
+            visited+=crossed;
+            if(visited>=volume.count)return false;
+            if(node->contiguous||within)cluster+=crossed;
+            else cluster=next_cluster(cluster+crossed-1);
+        }
     }
-    if (initialized) return false;
+    if(initialized)return false;
     memset(out,0,bytes-(size_t)(out-(uint8_t *)buffer));
     return true;
 }
