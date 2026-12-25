@@ -128,6 +128,15 @@ def main():
                 try: real=resolve_guest(path)
                 except (OSError,ValueError):continue
                 safe_copy(real,path.relative_to(source));queue.extend(needed(real))
+    if a.lxqt:
+        # Installing the link-time interface alone is not enough: Qt needs
+        # the separately packaged real Wayland layer-shell integration.
+        layer_plugin=target/"usr/lib/x86_64-linux-gnu/qt6/plugins/wayland-shell-integration/liblayer-shell.so"
+        if not layer_plugin.is_file() or layer_plugin.is_symlink():
+            raise SystemExit("Real LXQt Wayland support requires the signed Debian layer-shell-qt package in deps_root.")
+        with layer_plugin.open("rb") as f:
+            if f.read(4)!=b"\x7fELF":
+                raise SystemExit("Invalid LXQt layer-shell integration ELF.")
     manifest = Path(__file__).resolve().parents[1]/"assets/chrome-dependencies.tsv"
     for line in manifest.read_text().splitlines():
         if not line or line.startswith("#"):
