@@ -14813,6 +14813,25 @@ static void execute_source(const struct executable *source) {
     struct exfat_node runtime_dir;
     if(disk_system_stat("/tmp/orux-runtime",&runtime_dir)&&runtime_dir.directory) {
         elf_dir_record("/tmp/orux-runtime",runtime_dir.cluster,0700);
+        /* The kernel owns these exact private per-session directories.
+           exFAT directories persist across reboots, while guest stat
+           ownership and transient regular files are boot-local. Re-register
+           only the designated D-Bus paths, never arbitrary /tmp children.
+           Do not adopt a nonempty or unreadable physical activation directory. */
+        const char *base="/tmp/orux-runtime/dbus-1";
+        const char *services="/tmp/orux-runtime/dbus-1/services";
+        (void)disk_system_mkdir(base);
+        struct exfat_node base_dir,service_dir;
+        if(disk_system_stat(base,&base_dir)&&base_dir.directory){
+            (void)disk_system_mkdir(services);
+            if(disk_system_stat(services,&service_dir)&&service_dir.directory){
+                if(exfat_empty(&service_dir)){
+                    elf_dir_record(base,base_dir.cluster,0700);
+                    elf_dir_record(services,service_dir.cluster,0700);
+                    print("BASICOS_SESSION_DIRS_READY\n");
+                }else print("BasicOS: refusing stale physical D-Bus activation files\n");
+            }
+        }
     }
     /* Linux /proc/self/exe and AT_EXECFN must report an absolute guest
        executable path even when the shell found an installed basename. */
