@@ -12596,6 +12596,14 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     }
                 } else if (r[AX]==3) {
                     r[AX]=(uint64_t)(int64_t)(r[DI]>=ELF_FD_LIMIT?-9:elf_close_fd(vm,(unsigned)r[DI]));
+                } else if (r[AX]==221) { /* fadvise64: optional cache hints */
+                    /* The native disk and tmpfs caches manage their own bounded
+                       residency. POSIX advice is non-binding, not a write or
+                       a promise of residency. Match Linux validation order. */
+                    if(!elf_fd_valid(vm,(uint32_t)r[DI]))r[AX]=(int64_t)-9;
+                    else if(sid&&elf_sockets[sid-1].pipe)r[AX]=(int64_t)-29;
+                    else if((int64_t)r[DX]<0||(uint32_t)r[10]>5)r[AX]=(int64_t)-22;
+                    else r[AX]=0;
                 } else if (r[AX]==436) { /* close_range */
                     r[AX]=(uint64_t)(int64_t)elf_close_range(vm,(unsigned)r[DI],(unsigned)r[SI],(unsigned)r[DX]);
                 } else if (r[AX]==0||r[AX]==17||(r[AX]==45&&!r[8]&&!(r[10]&2))) {
