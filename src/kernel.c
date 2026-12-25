@@ -392,6 +392,7 @@ void shell_run(char *cmd) {
         if(wayland_guest_active())print("Native ELF probe needs the idle recovery shell.\n");
         else if(eq(arg,"tools"))print(native_tools_probe()?"NATIVE_TOOLS_PROBE_OK\n":"NATIVE_TOOLS_PROBE_FAIL\n");
         else if(eq(arg,"rust"))print(native_rust_probe()?"NATIVE_RUST_PROBE_OK\n":"NATIVE_RUST_PROBE_FAIL\n");
+        else if(eq(arg,"huge"))print(native_huge_probe()?"NATIVE_HUGE_PROBE_OK\n":"NATIVE_HUGE_PROBE_FAIL\n");
         else if(eq(arg,"parallel"))print(native_elf_parallel_probe()?"NATIVE_ELF_PARALLEL_PROBE_OK\n":"NATIVE_ELF_PARALLEL_PROBE_FAIL\n");
         else print(native_elf_probe()?"NATIVE_ELF_PROBE_OK\n":"NATIVE_ELF_PROBE_FAIL\n");
     }

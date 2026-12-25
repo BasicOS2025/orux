@@ -212,6 +212,100 @@ native_probe_io_start:
     syscall
     ud2
 native_probe_io_end:
+/* Fixed ring-3 test, not a user-supplied executable. */
+.global native_huge_start,native_huge_end,native_huge_write_fault_start,native_huge_write_fault_end
+.global native_huge_read_fault_start,native_huge_read_fault_end
+native_huge_start:
+    mov $9,%eax
+    xor %edi,%edi
+    mov $0x200000,%esi
+    mov $3,%edx
+    mov $2,%r10d
+    mov $3,%r8
+    xor %r9d,%r9d
+    syscall
+    movabs $0x4010000000,%rbx
+    cmp %rbx,%rax
+    jne native_huge_bad
+    cmpb $0x1a,(%rbx)
+    jne native_huge_bad
+    cmpb $0x3c,0x1fffff(%rbx)
+    jne native_huge_bad
+    /* Whole-file permission changes must not split the 2 MiB leaf. */
+    mov $10,%eax
+    mov %rbx,%rdi
+    mov $0x200000,%esi
+    mov $1,%edx
+    syscall
+    test %rax,%rax
+    jne native_huge_bad
+    mov $10,%eax
+    mov %rbx,%rdi
+    mov $0x200000,%esi
+    mov $3,%edx
+    syscall
+    test %rax,%rax
+    jne native_huge_bad
+    movb $0x6a,(%rbx)
+    movb $0x4b,0x1000(%rbx)
+    movb $0x7b,0x1fffff(%rbx)
+    mov $10,%eax
+    lea 0x1000(%rbx),%rdi
+    mov $4096,%esi
+    mov $1,%edx
+    syscall
+    test %rax,%rax
+    jne native_huge_bad
+    cmpb $0x4b,0x1000(%rbx)
+    jne native_huge_bad
+    mov $11,%eax
+    lea 0x2000(%rbx),%rdi
+    mov $4096,%esi
+    syscall
+    test %rax,%rax
+    jne native_huge_bad
+    cmpb $0x6a,(%rbx)
+    jne native_huge_bad
+    cmpb $0x7b,0x1fffff(%rbx)
+    jne native_huge_bad
+    mov $9,%eax
+    xor %edi,%edi
+    mov $4096,%esi
+    mov $1,%edx
+    mov $2,%r10d
+    mov $4,%r8
+    xor %r9d,%r9d
+    syscall
+    lea 0x200000(%rbx),%rdi
+    cmp %rax,%rdi
+    jne native_huge_bad
+    cmpb $0x5c,(%rax)
+    jne native_huge_bad
+    mov $60,%eax
+    xor %edi,%edi
+    syscall
+native_huge_bad:
+    mov $60,%eax
+    mov $1,%edi
+    syscall
+    ud2
+native_huge_end:
+native_huge_write_fault_start:
+    movabs $0x4010001000,%rax
+    movb $0xff,(%rax)
+    mov $60,%eax
+    xor %edi,%edi
+    syscall
+    ud2
+native_huge_write_fault_end:
+native_huge_read_fault_start:
+    movabs $0x4010002000,%rax
+    movb (%rax),%al
+    mov $60,%eax
+    xor %edi,%edi
+    syscall
+    ud2
+native_huge_read_fault_end:
 .global native_watch_loop_start,native_watch_loop_end
 native_watch_loop_start:
     jmp native_watch_loop_start

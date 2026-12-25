@@ -6,6 +6,9 @@
 #ifdef __x86_64__
 #include <cpuid.h>
 #define P 4096u
+#define HUGE (2u*1024u*1024u)
+#define PS UINT64_C(0x80)
+#define HUGE_MASK UINT64_C(0x000fffffffe00000)
 #define NATIVE_BASE UINT64_C(0x4000000000)
 #define POOL_BYTES (12u*1024u*1024u)
 #define MASK UINT64_C(0x000ffffffffff000)
@@ -28,7 +31,7 @@ struct fixture_state {
     uint64_t m_root[512] __attribute__((aligned(P)));
     uint64_t m_pdpt[512] __attribute__((aligned(P)));
     uint64_t m_pd[2][512] __attribute__((aligned(P)));
-    unsigned m_pages,m_table_count,m_phnum;
+    unsigned m_pages,m_table_count,m_phnum,m_huge_maps,m_huge_splits;
     uint64_t m_entry,m_phdr,m_heap_base,m_heap_end,m_mmap_next,m_tid_address,m_robust_address,m_interp_entry,m_interp_base;
     struct {bool used;unsigned file;uint64_t offset;} m_fdtable[16];
     bool m_stdio_open[3];
@@ -47,6 +50,8 @@ struct fixture_file {const uint8_t *data;size_t n;};
 static struct fixture_file modules[4];
 #define pool (states[selected].m_pool)
 #define pages (states[selected].m_pages)
+#define huge_maps (states[selected].m_huge_maps)
+#define huge_splits (states[selected].m_huge_splits)
 #define tables (states[selected].m_tables)
 #define table_count (states[selected].m_table_count)
 #define root (states[selected].m_root)
@@ -79,20 +84,42 @@ static uint64_t fixture_le64(const uint8_t*p){return (uint64_t)fixture_le32(p)|(
 static void put64(uint8_t*p,uint64_t n){for(unsigned i=0;i<8;i++)p[i]=(uint8_t)(n>>(8*i));}
 static void zero(void*p,size_t n){uint8_t*b=p;while(n--)*b++=0;}
 static bool allowed(uint64_t va){return (va>=ELF_MIN&&va<HEAP_MAX)||(va>=INTERP_MIN&&va<INTERP_MAX)||(va>=MMAP_MIN&&va<MMAP_MAX)||(va>=fixture_stack_min()&&va<STACK_MAX);}
-static uint64_t *pte(uint64_t va,bool create){
+static uint64_t *pde(uint64_t va){
     if(!allowed(va))return NULL;
-    unsigned a=(unsigned)((va-NATIVE_BASE)>>30),b=(unsigned)(va>>21)&511,c=(unsigned)(va>>12)&511;
-    if(a>1)return NULL;
-    if(!(pd[a][b]&U)){
+    unsigned a=(unsigned)((va-NATIVE_BASE)>>30),b=(unsigned)(va>>21)&511;
+    return a<2?&pd[a][b]:NULL;
+}
+/* The caller is changing a single small page. Demote an existing huge
+   mapping into 512 equivalent 4 KiB leaves before changing permissions. */
+static uint64_t *pte(uint64_t va,bool create){
+    uint64_t *d=pde(va);if(!d)return NULL;
+    if((*d&(PRESENT|PS))==(PRESENT|PS)){
+        if(table_count==16)return NULL;
+        uint64_t *t=tables[table_count++],old=*d;
+        uint64_t base=old&HUGE_MASK,flags=old&(PRESENT|U|W|NX|UINT64_C(0x60));
+        for(unsigned i=0;i<512;i++)t[i]=(base+(uint64_t)i*P)|flags;
+        *d=(uintptr_t)t|7;
+        __asm__ volatile("invlpg (%0)"::"r"(va):"memory");
+        ++huge_splits;
+    }
+    if(!(*d&U)){
         if(!create||table_count==16)return NULL;
         uint64_t *t=tables[table_count++];
-        zero(t,P);pd[a][b]=(uintptr_t)t|7;
+        zero(t,P);*d=(uintptr_t)t|7;
     }
-    uint64_t *table=(void *)(uintptr_t)(pd[a][b]&MASK);
-    return &table[c];
+    return &((uint64_t *)(uintptr_t)(*d&MASK))[(va>>12)&511];
+}
+static uint64_t leaf(uint64_t va,bool *large){
+    uint64_t *d=pde(va);*large=false;
+    if(!d||!(*d&PRESENT))return 0;
+    if(*d&PS){*large=true;return *d;}
+    if(!(*d&U))return 0;
+    return ((const uint64_t *)(uintptr_t)(*d&MASK))[(va>>12)&511];
 }
 static bool map_page_replace(uint64_t va,unsigned prot,bool replace){
     if((prot&6)==6||va%P)return false;
+    bool large;
+    if(leaf(va,&large)&&!replace)return false;
     uint64_t *p=pte(va,true);if(!p||(*p&&!replace)||pages>=fixture_pool_bytes/P)return false;
     uint8_t *b=pool+pages++*P;zero(b,P);
     *p=(uintptr_t)b|PRESENT|(prot?U:0)|(prot&2?W:0)|(prot&4?0:NX);
@@ -100,31 +127,45 @@ static bool map_page_replace(uint64_t va,unsigned prot,bool replace){
     return true;
 }
 static bool map_page(uint64_t va,unsigned prot){return map_page_replace(va,prot,false);}
-static uint8_t *user_ptr(uint64_t va,bool write){
-    uint64_t *p=pte(va,false);
-    if(!p||!(*p&PRESENT)||!(*p&U)||(write&&!(*p&W)))return NULL;
-    return (uint8_t *)(uintptr_t)((*p&MASK)+(va&(P-1)));
+static bool map_large(uint64_t va,unsigned prot){
+    if((prot&6)==6||!prot||(va&(HUGE-1))||va>UINT64_MAX-HUGE||
+       !allowed(va+HUGE-1)||pages>fixture_pool_bytes/P||fixture_pool_bytes/P-pages<HUGE/P)return false;
+    uint64_t *d=pde(va);uint8_t *b=pool+(size_t)pages*P;
+    if(!d||*d||((uintptr_t)b&(HUGE-1)))return false;
+    zero(b,HUGE);pages+=HUGE/P;
+    *d=(uintptr_t)b|PRESENT|U|PS|(prot&2?W:0)|(prot&4?0:NX);
+    __asm__ volatile("invlpg (%0)"::"r"(va):"memory");
+    ++huge_maps;return true;
 }
+static uint8_t *physical_ptr(uint64_t va,bool user,bool write,size_t *span){
+    bool large;uint64_t p=leaf(va,&large);
+    if(!(p&PRESENT)||(user&&(!(p&U)||(write&&!(p&W)))))return NULL;
+    uint64_t mask=large?HUGE_MASK:MASK,offset=va&((large?HUGE:P)-1);
+    if(span)*span=(large?HUGE:P)-(size_t)offset;
+    return (uint8_t *)(uintptr_t)((p&mask)+offset);
+}
+static uint8_t *user_ptr(uint64_t va,bool write){return physical_ptr(va,true,write,NULL);}
 static bool copyout(uint64_t va,const void *in,size_t n){
     const uint8_t *s=in;if(n>UINT64_MAX-va)return false;
-    for(size_t i=0;i<n;i++){uint8_t *d=user_ptr(va+i,true);if(!d)return false;*d=s[i];}
+    while(n){size_t span;uint8_t *d=physical_ptr(va,true,true,&span);if(!d)return false;
+        if(span>n)span=n;
+        memcpy(d,s,span);va+=span;s+=span;n-=span;}
     return true;
 }
 static bool copyin(void *out,uint64_t va,size_t n){
     uint8_t *d=out;if(n>UINT64_MAX-va)return false;
-    for(size_t i=0;i<n;i++){uint8_t *s=user_ptr(va+i,false);if(!s)return false;d[i]=*s;}
+    while(n){size_t span;uint8_t *s=physical_ptr(va,true,false,&span);if(!s)return false;
+        if(span>n)span=n;
+        memcpy(d,s,span);va+=span;d+=span;n-=span;}
     return true;
 }
 /* Loader may populate its own user pages through the supervisor alias.
    Ring3 never receives access to that alias. */
 static bool load_copy(uint64_t va,const uint8_t *s,size_t n){
     if(n>UINT64_MAX-va)return false;
-    for(size_t i=0;i<n;i++){
-        uint64_t *p=pte(va+i,false);
-        if(!p||!(*p&PRESENT))return false;
-        uint8_t *d=(uint8_t *)(uintptr_t)((*p&MASK)+((va+i)&(P-1)));
-        *d=s[i];
-    }
+    while(n){size_t span;uint8_t *d=physical_ptr(va,false,false,&span);if(!d)return false;
+        if(span>n)span=n;
+        memcpy(d,s,span);va+=span;s+=span;n-=span;}
     return true;
 }
 static bool mapped_range(uint64_t va,size_t n,bool write){
@@ -363,8 +404,16 @@ static long fixture_dispatch(uint64_t nr,uint64_t a,uint64_t b,uint64_t c,uint64
         uint64_t size=(b+P-1)&~(uint64_t)(P-1),start=fixed?a:mmap_next;
         if((start&(P-1))||start<MMAP_MIN||start>MMAP_MAX||size>MMAP_MAX-start)return -12;
         if(file>=0&&f>modules[file].n)return -22;
-        for(uint64_t x=start;x<start+size;x+=P)
+        /* Full, aligned spans only. For file mappings, never choose a huge
+           leaf for bytes beyond the actual file, including a partial tail. */
+        uint64_t eligible=anon?b:modules[file].n-f;
+        if(eligible>b)eligible=b;
+        for(uint64_t x=start;x<start+size;){
+            uint64_t offset=x-start;
+            if(!fixed&&eligible>=offset&&eligible-offset>=HUGE&&size-offset>=HUGE&&map_large(x,(unsigned)c)){x+=HUGE;continue;}
             if(!map_page_replace(x,(unsigned)c,fixed))return -12;
+            x+=P;
+        }
         if(file>=0){
             uint64_t available=modules[file].n-f;if(available>b)available=b;
             if(!load_copy(start,modules[file].data+f,(size_t)available))return -14;
@@ -373,7 +422,17 @@ static long fixture_dispatch(uint64_t nr,uint64_t a,uint64_t b,uint64_t c,uint64
         return (long)start;}
     case 11:{
         if((a&(P-1))||!b||a<MMAP_MIN||a>=MMAP_MAX||b>MMAP_MAX-a)return -22;
-        for(uint64_t x=a;x<a+b;x+=P){uint64_t*p=pte(x,false);if(p)*p=0;__asm__ volatile("invlpg (%0)"::"r"(x):"memory");}return 0;}
+        uint64_t end=a+b;
+        for(uint64_t x=a;x<end;){
+            uint64_t *d=pde(x);
+            if(d&&(*d&PS)&&!(x&(HUGE-1))&&end-x>=HUGE){*d=0;__asm__ volatile("invlpg (%0)"::"r"(x):"memory");x+=HUGE;continue;}
+            bool large;uint64_t mapped=leaf(x,&large);
+            uint64_t *p=pte(x,false);
+            if(mapped&&large&&!p)return -12;
+            if(p)*p=0;
+            __asm__ volatile("invlpg (%0)"::"r"(x):"memory");x+=P;
+        }
+        return 0;}
     case 2:return open_file(a,b);
     case 257:if((int32_t)a!=-100)return -9;return open_file(b,c);
     case 0:{int file=fd_file(a);if(file<0)return -9;return file_read(a,b,c,fdtable[a-3].offset,true);}
@@ -402,8 +461,25 @@ static long fixture_dispatch(uint64_t nr,uint64_t a,uint64_t b,uint64_t c,uint64
     case 10:{
         if((a&(P-1))||!b||b>UINT64_MAX-a||(c&~7u)||(c&6)==6)return -22;
         uint64_t end=a+b;
-        for(uint64_t x=a;x<end;x+=P){uint64_t*p=pte(x,false);if(!p||!(*p&PRESENT))return -12;}
-        for(uint64_t x=a;x<end;x+=P){uint64_t*p=pte(x,false);if(!c)*p=(*p&MASK)|PRESENT|NX;else*p=(*p&MASK)|PRESENT|U|(c&2?W:0)|(c&4?0:NX);__asm__ volatile("invlpg (%0)"::"r"(x):"memory");}
+        for(uint64_t x=a;x<end;x+=P){bool large;if(!(leaf(x,&large)&PRESENT))return -12;}
+        /* Full large leaves keep their granularity. Preflight only partial
+           changes, which must preserve neighboring 4 KiB permissions. */
+        for(uint64_t x=a;x<end;){
+            uint64_t *d=pde(x);
+            if(d&&(*d&PS)&&!(x&(HUGE-1))&&end-x>=HUGE){x+=HUGE;continue;}
+            if(!pte(x,false))return -12;
+            x+=P;
+        }
+        uint64_t flags=PRESENT|(c?U:0)|(c&2?W:0)|(c&4?0:NX);
+        for(uint64_t x=a;x<end;){
+            uint64_t *d=pde(x);
+            if(d&&(*d&PS)&&!(x&(HUGE-1))&&end-x>=HUGE){
+                *d=(*d&HUGE_MASK)|PS|flags;
+                __asm__ volatile("invlpg (%0)"::"r"(x):"memory");x+=HUGE;continue;
+            }
+            uint64_t *p=pte(x,false);*p=(*p&MASK)|flags;
+            __asm__ volatile("invlpg (%0)"::"r"(x):"memory");x+=P;
+        }
         return 0;}
     case 157:
         if(a==16)return copyout(b,process_name,sizeof(process_name))?0:-14;
@@ -438,7 +514,7 @@ static long fixture_dispatch(uint64_t nr,uint64_t a,uint64_t b,uint64_t c,uint64
     str("NATIVE_DYNAMIC_UNSUPPORTED_SYSCALL ");hex(nr);put(' ');hex(a);put('\n');return result;
 }
 static void reset_context(void){
-    pages=0;table_count=0;entry=phdr=heap_base=heap_end=0;mmap_next=MMAP_MIN;
+    pages=0;table_count=0;huge_maps=huge_splits=0;entry=phdr=heap_base=heap_end=0;mmap_next=MMAP_MIN;
     tid_address=robust_address=0;phnum=0;interp_entry=interp_base=0;output_len=0;
     zero(fdtable,sizeof fdtable);zero(descriptor_flags,sizeof descriptor_flags);zero(file_flags,sizeof file_flags);
     for(unsigned i=0;i<3;i++)stdio_open[i]=true;
@@ -574,9 +650,56 @@ bool native_tools_probe(void){
     }
     tool=TOOL_ECHO;return all;
 }
+extern const uint8_t native_huge_start[],native_huge_end[],native_huge_write_fault_start[],native_huge_write_fault_end[];
+extern const uint8_t native_huge_read_fault_start[],native_huge_read_fault_end[];
+bool native_huge_probe(void){
+    if(states[0].m_pool||states[1].m_pool||module_memory)return false;
+    tool=TOOL_ECHO;parallel=false;selected=0;fixture_pool_bytes=POOL_BYTES/2;
+    /* Temporary data only: simulate a complete 2 MiB file and a tiny file.
+       Both mappings go through the real private file mmap dispatch. */
+    module_memory_bytes=HUGE;module_memory=native_fixture_allocate(module_memory_bytes);
+    if(!module_memory)return false;
+    zero(module_memory,HUGE);module_memory[0]=0x1a;module_memory[HUGE-1]=0x3c;
+    static const uint8_t tiny_file[]={0x5c};
+    modules[0]=(struct fixture_file){module_memory,HUGE};
+    modules[1]=(struct fixture_file){tiny_file,sizeof tiny_file};
+    pool=native_fixture_allocate(fixture_pool_bytes);
+    if(!pool){release_modules();zero(modules,sizeof modules);return false;}
+    reset_context();
+    fdtable[0].used=true;fdtable[0].file=0;fdtable[1].used=true;fdtable[1].file=1;
+    bool ok=false,large=false;
+    if(install_page_root()&&map_page(ELF_MIN,5)&&map_page(STACK_MAX-P,3)){
+        /* Align within already reserved diagnostic memory; normal mmap
+           never wastes padding and falls back when not naturally aligned. */
+        uintptr_t pos=(uintptr_t)pool+(size_t)pages*P;
+        pages+=(unsigned)(((0-pos)&(HUGE-1))/P);
+        if(load_copy(ELF_MIN,native_huge_start,(size_t)(native_huge_end-native_huge_start))){
+            long status=native_user_fixture_run(root,ELF_MIN,STACK_MAX-16,fixture_dispatch);
+            uint64_t first=leaf(MMAP_MIN,&large);
+            bool small_first=!large&&(first&(PRESENT|U|W))==(PRESENT|U|W);
+            uint64_t ro=leaf(MMAP_MIN+P,&large);
+            bool readonly=!large&&(ro&(PRESENT|U|W))==(PRESENT|U);
+            bool absent=!leaf(MMAP_MIN+2*P,&large);
+            uint8_t *last=user_ptr(MMAP_MIN+HUGE-1,false),*small=user_ptr(MMAP_MIN+HUGE,false);
+            bool small_leaf=false;uint64_t small_pte=leaf(MMAP_MIN+HUGE,&small_leaf);
+            ok=status==0&&huge_maps==1&&huge_splits==1&&small_first&&readonly&&absent&&
+                last&&*last==0x7b&&small&&*small==0x5c&&!small_leaf&&(small_pte&(PRESENT|U|W))==(PRESENT|U)&&
+                module_memory[0]==0x1a&&module_memory[HUGE-1]==0x3c;
+            if(ok&&load_copy(ELF_MIN,native_huge_write_fault_start,(size_t)(native_huge_write_fault_end-native_huge_write_fault_start)))
+                ok=native_user_fixture_run(root,ELF_MIN,STACK_MAX-16,fixture_dispatch)==-11;
+            else ok=false;
+            if(ok&&load_copy(ELF_MIN,native_huge_read_fault_start,(size_t)(native_huge_read_fault_end-native_huge_read_fault_start)))
+                ok=native_user_fixture_run(root,ELF_MIN,STACK_MAX-16,fixture_dispatch)==-11;
+            else ok=false;
+            if(ok)print("NATIVE_MMU_2M_FILE_MAP_SPLIT_4K_SMALL_FILE_PROTECTION_OK\n");
+        }
+    }
+    release_fixture();release_modules();zero(modules,sizeof modules);return ok;
+}
 bool native_elf_probe(void){return probe_mode(false);}
 bool native_elf_parallel_probe(void){return probe_mode(true);}
 #else
+bool native_huge_probe(void){print("Native huge pages probe requires x86-64.\n");return false;}
 bool native_tools_probe(void){print("Native tools probe requires x86-64.\n");return false;}
 bool native_rust_probe(void){print("Native Rust probe requires x86-64.\n");return false;}
 bool native_elf_parallel_probe(void){print("Native ELF probe requires x86-64.\n");return false;}
