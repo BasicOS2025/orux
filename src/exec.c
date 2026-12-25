@@ -7212,6 +7212,7 @@ static bool elf_share_pt_reserve(unsigned slot,unsigned tables){
    A parent write snapshots every live child that still borrows that page.
    The PTE itself identifies the borrowed physical page even if the parent
    later exits or replaces its address-space alias. */
+#include "cow-budget.h"
 #define NESTED_COW_POOL (64u<<20)
 struct nested_cow_state {
     bool active,suspended;
@@ -8172,18 +8173,12 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
            without reserving 160 MiB per Chromium renderer. Generic
            pressure forks keep the original full 64 MiB COW allowance. */
         bool compact_snapshot=isolated_child&&old->shared_size&&private_used>=(128u<<20);
-        size_t wanted_pool=compact_snapshot?(16u<<20):NESTED_COW_POOL;
         for(unsigned pass=0;pass<3&&!cow_pool;pass++){
-            /* Third pass is the bounded emergency COW allocation, not
-               permission to share mutable memory without a private copy. */
-            /* Under the measured isolated renderer emergency case,
-               16 MiB of low growth is exhausted while fewer than 167 COW
-               pages (<1 MiB) are copied. Keep a real bounded 4 MiB private
-               COW pool, and make the remaining 28 MiB actual growth
-               available without increasing physical reservation. Generic
-               pressure snapshots keep their original 16+16 allocation. */
-            size_t growth=pass==2?((compact_snapshot?28u:16u)<<20):pass?(32u<<20):compact_snapshot?(64u<<20):(96u<<20);
-            size_t pool=pass==2?((compact_snapshot?4u:16u)<<20):wanted_pool;
+            /* The last tier still reserves actual low growth above the
+               measured 21 MiB and a private 4 MiB copy-on-write pool.
+               No snapshot shares writable bytes without a real copy. */
+            size_t growth,pool;
+            if(!orux_cow_budget(compact_snapshot,pass,&growth,&pool))break;
             size_t mapped=(high+growth+4095u)&~(size_t)4095;
             size_t target=mapped+pool;
             int small=arena_find_retired(target,parent);
@@ -8193,7 +8188,8 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
                 cow_pool=pool;shared=used;private_used=0;
                 need=minimum=preferred=target;retired=small;reserve=low_reserve;isolated_child=false;
                 print("ELF nested COW borrowed MiB ");number(used>>20);
-                print(" private pool MiB ");number(target>>20);print("\n");
+                print(" private pool MiB ");number(target>>20);
+                print(" low growth MiB ");number(growth>>20);print(" COW MiB ");number(pool>>20);print("\n");
             }
         }
     }
