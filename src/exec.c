@@ -1554,6 +1554,18 @@ static unsigned elf_stdio(const struct vm *vm,uint64_t fd) {
     return fd<ELF_FD_LIMIT&&vm->linux_files[fd-3].open?vm->linux_files[fd-3].stdio:0;
 }
 
+/* The built-in console streams and /dev/null are real character devices
+   backed by guest I/O. Duplicates must expose the same device/inode metadata
+   rather than pretending the descriptor is a missing disk file. */
+static bool elf_stdio_stat(const struct vm *vm,uint64_t fd,struct exfat_node *node,
+                           unsigned *mode,unsigned *rdev) {
+    unsigned stream=elf_stdio(vm,fd);
+    if(!stream)return false;
+    memset(node,0,sizeof(*node));
+    node->cluster=stream==4?0xe1000002u:0xe1000001u;
+    *mode=0020666;*rdev=stream==4?0x103u:0x501u;
+    return true;
+}
 static bool elf_fd_valid(const struct vm *vm,uint64_t fd){
     return fd<3?(elf_stdio(vm,fd)!=0||vm->elf_stdio_socket[fd]!=0):
         fd<ELF_FD_LIMIT&&vm->linux_files[fd-3].open;
@@ -12305,9 +12317,9 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     else r[AX]=(uint64_t)(int64_t)-30;
                 } else if (r[AX]==4||r[AX]==5||r[AX]==6||r[AX]==262) {
                     bool at=r[AX]==262, path_based=r[AX]!=5;
-                    bool symlink=false, guest_owned=false;
+                    bool symlink=false, guest_owned=false,fd_based=!path_based;
                     const struct elf_tmp_file *tmp_identity=NULL;
-                    unsigned virtual_dir=0,virtual_mode=0;
+                    unsigned virtual_dir=0,virtual_mode=0,virtual_rdev=0;
                     struct elf_socket *pathname_sock=NULL;
                     struct exfat_node temporary;
                     const struct exfat_node *node=NULL;
@@ -12317,6 +12329,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         char absolute[GUEST_PATH_MAX];
                         if (path&&*path&&!elf_resolve_at_path(vm,at?r[DI]:UINT64_MAX-99,path,absolute)) path=NULL;
                         else if (path&&*path) path=absolute;
+                        if(at&&path&&!*path&&(r[10]&0x1000))fd_based=true;
                         int slot=elf_tmp_find(path,false);
                         if (slot&&elf_tmp_files[slot-1].symlink) {
                             symlink=r[AX]==6||(at&&(r[10]&0x100));
@@ -12330,6 +12343,9 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             unsigned pty=eq(path,"/dev/tty")?elf_pty_controlling(vm):elf_pty_path(path);
                             memset(&temporary,0,sizeof(temporary));node=&temporary;
                             temporary.cluster=0xe0000000u+pty;virtual_mode=pty?0020620:0020666;guest_owned=pty!=0;
+                        }else if(path&&eq(path,"/dev/null")){
+                            memset(&temporary,0,sizeof(temporary));node=&temporary;
+                            temporary.cluster=0xe1000002u;virtual_mode=0020666;virtual_rdev=0x103;
                         }else if(path&&(eq(path,"/dev/urandom")||eq(path,"/dev/random"))){
                             memset(&temporary,0,sizeof(temporary));node=&temporary;virtual_mode=0020444;
                         }else if(proc_fd_target(vm,path,&temporary,&virtual_mode)){node=&temporary;}
@@ -12352,6 +12368,9 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                                 virtual_mode=0040000|elf_dir_mode(node->cluster,path);
                             }else guest_owned=tmp&&elf_tmp_files[tmp-1].guest_owned;
                         }
+                        else if(fd_based&&elf_stdio_stat(vm,r[DI],&temporary,&virtual_mode,&virtual_rdev)){
+                            node=&temporary;guest_owned=virtual_rdev!=0x103;
+                        }
                         else if(at&&path&&!*path&&(r[10]&0x1000)&&elf_pipe_stat(vm,r[DI],&temporary,&virtual_mode)){
                             node=&temporary;guest_owned=true;
                         }
@@ -12368,6 +12387,8 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             if(node->directory){guest_owned=elf_guest_owned_dir(node->cluster,f->path);virtual_mode=0040000|elf_dir_mode(node->cluster,f->path);}
                             virtual_dir=f->proc_dir_kind;
                         }
+                    } else if(elf_stdio_stat(vm,r[DI],&temporary,&virtual_mode,&virtual_rdev)){
+                        node=&temporary;guest_owned=virtual_rdev!=0x103;
                     } else if(elf_pipe_stat(vm,r[DI],&temporary,&virtual_mode)){
                         node=&temporary;guest_owned=true;
                     } else if(r[DI]<3&&vm->elf_stdio_socket[r[DI]]){
@@ -12388,7 +12409,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         else if(!tmp_identity&&elf_disk_executable(f->path,node))virtual_mode=0100755;
                     }
                     uint8_t *out=memory(vm,output_address,144);
-                    if (!node) r[AX]=(uint64_t)(int64_t)(path_based?-2:-9);
+                    if (!node) r[AX]=(uint64_t)(int64_t)(fd_based?-9:-2);
                     else if (!out) r[AX]=(uint64_t)(int64_t)-14;
                     else {
                         memset(out,0,144);
@@ -12404,7 +12425,8 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         }
                         put_u32(out+28,pathname_sock?pathname_sock->pathname_uid:guest_owned?ELF_GUEST_UID:0);
                         put_u32(out+32,pathname_sock?pathname_sock->pathname_gid:guest_owned?ELF_GUEST_GID:0);
-                        if(virtual_mode==0020444)put_pointer(out+40,0x109,8);
+                        if(virtual_rdev)put_pointer(out+40,virtual_rdev,8);
+                        else if(virtual_mode==0020444)put_pointer(out+40,0x109,8);
                         put_pointer(out+48,node->length,8);
                         put_pointer(out+56,4096,8);
                         put_pointer(out+64,(node->length>>9)+((node->length&511)!=0),8);
@@ -12463,18 +12485,25 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     const char *path=win_string(vm,r[SI],4096);
                     char absolute[GUEST_PATH_MAX];
                     struct exfat_node node;
-                    bool found=false;unsigned virtual_dir=0,pipe_mode=0;
+                    bool found=false;unsigned virtual_dir=0,pipe_mode=0,stdio_rdev=0;
                     const struct elf_tmp_file *tmp_identity=NULL;
                     uint64_t flags=r[DX];
                     if (flags&~UINT64_C(0x7f00)) r[AX]=(uint64_t)(int64_t)-22;
                     else if (!path) r[AX]=(uint64_t)(int64_t)-14;
+                    else if(!*path&&(flags&0x1000u)&&elf_stdio_stat(vm,r[DI],&node,&pipe_mode,&stdio_rdev))found=true;
                     else if(!*path&&(flags&0x1000u)&&elf_pipe_stat(vm,r[DI],&node,&pipe_mode))found=true;
                     else if (!*path&&(flags&0x1000u)&&r[DI]>=3&&r[DI]<ELF_FD_LIMIT&&vm->linux_files[r[DI]-3].open) {
                         const struct elf_file *f=&vm->linux_files[r[DI]-3];
                         tmp_identity=tmp_fd_stat(f,&node);virtual_dir=f->proc_dir_kind;
                         found=true;
-                    } else if (!*path||!elf_resolve_at_path(vm,r[DI],path,absolute))
+                    } else if(!*path&&(flags&0x1000u))
+                        r[AX]=(uint64_t)(int64_t)-9;
+                    else if (!*path||!elf_resolve_at_path(vm,r[DI],path,absolute))
                         r[AX]=(uint64_t)(int64_t)-2;
+                    else if(eq(absolute,"/dev/null")){
+                        memset(&node,0,sizeof(node));node.cluster=0xe1000002u;
+                        pipe_mode=0020666;stdio_rdev=0x103;found=true;
+                    }
                     else if (eq(absolute,"/proc/self/exe")) found=disk_system_stat(vm->elf_path,&node);
                     else if(proc_ns_kind(absolute)){memset(&node,0,sizeof(node));node.cluster=proc_ns_inode(vm,proc_ns_kind(absolute));found=true;}
                     else if(proc_map_kind(absolute)){memset(&node,0,sizeof(node));found=true;}
@@ -12497,8 +12526,9 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                                 (tmp_identity&&tmp_identity->guest_owned)||(temp&&elf_tmp_files[temp-1].guest_owned);
                             if(!node.directory&&!*path&&r[DI]>=3&&r[DI]<ELF_FD_LIMIT)
                                 guest_owned=guest_owned||vm->linux_files[r[DI]-3].memfd;
-                            put_u32(out+20,(guest_owned||pipe_mode)?ELF_GUEST_UID:0);
-                            put_u32(out+24,(guest_owned||pipe_mode)?ELF_GUEST_GID:0);
+                            bool device_owned=stdio_rdev?stdio_rdev!=0x103:pipe_mode!=0;
+                            put_u32(out+20,(guest_owned||device_owned)?ELF_GUEST_UID:0);
+                            put_u32(out+24,(guest_owned||device_owned)?ELF_GUEST_GID:0);
                             put_pointer(out+28,pipe_mode?pipe_mode:node.directory?(0040000|elf_dir_mode(node.cluster,mode_path)):
                                 tmp_identity?(0100000|tmp_identity->mode):
                                 temp?(0100000|elf_tmp_files[temp-1].mode):
@@ -12511,6 +12541,10 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                                 put_pointer(out+64,(uint64_t)timed->atime.sec,8);put_u32(out+72,timed->atime.nsec);
                                 put_pointer(out+96,(uint64_t)timed->ctime.sec,8);put_u32(out+104,timed->ctime.nsec);
                                 put_pointer(out+112,(uint64_t)timed->mtime.sec,8);put_u32(out+120,timed->mtime.nsec);
+                            }
+                            if(stdio_rdev){
+                                put_u32(out+128,stdio_rdev>>8);put_u32(out+132,stdio_rdev&255);
+                                put_u32(out+140,1);
                             }
                             put_pointer(out+144,1,8);
                             r[AX]=0;

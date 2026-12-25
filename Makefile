@@ -189,6 +189,9 @@ verify-native:
 	build/check/stdio-fd-test
 	$(CC) -nostdlib -static -no-pie tests/fs-test-immediate.S -o build/check/fs-test-immediate-test
 	build/check/fs-test-immediate-test
+	$(CC) -O2 -Wall -Wextra -Werror -no-pie tests/stdio-metadata.c -o build/check/stdio-metadata-test
+	build/check/stdio-metadata-test > /dev/null
+	@echo HOST_STDIO_METADATA_OK
 	$(PYTHON) tests/disk-image-layout.py
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/va-range.c -o build/check/va-range-test
 	build/check/va-range-test
