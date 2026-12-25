@@ -172,6 +172,8 @@ verify-native:
 	build/check/ramzip-test
 	$(CC) -O2 -std=c11 -Wall -Wextra -Werror tests/native-bytes.c -o build/check/native-bytes-test
 	build/check/native-bytes-test
+	$(CC) -std=c11 -Wall -Wextra -Werror tests/chrome-shell-args.c -o build/check/chrome-shell-args-test
+	build/check/chrome-shell-args-test
 	$(CC) -O2 -std=c11 -Wall -Wextra -Werror tests/exec-reuse.c -o build/check/exec-reuse-test
 	build/check/exec-reuse-test
 	$(CC) -std=c11 -Wall -Wextra -Werror src/wayland.c tests/wayland.c -o build/check/wayland-test

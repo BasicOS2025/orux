@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "os.h"
+#include "chrome-shell-args.h"
 #include "exec_reuse.h"
 #include "boot-aux-gate.h"
 #include "ramzip.h"
@@ -15663,41 +15664,14 @@ bool execute_system_path(const char *path) {
     while (*arguments==' '||*arguments=='\t') ++arguments;
     struct exfat_node node;
     if (!disk_system_file(executable,&node)||node.length>SIZE_MAX) return false;
-    /* BasicOS has no Linux zygote transport or display server. Keep the
-       sandbox decision explicit and leave custom launch commands alone. */
+    /* Normal shell Chrome launches are graphical and sandbox-preserving,
+       just like the LXQt launcher. Do not inject browser flags via a URL. */
     char chrome_args[1024];
-    if (eq(executable,"/opt/google/chrome/chrome")&&
-        (!arguments[0]||starts(arguments,"http://")||starts(arguments,"https://")||
-         eq(arguments,"--no-sandbox")||starts(arguments,"--no-sandbox http://")||
-         starts(arguments,"--no-sandbox https://"))) {
-        static const char flags[]="--no-sandbox --no-zygote --headless=new --disable-breakpad --disable-crashpad-for-testing --no-first-run --disable-default-apps "
-                  "--ozone-platform=headless "
-                  "--ozone-dump-file=/tmp --disable-gpu --in-process-gpu --js-flags=--jitless "
-                  "--disable-dev-shm-usage --window-size=800,600 --disable-background-networking "
-                  "--disable-component-update --disable-extensions --disable-sync "
-                  "--no-default-browser-check --disable-features=OptimizationHints,MediaRouter ";
-        const char *url="about:blank";
-        if (starts(arguments,"http://")||starts(arguments,"https://")) url=arguments;
-        else if (starts(arguments,"--no-sandbox ")) url=arguments+13;
-        const char *proxy=guest_http_proxy();
-        size_t used=sizeof(flags)-1;
-        memcpy(chrome_args,flags,used);
-        if (proxy) {
-            /* Chromium must use the HTTP gateway for HTTPS CONNECT as well.
-               A scheme-specific `http=` proxy silently sends HTTPS direct. */
-            static const char prefix[]="--proxy-server=";
-            size_t n=strlen(proxy);
-            if (used+sizeof(prefix)+n>=sizeof(chrome_args)) return false;
-            memcpy(chrome_args+used,prefix,sizeof(prefix)-1);
-            used+=sizeof(prefix)-1;
-            memcpy(chrome_args+used,proxy,n); used+=n;
-            chrome_args[used++]=' ';
-        }
-        if (strlen(url)>=sizeof(chrome_args)-used) {
-            print("Chrome URL too long\n");
+    if(eq(executable,"/opt/google/chrome/chrome")){
+        if(!chrome_shell_args(arguments,guest_http_proxy(),chrome_args,sizeof chrome_args)){
+            print("Chrome shell launch accepts a single HTTP(S) URL or about:blank.\n");
             return true;
         }
-        strcopy(chrome_args+used,url,sizeof(chrome_args)-used);
         arguments=chrome_args;
     }
     struct file file={executable,NULL,(size_t)node.length};
