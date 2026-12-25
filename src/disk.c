@@ -4,6 +4,7 @@
 #include "guest_disk.h"
 #include "sector_codec.h"
 #include "disk-read-span.h"
+#include "disk-raw-cache.h"
 
 enum { ATA=0x1f0, CTRL=0x3f6, SECTOR=DISK_SECTOR };
 static struct block_device active_disk;
@@ -15,9 +16,9 @@ static uint8_t selected_first[SECTOR],selected_last[SECTOR];
 /* Always-on compressed sector cache.  LZSS-packed sectors use the small
  * compressed tier; incompressible reads use the separately bounded raw tier. */
 #ifdef __x86_64__
-enum { RAW_CACHE_SETS=32768 }; /* 64 MiB for active shared libraries */
+enum { RAW_CACHE_SETS=4096 }; /* 64 MiB data, 4 KiB folio metadata */
 #else
-enum { RAW_CACHE_SETS=2048 };
+enum { RAW_CACHE_SETS=256 };
 #endif
 enum { COMPRESSED_CACHE_SLOTS=512, COMPRESSED_CACHE_BYTES=SECTOR_CODEC_BYTES,
        CACHE_WAYS=4 };
@@ -36,25 +37,13 @@ static uint32_t bulk_reads,bulk_sectors,ide_commands;
 /* A bounded raw tier (64 MiB on x86_64, 4 MiB on i386) handles directory sectors and
    shared libraries. Keep the existing compressed low-RAM tier for data
    that actually compresses; neither tier may survive disk writes/switches. */
-struct raw_sector {uint64_t lba;uint32_t age;bool valid;uint8_t data[SECTOR];};
-static struct raw_sector raw_cache[RAW_CACHE_SETS][CACHE_WAYS];
+static struct disk_raw_page raw_cache[RAW_CACHE_SETS][DISK_RAW_WAYS];
 static unsigned sector_set(uint64_t lba,unsigned sets){return (unsigned)(lba^(lba>>11)^(lba>>22)^(lba>>33))&(sets-1);}
 static bool raw_cache_read(uint64_t lba,uint8_t *out){
-    struct raw_sector *set=raw_cache[sector_set(lba,RAW_CACHE_SETS)];
-    for(unsigned i=0;i<CACHE_WAYS;i++)if(set[i].valid&&set[i].lba==lba){
-        memcpy(out,set[i].data,SECTOR);set[i].age=++compressed_clock;return true;
-    }
-    return false;
+    return disk_raw_read(raw_cache,RAW_CACHE_SETS,&compressed_clock,lba,out,1)==1;
 }
 static void raw_cache_store(uint64_t lba,const uint8_t *data){
-    struct raw_sector *set=raw_cache[sector_set(lba,RAW_CACHE_SETS)];
-    unsigned slot=0;uint32_t oldest=0;
-    for(unsigned i=0;i<CACHE_WAYS;i++){
-        if(!set[i].valid){slot=i;break;}
-        uint32_t age=compressed_clock-set[i].age;if(age>=oldest){oldest=age;slot=i;}
-    }
-    set[slot].lba=lba;set[slot].age=++compressed_clock;set[slot].valid=true;
-    memcpy(set[slot].data,data,SECTOR);
+    disk_raw_store(raw_cache,RAW_CACHE_SETS,&compressed_clock,lba,data,1);
 }
 
 static void compressed_cache_clear(void) {
@@ -65,8 +54,7 @@ static void compressed_cache_clear(void) {
 static void compressed_cache_invalidate(uint64_t lba) {
     unsigned first=sector_set(lba,COMPRESSED_CACHE_SLOTS/CACHE_WAYS)*CACHE_WAYS;
     for(unsigned i=first;i<first+CACHE_WAYS;i++)if(compressed_cache[i].valid&&compressed_cache[i].lba==lba)compressed_cache[i].valid=false;
-    struct raw_sector *set=raw_cache[sector_set(lba,RAW_CACHE_SETS)];
-    for(unsigned i=0;i<CACHE_WAYS;i++)if(set[i].valid&&set[i].lba==lba)set[i].valid=false;
+    disk_raw_invalidate(raw_cache,RAW_CACHE_SETS,lba);
 }
 void disk_cache_info(unsigned *sectors,unsigned *encoded_bytes) {
     unsigned count=0,encoded=0;
@@ -252,8 +240,7 @@ static void cache_sector(uint64_t lba,const uint8_t *out){
 }
 
 static bool cache_contains(uint64_t lba){
-    struct raw_sector *set=raw_cache[sector_set(lba,RAW_CACHE_SETS)];
-    for(unsigned i=0;i<CACHE_WAYS;i++)if(set[i].valid&&set[i].lba==lba)return true;
+    if(disk_raw_contains(raw_cache,RAW_CACHE_SETS,lba))return true;
     unsigned first=sector_set(lba,COMPRESSED_CACHE_SLOTS/CACHE_WAYS)*CACHE_WAYS;
     for(unsigned i=first;i<first+CACHE_WAYS;i++)if(compressed_cache[i].valid&&compressed_cache[i].lba==lba)return true;
     return false;
@@ -272,6 +259,8 @@ static bool read_sectors(uint64_t lba,uint8_t *out,unsigned count){
     if(!count)return true;
     if(lba>=active_disk.sectors||count>active_disk.sectors-lba)return false;
     while(count){
+        unsigned hits=disk_raw_read(raw_cache,RAW_CACHE_SETS,&compressed_clock,lba,out,count);
+        if(hits){boot_disk_metrics.raw_hits+=hits;lba+=hits;out+=(size_t)hits*SECTOR;count-=hits;continue;}
         if(cached_sector(lba,out)){++lba;out+=SECTOR;--count;continue;}
         unsigned n=1,first=1,limit=active_disk.bulk_limit;
         if(limit>count)limit=count;
@@ -294,9 +283,19 @@ static bool read_sectors(uint64_t lba,uint8_t *out,unsigned count){
                         cached[i>>3]|=(uint8_t)(1u<<(i&7));
                     }
                 }
-                for(unsigned i=0;i<n;++i)
+                /* Large file reads already provide contiguous bytes. Cache
+                   them in page-sized runs, avoiding per-sector compression
+                   and metadata overhead in the streaming path. Overlay all
+                   prior cache hits before replacing any cache page. */
+                if(n>=128){
+                    disk_raw_store(raw_cache,RAW_CACHE_SETS,&compressed_clock,lba,out,n);
+                    boot_disk_metrics.raw_stores+=n;
+                }else for(unsigned i=0;i<n;++i)
                     if(!(cached[i>>3]&(1u<<(i&7))))
                         cache_sector(lba+i,out+(size_t)i*SECTOR);
+            }else if(n>=128){
+                disk_raw_store(raw_cache,RAW_CACHE_SETS,&compressed_clock,lba,out,n);
+                boot_disk_metrics.raw_stores+=n;
             }else for(unsigned i=0;i<n;++i)
                 cache_sector(lba+i,out+(size_t)i*SECTOR);
         }else{
