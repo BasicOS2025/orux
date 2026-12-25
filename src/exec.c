@@ -3779,6 +3779,39 @@ static uint64_t elf_double_from_int(uint64_t value, bool wide) {
     return result;
 }
 
+/* CVT{SS,SD}2SI uses the guest MXCSR rounding control. CVTT ignores
+   it. Keep scratch-host FP state isolated and propagate sticky guest flags. */
+static bool elf_scalar_to_int(struct vm *vm,uint64_t value,bool is_double,bool wide,bool truncate,uint64_t *result){
+    uint32_t guest=le32(vm->cpu.fx_legacy+24),host,after,control=0x1f80u|(guest&0x6000u);
+    /* DAZ converts subnormal source values to signed zero. Never load
+       host-specific DAZ/FTZ controls just because the guest set them. */
+    if(guest&0x40u){
+        if(is_double){if(!(value&UINT64_C(0x7ff0000000000000)))value&=UINT64_C(0x8000000000000000);}
+        else if(!(value&UINT32_C(0x7f800000)))value&=UINT32_C(0x80000000);
+    }
+#define SCALAR_INT(load,ins,out) __asm__ volatile( \
+        "stmxcsr %[host]; ldmxcsr %[control]; " load " %[value], %%xmm0; " ins " %%xmm0, %[result]; " \
+        "stmxcsr %[after]; ldmxcsr %[host]" \
+        : [result] "=r"(out),[host] "=&m"(host),[after] "=m"(after) \
+        : [control] "m"(control),[value] "m"(value) : "memory")
+    if(wide){
+        uint64_t out;
+        if(is_double){if(truncate)SCALAR_INT("movsd","cvttsd2siq",out);else SCALAR_INT("movsd","cvtsd2siq",out);}
+        else {if(truncate)SCALAR_INT("movss","cvttss2siq",out);else SCALAR_INT("movss","cvtss2siq",out);}
+        *result=out;
+    }else{
+        uint32_t out;
+        if(is_double){if(truncate)SCALAR_INT("movsd","cvttsd2sil",out);else SCALAR_INT("movsd","cvtsd2sil",out);}
+        else {if(truncate)SCALAR_INT("movss","cvttss2sil",out);else SCALAR_INT("movss","cvtss2sil",out);}
+        *result=out;
+    }
+#undef SCALAR_INT
+    unsigned raised=after&0x3fu;
+    put_u32(vm->cpu.fx_legacy+24,guest|raised);
+    /* An unmasked guest exception is not a successful conversion. */
+    return !(raised&~(guest>>7));
+}
+
 static bool elf_scalar_compare(struct vm *vm,uint64_t *dest,uint64_t value,bool wide) {
     uint32_t predicate;
     if (!fetch(vm,1,&predicate)) return false;
@@ -9548,15 +9581,9 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                 continue;
             }
             if (opcode==0x2a) vm->cpu.xmm[dest][0]=elf_double_from_int(value,(rex&8)!=0);
-            else if (opcode==0x2c) {
+            else if (opcode==0x2c||opcode==0x2d) {
                 uint64_t result;
-                if (rex&8)
-                    __asm__("movq %1, %%xmm0; cvttsd2siq %%xmm0, %0" : "=r"(result) : "r"(value));
-                else {
-                    uint32_t narrowed;
-                    __asm__("movq %1, %%xmm0; cvttsd2sil %%xmm0, %0" : "=r"(narrowed) : "r"(value));
-                    result=narrowed;
-                }
+                if(!elf_scalar_to_int(vm,value,true,(rex&8)!=0,opcode==0x2c,&result))break;
                 r[dest]=result;
             }
             else if (opcode==0x10) {
@@ -9667,7 +9694,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     }
                     continue;
                 }
-                if (opcode==0x5a||opcode==0xc2||opcode==0x10||opcode==0x2a||opcode==0x2c||opcode==0x51||opcode==0x5d||opcode==0x5f||opcode==0x58||opcode==0x59||opcode==0x5c||opcode==0x5e) {
+                if (opcode==0x5a||opcode==0xc2||opcode==0x10||opcode==0x2a||opcode==0x2c||opcode==0x2d||opcode==0x51||opcode==0x5d||opcode==0x5f||opcode==0x58||opcode==0x59||opcode==0x5c||opcode==0x5e) {
                     if (!fetch(vm,1,&modrm)) break;
                     unsigned reg=((modrm>>3)&7)+((rep_rex&4)?8:0);
                     unsigned rm=(modrm&7)+((rep_rex&1)?8:0);
@@ -9697,18 +9724,10 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     if (opcode==0x2a) {
                         if (wide) __asm__("cvtsi2ssq %1, %%xmm0; movd %%xmm0, %0" : "=r"(result) : "r"(value));
                         else __asm__("cvtsi2ssl %k1, %%xmm0; movd %%xmm0, %0" : "=r"(result) : "r"(value));
-                    } else if (opcode==0x2c) {
-                        if (wide) {
-                            uint64_t converted;
-                            __asm__("movd %1, %%xmm0; cvttss2siq %%xmm0, %0"
-                                    : "=r"(converted) : "r"(result));
-                            r[reg]=converted;
-                        } else {
-                            uint32_t converted;
-                            __asm__("movd %1, %%xmm0; cvttss2sil %%xmm0, %0"
-                                    : "=r"(converted) : "r"(result));
-                            r[reg]=converted;
-                        }
+                    } else if (opcode==0x2c||opcode==0x2d) {
+                        uint64_t converted;
+                        if(!elf_scalar_to_int(vm,value,false,wide,opcode==0x2c,&converted))break;
+                        r[reg]=converted;
                         continue;
                     } else if (opcode!=0x10) {
 #define ELF_SCALAR_FLOAT(instruction) \
