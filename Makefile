@@ -216,6 +216,7 @@ verify-native:
 	build/check/stdio-metadata-test > /dev/null
 	@echo HOST_STDIO_METADATA_OK
 	$(PYTHON) tests/disk-image-layout.py
+	$(PYTHON) tests/chrome-visible-harness.py
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/va-range.c -o build/check/va-range-test
 	build/check/va-range-test
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/x87-env.c -o build/check/x87-env-test
