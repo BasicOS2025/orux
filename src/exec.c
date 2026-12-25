@@ -1476,6 +1476,66 @@ static int elf_unreserve(struct vm *vm,uint64_t start,uint64_t length) {
     return 0;
 }
 
+/* Real mremap for a complete shared tmpfs mapping. Low monotonic
+   mappings, immutable files, arbitrary split ranges, MAP_FIXED and
+   DONTUNMAP need separate VMA accounting and must not pretend success.
+   Reuse the existing actual shared file backing, including ftruncate's
+   relocated capacity; never copy or expose another process's memory. */
+static uint64_t elf_remap_shared_tmp(struct vm *vm,uint64_t old,uint64_t old_length,
+                                     uint64_t new_length,uint64_t flags){
+    const uint64_t minimum=UINT64_C(1)<<32,limit=UINT64_C(1)<<47;
+    if((old&4095)||!old_length||!new_length||old_length>UINT64_MAX-4095||
+       new_length>UINT64_MAX-4095)return (uint64_t)(int64_t)-22;
+    if(!vm->elf_space||old<minimum||old>=limit||(flags&~UINT64_C(1)))
+        return (uint64_t)(int64_t)-38;
+    uint64_t old_size=(old_length+4095)&~UINT64_C(4095);
+    uint64_t new_size=(new_length+4095)&~UINT64_C(4095);
+    if(old_size>limit-old||new_size>limit-minimum)return (uint64_t)(int64_t)-22;
+    struct elf_address_space *space=vm->elf_space;
+    unsigned ri=0,bi=0;
+    while(ri<space->reservation_count&&
+          (space->reservations[ri].start!=old||space->reservations[ri].end!=old+old_size))ri++;
+    while(bi<space->backing_count&&
+          (space->backing[bi].start!=old||space->backing[bi].end!=old+old_size))bi++;
+    if(ri==space->reservation_count||bi==space->backing_count)return (uint64_t)(int64_t)-38;
+    struct elf_backing *b=&space->backing[bi];
+    if(!b->shared||!b->bytes||(b->protection&4))return (uint64_t)(int64_t)-38;
+    bool found=false;
+    for(unsigned i=0;i<ELF_TMP_FILES;i++){
+        const struct elf_tmp_file *f=&elf_tmp_files[i];
+        uintptr_t ptr=(uintptr_t)b->bytes,base=(uintptr_t)f->data;
+        if(!f->mapped||!f->global_data||!f->guest_owned||!f->data||ptr<base||
+           ptr-base>f->capacity||f->length>SIZE_MAX-4095)continue;
+        size_t offset=ptr-base,rounded=(f->length+4095)&~(size_t)4095;
+        if(offset>rounded||old_size>f->capacity-offset||
+           new_size>rounded-offset||new_size>f->capacity-offset)
+            continue;
+        found=true;break;
+    }
+    if(!found)return (uint64_t)(int64_t)-38;
+    uint64_t start=old;
+    if(new_size>old_size){
+        bool fits=new_size<=limit-old;
+        for(unsigned i=0;i<space->reservation_count&&fits;i++){
+            if(i==ri)continue;
+            const struct orux_va_range *v=&space->reservations[i];
+            if(old<v->end&&old+new_size>v->start)fits=false;
+        }
+        if(!fits){
+            if(!(flags&1))return (uint64_t)(int64_t)-12;
+            start=orux_va_gap(space->reservations,space->reservation_count,
+                              space->next_reservation,new_size,minimum,limit);
+            if(!start)return (uint64_t)(int64_t)-12;
+            space->next_reservation=start+new_size;
+        }
+    }
+    /* All validation happened before any change. Old virtual addresses
+       cease to alias on a move; other processes keep their own ranges. */
+    space->reservations[ri]=(struct orux_va_range){start,start+new_size};
+    b->start=start;b->end=start+new_size;
+    return start;
+}
+
 /* Ordinary guest system-disk files are opened read-only. Non-fixed
  * MAP_SHARED/PROT_READ mappings can use independent immutable physical
  * backing in high virtual memory; unlike the monotonic low arena,
@@ -13859,6 +13919,11 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             print(" bytes=");print_guest_address(f->mem_size);
                         }
                         print("\n");
+                    }
+                } else if (r[AX]==25&&vm->elf_space&&vm->elf_dynamic) {
+                    r[AX]=elf_remap_shared_tmp(vm,r[DI],r[SI],r[DX],r[10]);
+                    if((int64_t)r[AX]>=0){
+                        print("ELF shared tmpfs mremap KiB ");number((uint32_t)(r[DX]>>10));print("\n");
                     }
                 } else if (r[AX]==11&&r[DI]>=UINT64_C(1)<<32&&vm->elf_dynamic) {
                     r[AX]=(uint64_t)(int64_t)elf_unreserve(vm,r[DI],r[SI]);
