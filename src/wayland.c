@@ -20,6 +20,16 @@ static struct orux_wl_object *create(struct orux_wl *w,uint32_t id,unsigned type
 void orux_wl_init(struct orux_wl *w) {
     clear(w,sizeof(*w)); w->objects[0].id=1; w->objects[0].type=DISPLAY;
 }
+/* The kernel calls this only after the real shared file has grown in-place.
+   The protocol pool still changes size only on a valid resize request. */
+void orux_wl_grow_shm(struct orux_wl *w,const uint8_t *base,size_t size){
+    if(!base)return;
+    for(unsigned i=0;i<w->fd_count;i++)if(w->fds[i].pixels==base&&w->fds[i].size<size)w->fds[i].size=size;
+    for(unsigned i=0;i<ORUX_WL_OBJECTS;i++){
+        struct orux_wl_object *o=&w->objects[i];
+        if(o->id&&o->type==POOL&&o->pixels==base&&o->backing_capacity<size)o->backing_capacity=size;
+    }
+}
 void orux_wl_set_frame_time(struct orux_wl *w,uint32_t monotonic_ms){w->frame_time_ms=monotonic_ms;}
 static bool event(orux_wl_emit emit,void *ctx,uint32_t id,unsigned op,const uint8_t *args,unsigned size) {
     uint8_t out[128];
@@ -455,7 +465,7 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
         unsigned size=u32(a+4);
         if(!w->fd_count||!w->fds[0].pixels||!size||size>w->fds[0].size) return false;
         struct orux_wl_object *pool=create(w,id,POOL); if(!pool) return false;
-        pool->pixels=w->fds[0].pixels;pool->capacity=size;
+        pool->pixels=w->fds[0].pixels;pool->capacity=size;pool->backing_capacity=w->fds[0].size;
         for(unsigned i=1;i<w->fd_count;i++)w->fds[i-1]=w->fds[i];
         --w->fd_count;w->fds[w->fd_count]=(struct orux_wl_fd){0};return true;
     } else if(o->type==POOL) {
@@ -467,8 +477,7 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
             struct orux_wl_object *b=create(w,id,BUFFER); if(!b) return false;
             b->pixels=o->pixels+off;b->width=width;b->height=height;b->stride=stride;b->capacity=o->capacity-off;b->format=format;return true;
         }
-        /* Native memfd currently has immutable capacity after ftruncate. */
-        if(op==2&&argc==4) return id==o->capacity;
+        if(op==2&&argc==4){if(id<o->capacity||id>o->backing_capacity)return false;o->capacity=id;return true;}
     } else if(o->type==BUFFER&&op==0&&!argc) return destroy(o,emit,ctx);
     else if(o->type==SURFACE) {
         if(op==0&&!argc){

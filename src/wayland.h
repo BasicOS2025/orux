@@ -25,7 +25,7 @@ struct orux_wl_object {
     bool sub_sync,sub_cached,sub_position_pending,sub_below,sub_next_below,sub_stack_pending;
     uint8_t type, configured, version, entered, keyboard_interactivity,cursor_surface;
     const uint8_t *pixels;
-    size_t capacity;
+    size_t capacity,backing_capacity;
     char title[96];
 };
 struct orux_wl_fd { const uint8_t *pixels; size_t size; };
@@ -50,6 +50,7 @@ typedef bool (*orux_wl_emit)(void *,const uint8_t *,size_t);
 typedef void (*orux_wl_frame)(void *,const uint8_t *,unsigned,unsigned,unsigned,
                               unsigned,unsigned,unsigned,unsigned,bool,bool);
 void orux_wl_init(struct orux_wl *);
+void orux_wl_grow_shm(struct orux_wl *,const uint8_t *,size_t);
 void orux_wl_set_frame_time(struct orux_wl *,uint32_t);
 void orux_wl_seat_enable(struct orux_wl *,unsigned,orux_wl_emit_fd);
 bool orux_wl_focus(struct orux_wl *,uint32_t,orux_wl_emit,void *);

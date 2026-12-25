@@ -173,6 +173,8 @@ verify-native:
 	build/check/exec-reuse-test
 	$(CC) -std=c11 -Wall -Wextra -Werror src/wayland.c tests/wayland.c -o build/check/wayland-test
 	build/check/wayland-test
+	$(CC) -std=c11 -Wall -Wextra -Werror src/wayland.c tests/wayland-shm-grow.c -o build/check/wayland-shm-grow-test
+	build/check/wayland-shm-grow-test
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/ui-scale.c -o build/check/ui-scale-test
 	build/check/ui-scale-test
 	$(CC) -O2 -std=c11 -Wall -Wextra -Werror tests/sector-codec.c -o build/check/sector-codec-test

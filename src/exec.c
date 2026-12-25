@@ -177,7 +177,7 @@ struct guest_worker {
 #include "seccomp-bpf.h"
 #include "userns.h"
 struct elf_address_space;
-struct elf_file { struct exfat_node node; uint64_t offset, mem_size; uint8_t *mem_data; char path[256]; unsigned seals, descriptor_flags, socket, stdio, open_flags, temp_slot; unsigned proc_map_kind,proc_dir_kind,pidfd_slot; uint64_t pidfd_generation; bool open, memfd, readonly, temporary, proc_memory, ramzip, random_device; };
+struct elf_file { struct exfat_node node; uint64_t offset, mem_size,mem_capacity,memfd_id; uint8_t *mem_data; char path[256]; unsigned seals, descriptor_flags, socket, stdio, open_flags, temp_slot; unsigned proc_map_kind,proc_dir_kind,pidfd_slot; uint64_t pidfd_generation; bool open, memfd, readonly, temporary, proc_memory, ramzip, random_device; };
 struct process_ref {
     uint32_t handle,access;
     struct child_process *child;
@@ -1481,7 +1481,7 @@ static int elf_unreserve(struct vm *vm,uint64_t start,uint64_t length) {
    DONTUNMAP need separate VMA accounting and must not pretend success.
    Reuse the existing actual shared file backing, including ftruncate's
    relocated capacity; never copy or expose another process's memory. */
-static uint64_t elf_remap_shared_tmp(struct vm *vm,uint64_t old,uint64_t old_length,
+static uint64_t elf_remap_shared_file(struct vm *vm,uint64_t old,uint64_t old_length,
                                      uint64_t new_length,uint64_t flags){
     const uint64_t minimum=UINT64_C(1)<<32,limit=UINT64_C(1)<<47;
     if((old&4095)||!old_length||!new_length||old_length>UINT64_MAX-4095||
@@ -1512,6 +1512,16 @@ static uint64_t elf_remap_shared_tmp(struct vm *vm,uint64_t old,uint64_t old_len
             continue;
         found=true;break;
     }
+    if(!found){
+        for(unsigned i=0;i<ELF_FD_SLOTS;i++){
+            const struct elf_file *f=&vm->linux_files[i];
+            uintptr_t ptr=(uintptr_t)b->bytes,base=(uintptr_t)f->mem_data;
+            if(!f->open||!f->memfd||!f->memfd_id||!f->mem_data||ptr<base||
+               ptr-base>f->mem_capacity||f->mem_size>UINT64_MAX-4095)continue;
+            uint64_t off=ptr-base,rounded=(f->mem_size+4095)&~UINT64_C(4095);
+            if(off<=rounded&&old_size<=f->mem_capacity-off&&new_size<=rounded-off&&new_size<=f->mem_capacity-off){found=true;break;}
+        }
+    }
     if(!found)return (uint64_t)(int64_t)-38;
     uint64_t start=old;
     if(new_size>old_size){
@@ -1536,6 +1546,8 @@ static uint64_t elf_remap_shared_tmp(struct vm *vm,uint64_t old,uint64_t old_len
     return start;
 }
 
+static uint64_t next_memfd_id;
+static void elf_memfd_publish(struct vm *,const struct elf_file *);
 /* memfd initial allocation is used by both ftruncate and fallocate.
    A successful allocation must create actual zeroed storage and set the
    logical size; a claim of success with zero length breaks Wayland cursors. */
@@ -1543,20 +1555,31 @@ static int elf_memfd_resize(struct vm *vm,struct elf_file *file,uint64_t length)
     if(!file->memfd||file->readonly||(int64_t)length<0)return -22;
     if(length==file->mem_size)return 0;
     if(file->seals&(length<file->mem_size?2:4))return -1;
-    if(file->mem_size)return -95; /* existing shared backing cannot move yet */
-    if(!vm->elf_space){
+    if(file->mem_size){
+        if(length<file->mem_size||length>file->mem_capacity)return -95;
+        memset(file->mem_data+file->mem_size,0,(size_t)(length-file->mem_size));
+    }else if(!vm->elf_space){
         if(length>STATIC_MEMFD_BYTES||static_memfd_count==STATIC_MEMFD_SLOTS)return -12;
         file->mem_data=static_memfd[static_memfd_count++];
-        memset(file->mem_data,0,(size_t)length);
+        file->mem_capacity=STATIC_MEMFD_BYTES;
+        memset(file->mem_data,0,STATIC_MEMFD_BYTES);
     }else{
         uint64_t size=(length+4095)&~UINT64_C(4095);
         if(vm->elf_map_limit<vm->elf_map_next||size>vm->elf_map_limit-vm->elf_map_next)return -12;
+        /* A tiny, explicitly shrink-sealed file is commonly a resizable
+           shared-memory pool. Reserve bounded real headroom for growth
+           without relocating any pointer delivered via SCM_RIGHTS. Extra
+           physical capacity is never exposed as logical file bytes. */
+        if(length<=4096&&(file->seals&2)&&UINT64_C(1048576)<=vm->elf_map_limit-vm->elf_map_next)
+            size=UINT64_C(1048576);
         vm->elf_map_limit-=size;
         size_t offset=(size_t)(vm->elf_map_limit-vm->base);
         file->mem_data=elf_low_physical(vm->elf_space,offset);
+        file->mem_capacity=size;
         memset(file->mem_data,0,(size_t)size);
     }
     file->mem_size=file->node.length=length;
+    elf_memfd_publish(vm,file);
     return 0;
 }
 
@@ -6957,6 +6980,29 @@ static void elf_tmp_repoint_mapped(struct vm *caller,struct elf_tmp_file *file,u
         render_slots[i].task.elf_space!=caller->elf_space)
         elf_tmp_repoint_space(render_slots[i].task.elf_space,file,data);
     print("ELF shared tmpfs backing relocated across live processes bytes=");number(file->length);print("\n");
+}
+/* Every descriptor copy of the same memfd observes the actual logical
+   extent and seals. No other backing or Wayland client can be extended. */
+static void elf_memfd_copy_metadata(struct elf_file *dst,const struct elf_file *src){
+    if(!dst->open||!src->memfd_id||dst->memfd_id!=src->memfd_id)return;
+    dst->mem_data=src->mem_data;dst->mem_size=src->mem_size;
+    dst->mem_capacity=src->mem_capacity;dst->node.length=src->node.length;dst->seals=src->seals;
+}
+static void elf_memfd_publish_vm(struct vm *vm,const struct elf_file *src){
+    if(!vm)return;
+    for(unsigned i=0;i<ELF_FD_SLOTS;i++)elf_memfd_copy_metadata(&vm->linux_files[i],src);
+}
+static void elf_memfd_publish(struct vm *caller,const struct elf_file *file){
+    if(!file->memfd_id)return;
+    struct elf_file src=*file;
+    elf_memfd_publish_vm(caller,&src);
+    if(elf_process_root!=caller)elf_memfd_publish_vm(elf_process_root,&src);
+    for(unsigned i=0;i<RENDER_SLOTS;i++)if(render_slots[i].active&& &render_slots[i].task!=caller)
+        elf_memfd_publish_vm(&render_slots[i].task,&src);
+    for(unsigned i=0;i<ELF_FD_SLOTS;i++)if(elf_sockets[i].references)
+        for(unsigned j=0;j<elf_sockets[i].rights_count;j++)elf_memfd_copy_metadata(&elf_sockets[i].rights[j],&src);
+    if(src.mem_data)for(unsigned i=0;i<ORUX_WL_CONNECTIONS;i++)if(wayland_connections[i].used)
+        orux_wl_grow_shm(&wayland_connections[i].state,src.mem_data,(size_t)src.mem_size);
 }
 static bool arena_vm_pinned(const struct retired_arena_range *range,const struct vm *vm){
     if(!vm)return false;
@@ -12992,6 +13038,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         else if (seals&1) r[AX]=(uint64_t)(int64_t)-1;
                         else {
                             vm->linux_files[fd-3].seals=seals|(unsigned)r[DX];
+                            elf_memfd_publish(vm,&vm->linux_files[fd-3]);
                             r[AX]=0;
                         }
                     } else {
@@ -13010,6 +13057,8 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             memset(&vm->linux_files[slot],0,sizeof(vm->linux_files[slot]));
                             vm->linux_files[slot].open=true;
                             vm->linux_files[slot].memfd=true;
+                            if(++next_memfd_id==0)++next_memfd_id;
+                            vm->linux_files[slot].memfd_id=next_memfd_id;
                             vm->linux_files[slot].open_flags=2;
                             vm->linux_files[slot].descriptor_flags=(unsigned)r[SI]&1;
                             vm->linux_files[slot].seals=((r[SI]&2)?0:1)|((r[SI]&8)?32:0);
@@ -13925,9 +13974,9 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         print("\n");
                     }
                 } else if (r[AX]==25&&vm->elf_space&&vm->elf_dynamic) {
-                    r[AX]=elf_remap_shared_tmp(vm,r[DI],r[SI],r[DX],r[10]);
+                    r[AX]=elf_remap_shared_file(vm,r[DI],r[SI],r[DX],r[10]);
                     if((int64_t)r[AX]>=0){
-                        print("ELF shared tmpfs mremap KiB ");number((uint32_t)(r[DX]>>10));print("\n");
+                        print("ELF shared file mremap KiB ");number((uint32_t)(r[DX]>>10));print("\n");
                     }
                 } else if (r[AX]==11&&r[DI]>=UINT64_C(1)<<32&&vm->elf_dynamic) {
                     r[AX]=(uint64_t)(int64_t)elf_unreserve(vm,r[DI],r[SI]);
