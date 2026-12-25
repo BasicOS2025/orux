@@ -58,6 +58,7 @@ uint8_t *package_workspace(size_t *bytes);
 void package_commit_space(size_t remaining);
 void executable_memory(void *base,size_t capacity);
 void executable_memory_high(void *base,size_t capacity);
+void executable_memory_finalize(void);
 void rng_init(void);
 bool rng_read(uint8_t *data, unsigned size);
 bool net_init(void);
@@ -221,6 +222,8 @@ void ui_guest_wayland_drop(unsigned);
 void ui_guest_wayland_drop_surface(unsigned,unsigned);
 void ui_guest_title(const char *);
 void ui_guest_reset(void);
+void *ui_window_backing_allocate(size_t);
+void ui_window_backing_release(void *,size_t);
 
 
 #include "tcp-tx.h"

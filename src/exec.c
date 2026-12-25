@@ -37,6 +37,10 @@ static size_t elf_load_shared;
 static uint8_t *elf_load_prefix,*elf_load_private;
 static uint8_t *high_arena;
 static size_t high_capacity,high_remaining;
+/* A bounded low-memory persistent pool is reserved once at boot, outside
+   the package/ELF workspace. It is used only if high memory cannot satisfy
+   an actual allocation; unused pages are never touched. */
+static uint8_t *tmp_low_begin,*tmp_low_end,*tmp_low_cursor;
 #define ARENA arena_size
 #define STACK (arena_size-STACK_BYTES)
 
@@ -46,6 +50,16 @@ void executable_memory(void *base,size_t capacity) {
 }
 void executable_memory_high(void *base,size_t capacity){
     high_arena=base;high_capacity=capacity;high_remaining=capacity;
+}
+void executable_memory_finalize(void){
+    if(!extra_arena||extra_capacity<(128u<<20)||tmp_low_begin)return;
+    size_t reserve=extra_capacity>=(512u<<20)?(16u<<20):
+                   extra_capacity>=(256u<<20)?(8u<<20):(4u<<20);
+    size_t aligned=extra_capacity&~(size_t)4095;
+    if(reserve>aligned)return;
+    tmp_low_begin=extra_arena+aligned-reserve;
+    tmp_low_cursor=tmp_low_begin;tmp_low_end=extra_arena+aligned;
+    extra_capacity=aligned-reserve;
 }
 /* Package installation runs in the shell, between guest executions. Scratch
  * starts at the bottom; committed package storage grows down from the top. */
@@ -937,26 +951,53 @@ static uint8_t *tmp_global_allocate(size_t bytes){
         if(!tmp_global_free[best].size)tmp_global_free[best]=tmp_global_free[--tmp_global_free_count];
         return data;
     }
-    if(!high_arena||bytes>TMP_GLOBAL_LIMIT-tmp_global_reserved||bytes>high_remaining||bytes>high_capacity)return NULL;
-    uint8_t *data=high_arena;
-    high_arena+=bytes;high_capacity-=bytes;high_remaining-=bytes;tmp_global_reserved+=bytes;
-    return data;
+    if(bytes>TMP_GLOBAL_LIMIT-tmp_global_reserved)return NULL;
+    uint8_t *data;
+    if(high_arena&&bytes<=high_remaining&&bytes<=high_capacity){
+        data=high_arena;high_arena+=bytes;high_capacity-=bytes;high_remaining-=bytes;
+    }else if(tmp_low_cursor&&bytes<=(size_t)(tmp_low_end-tmp_low_cursor)){
+        data=tmp_low_cursor;tmp_low_cursor+=bytes;
+    }else return NULL;
+    tmp_global_reserved+=bytes;return data;
 }
 static void tmp_global_release(uint8_t *base,size_t bytes){
     if(!base||!bytes)return;
-    /* Merge adjacent free extents before returning the contiguous edge. */
+    /* Merge only within the original physical region, even if the low
+       reserved pool happens to border the high arena. */
+    bool low=tmp_low_begin&&(uintptr_t)base>=(uintptr_t)tmp_low_begin&&(uintptr_t)base<(uintptr_t)tmp_low_end;
     for(unsigned i=0;i<tmp_global_free_count;){
         uint8_t *other=tmp_global_free[i].base;size_t n=tmp_global_free[i].size;
+        bool other_low=tmp_low_begin&&(uintptr_t)other>=(uintptr_t)tmp_low_begin&&(uintptr_t)other<(uintptr_t)tmp_low_end;
+        if(low!=other_low){++i;continue;}
         if(base+bytes==other){bytes+=n;}
         else if(other+n==base){base=other;bytes+=n;}
         else {++i;continue;}
         tmp_global_free[i]=tmp_global_free[--tmp_global_free_count];i=0;
     }
-    if(base+bytes==high_arena){
+    if(low&&base+bytes==tmp_low_cursor){
+        tmp_low_cursor=base;tmp_global_reserved-=bytes;
+    }else if(!low&&base+bytes==high_arena){
         high_arena=base;high_capacity+=bytes;high_remaining+=bytes;tmp_global_reserved-=bytes;
     }else if(tmp_global_free_count<TMP_GLOBAL_EXTENTS){
         tmp_global_free[tmp_global_free_count].base=base;
         tmp_global_free[tmp_global_free_count++].size=bytes;
+    }
+}
+/* Native compositor frames use the same real, bounded high extent
+   allocator as shared tmpfs. Extra frame memory is charged only while
+   a surface owns it and returned on hide, close, or session reset. */
+void *ui_window_backing_allocate(size_t bytes){
+    if(!bytes||bytes>SIZE_MAX-4095)return NULL;
+    size_t rounded=(bytes+4095)&~(size_t)4095;
+    void *data=tmp_global_allocate(rounded);
+    if(data){print("BASICOS_WINDOW_BACKING_ALLOC KiB ");number((uint32_t)(rounded>>10));print("\n");}
+    return data;
+}
+void ui_window_backing_release(void *data,size_t bytes){
+    if(data&&bytes&&bytes<=SIZE_MAX-4095){
+        size_t rounded=(bytes+4095)&~(size_t)4095;
+        tmp_global_release(data,rounded);
+        print("BASICOS_WINDOW_BACKING_RELEASE KiB ");number((uint32_t)(rounded>>10));print("\n");
     }
 }
 /* Shared file storage is process-independent. Relocation is permitted only

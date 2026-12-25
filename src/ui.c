@@ -591,8 +591,13 @@ enum { GUEST_X=112,GUEST_Y=89,GUEST_W=800,GUEST_H=600 };
 static unsigned guest_frame_client,guest_frame_surface;
 static int guest_frame_slot=-1;
 static struct ui_window_registry guest_windows;
+/* Four resident fallback frames fit low-memory guests. Additional cached
+   windows reserve physical backing only while mapped, from the shared
+   bounded high-memory pool. No unbacked window is advertised to taskbars. */
+enum { GUEST_BASE_WINDOWS=4 };
+static uint32_t guest_base_frames[GUEST_BASE_WINDOWS][800*600];
 static struct guest_window_frame {
-    uint32_t pixels[800*600];
+    uint32_t *pixels;
     bool server_decorated,maximized;
     char title[96];
 } guest_window_frames[UI_WINDOW_SLOTS];
@@ -623,6 +628,19 @@ bool ui_lxqt_boot_loading(void){return lxqt_default_mode&&!lxqt_boot_ready_repor
 static char guest_title[96]="Guest application";
 void ui_guest_title(const char *title){const char *next=title&&*title?title:tr("Uygulama","Application");if(!eq(guest_title,next)){strcopy(guest_title,next,sizeof(guest_title));dirty=true;}}
 /* Selection changes preserve the actual last buffer of other windows. */
+static bool guest_frame_allocate(unsigned slot){
+    struct guest_window_frame *frame=&guest_window_frames[slot];
+    if(frame->pixels)return true;
+    if(slot<GUEST_BASE_WINDOWS)frame->pixels=guest_base_frames[slot];
+    else frame->pixels=ui_window_backing_allocate(sizeof(guest_base_frames[0]));
+    return frame->pixels!=NULL;
+}
+static void guest_frame_release(unsigned slot){
+    struct guest_window_frame *frame=&guest_window_frames[slot];
+    if(frame->pixels&&slot>=GUEST_BASE_WINDOWS)
+        ui_window_backing_release(frame->pixels,sizeof(guest_base_frames[0]));
+    memset(frame,0,sizeof(*frame));
+}
 static void guest_select_window(void){
     int slot=uiw_active(&guest_windows);
     if(slot<0){
@@ -675,13 +693,15 @@ bool ui_guest_wayland_maximize(unsigned client,unsigned surface,bool max){
     return true;
 }
 void ui_guest_wayland_drop_window(unsigned client,unsigned surface){
-    int old=uiw_active(&guest_windows);
-    if(uiw_remove(&guest_windows,client,surface)&&old!=uiw_active(&guest_windows)){
-        guest_select_window();if(dirty)ui_draw();
+    int old=uiw_active(&guest_windows),slot=uiw_find(&guest_windows,client,surface);
+    if(slot>=0&&uiw_remove(&guest_windows,client,surface)){
+        if(old!=uiw_active(&guest_windows))guest_select_window();
+        guest_frame_release((unsigned)slot);if(dirty)ui_draw();
     }
 }
 void ui_guest_reset(void){
     guest_visible=guest_window_grab=guest_maximized=false;guest_frame_client=guest_frame_surface=0;guest_frame_slot=-1;
+    for(unsigned i=0;i<UI_WINDOW_SLOTS;i++)guest_frame_release(i);
     memset(&guest_windows,0,sizeof(guest_windows));
     guest_layer_used=layer_grab_client=layer_grab_surface=0;memset(guest_layers,0,sizeof(guest_layers));dirty=true;
 }
@@ -703,6 +723,11 @@ bool ui_guest_wayland_frame(const uint8_t *pixels,unsigned w,unsigned h,unsigned
     int old_active=uiw_active(&guest_windows);
     int slot=uiw_present(&guest_windows,client,surface);
     if(slot<0)return false;
+    bool new_frame=guest_window_frames[slot].pixels==NULL;
+    if(!guest_frame_allocate((unsigned)slot)){
+        (void)uiw_remove(&guest_windows,client,surface);
+        return false;
+    }
     if(minimized)(void)uiw_minimize(&guest_windows,client,surface);
     struct guest_window_frame *f=&guest_window_frames[slot];
     const char *name=title&&*title?title:tr("Uygulama","Application");
@@ -712,7 +737,7 @@ bool ui_guest_wayland_frame(const uint8_t *pixels,unsigned w,unsigned h,unsigned
         for (unsigned x=0;x<800;x++) {
             const uint8_t *bgra=pixels+(y*h/600)*stride+(x*w/800)*4;
             uint32_t value=((uint32_t)(opaque?255:bgra[3])<<24)|((uint32_t)bgra[2]<<16)|((uint32_t)bgra[1]<<8)|bgra[0];
-            if(f->pixels[y*800+x]!=value){f->pixels[y*800+x]=value;changed=true;}
+            if(new_frame||f->pixels[y*800+x]!=value){f->pixels[y*800+x]=value;changed=true;}
         }
     if(uiw_active(&guest_windows)==slot||old_active!=uiw_active(&guest_windows)){
         guest_select_window();if(changed)dirty=true;
@@ -732,8 +757,12 @@ static void guest_layer_remove(unsigned slot){
 void ui_guest_wayland_drop(unsigned client){
     for(unsigned i=0;i<GUEST_LAYERS;i++)if(guest_layers[i].client==client)guest_layer_remove(i);
     if(layer_grab_client==client)layer_grab_client=layer_grab_surface=0;
-    int old=uiw_active(&guest_windows);uiw_drop_client(&guest_windows,client);
+    int old=uiw_active(&guest_windows);
+    bool removed[UI_WINDOW_SLOTS]={false};
+    for(unsigned i=0;i<UI_WINDOW_SLOTS;i++)removed[i]=guest_windows.keys[i].client==client;
+    uiw_drop_client(&guest_windows,client);
     if(old!=uiw_active(&guest_windows))guest_select_window();
+    for(unsigned i=0;i<UI_WINDOW_SLOTS;i++)if(removed[i])guest_frame_release(i);
     if(dirty)ui_draw();
 }
 void ui_guest_wayland_drop_surface(unsigned client,unsigned surface){

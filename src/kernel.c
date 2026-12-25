@@ -146,6 +146,7 @@ static void find_executable_memory(const uint8_t *map,uint64_t reserved) {
 #ifdef __x86_64__
     if(high_best)executable_memory_high((void *)high_best,high_capacity);
 #endif
+    executable_memory_finalize();
 }
 static struct framebuffer boot_info(uintptr_t addr) {
     struct framebuffer fb={0};
