@@ -576,7 +576,43 @@ _Static_assert(RENDER_SLOTS<=32,"COW snapshot mask capacity");
 #else
 enum { RENDER_SLOTS=8 };
 #endif
-static struct elf_address_space render_spaces[RENDER_SLOTS];
+/* Scheduled processes own address-space metadata only while a slot is
+   in use. A reaped PID cannot retain a pointer into recycled backing.
+   Two emergency spaces preserve limited recovery-mode scheduling if the
+   ordinary shared physical pool is exhausted. */
+enum { RENDER_SPACE_FALLBACK=2,
+       RENDER_SPACE_BYTES=(sizeof(struct elf_address_space)+4095u)&~4095u };
+static struct elf_address_space *render_spaces[RENDER_SLOTS];
+static struct elf_address_space render_space_fallback[RENDER_SPACE_FALLBACK];
+static bool render_space_fallback_used[RENDER_SPACE_FALLBACK];
+static unsigned render_space_live,render_space_peak,render_space_dynamic,render_space_dynamic_peak;
+static struct elf_address_space *render_space_get(unsigned index){
+    if(index>=RENDER_SLOTS)return NULL;
+    if(render_spaces[index])return render_spaces[index];
+    struct elf_address_space *space=(void *)tmp_global_allocate(RENDER_SPACE_BYTES);
+    if(space){if(++render_space_dynamic>render_space_dynamic_peak)render_space_dynamic_peak=render_space_dynamic;}
+    else for(unsigned i=0;i<RENDER_SPACE_FALLBACK;i++)if(!render_space_fallback_used[i]){
+        render_space_fallback_used[i]=true;space=&render_space_fallback[i];break;
+    }
+    if(!space)return NULL;
+    memset(space,0,sizeof(*space));render_spaces[index]=space;
+    if(++render_space_live>render_space_peak)render_space_peak=render_space_live;
+    return space;
+}
+static void render_space_release(unsigned index){
+    if(index>=RENDER_SLOTS||!render_spaces[index])return;
+    struct elf_address_space *space=render_spaces[index];render_spaces[index]=NULL;
+    if(render_space_live)--render_space_live;
+    for(unsigned i=0;i<RENDER_SPACE_FALLBACK;i++)if(space==&render_space_fallback[i]){
+        render_space_fallback_used[i]=false;memset(space,0,sizeof(*space));return;
+    }
+    if(render_space_dynamic)--render_space_dynamic;
+    tmp_global_release((uint8_t *)space,RENDER_SPACE_BYTES);
+}
+static void render_space_reset(void){
+    for(unsigned i=0;i<RENDER_SLOTS;i++)render_space_release(i);
+    render_space_peak=render_space_dynamic_peak=0;
+}
 static struct elf_socket {
     unsigned rights_count;
     struct elf_file rights[16];
@@ -2844,7 +2880,8 @@ static bool elf_load(const struct executable *source,struct vm *vm) {
         vm->elf_map_next=(highest+4095u)&~4095u;
         vm->elf_map_limit=vm->base+image_size;
         if(!interp)vm->elf_brk_base=vm->elf_brk_current=vm->elf_map_next;
-        vm->elf_space=vm->elf_child_process?&render_spaces[vm->pid-2]:&elf_initial_space;
+        if(vm->elf_child_process&&(vm->pid<2||vm->pid>=2+RENDER_SLOTS||!render_spaces[vm->pid-2]))return false;
+        vm->elf_space=vm->elf_child_process?render_spaces[vm->pid-2]:&elf_initial_space;
         memset(vm->elf_space,0,sizeof(*vm->elf_space));
         vm->elf_space->storage=arena;
         vm->elf_space->stack=elf_load_shared?elf_load_private+image_size-elf_load_shared:arena+image_size;
@@ -8232,7 +8269,8 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
     (void)old_bytes;
 #endif
     struct vm *task=&slot->task;
-    struct elf_address_space *space=&render_spaces[slot-render_slots];
+    struct elf_address_space *space=render_space_get((unsigned)(slot-render_slots));
+    if(!space)return false;
     size_t room=parent->elf_map_limit-parent->elf_map_next;
     size_t shared=0;
     bool same_current=forked->elf_path&&eq(exec_target,forked->elf_path);
@@ -8553,6 +8591,8 @@ static void elf_reap_orphan_slot(struct render_slot *slot){
     arena_retire(slot->arena_storage,slot->arena_bytes);
     slot->arena_storage=NULL;slot->arena_bytes=0;
     slot->pid=slot->parent_pid=slot->pid_for_parent=slot->wait_group=0;
+    slot->task.elf_space=NULL;
+    render_space_release((unsigned)(slot-render_slots));
 }
 static void elf_adopt_orphans(unsigned parent){
     for(unsigned i=0;i<RENDER_SLOTS;i++){
@@ -8837,8 +8877,9 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
                            struct orux_userns credentials,struct render_slot *slot,unsigned index){
     struct vm *root=elf_process_root;
     if(!root||root==parent||!root->elf_space||!parent->elf_space)return -11;
-    struct elf_address_space *old=parent->elf_space,*space=&render_spaces[index];
+    struct elf_address_space *old=parent->elf_space;
     if(!elf_watch_can_copy(old))return -12;
+    struct elf_address_space *space=render_space_get(index);if(!space)return -12;
     size_t used=(size_t)(parent->elf_map_next-parent->base),high=ELF_STACK_BYTES;
     size_t shared=0;
 #ifdef __x86_64__
@@ -12248,6 +12289,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                                 arena_retire(found->arena_storage,found->arena_bytes);
                                 found->arena_storage=NULL;found->arena_bytes=0;
                                 found->pid=0;found->parent_pid=0;found->pid_for_parent=0;found->wait_group=0;
+                                found->task.elf_space=NULL;render_space_release((unsigned)(found-render_slots));
                                 arena_reclaim_root_tail(NULL);
                             }
                             r[AX]=0;
@@ -12301,6 +12343,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             arena_retire(found->arena_storage,found->arena_bytes);
                             found->arena_storage=NULL;found->arena_bytes=0;
                             found->pid=0;found->parent_pid=0;found->pid_for_parent=0;found->wait_group=0;
+                                found->task.elf_space=NULL;render_space_release((unsigned)(found-render_slots));
                             arena_reclaim_root_tail(NULL);
                         }
                     }
@@ -15690,6 +15733,7 @@ static void execute_source(const struct executable *source) {
     next_namespace_id=1;pidns_count=0;
     for(unsigned i=0;i<RENDER_SLOTS;i++){nested_cow_clear(i);elf_share_unmap(i);}
     elf_socket_table_reset();
+    render_space_reset();
     running_elf=source; scheduled_exec_slot=NULL;exec_pending=false; high_remaining=high_capacity; next_guest_tid=1024; memset(render_slots,0,sizeof(render_slots));memset(retired_arena,0,sizeof(retired_arena));
     static_memfd_count=0;
     memset(elf_ptys,0,sizeof(elf_ptys));
@@ -15861,6 +15905,14 @@ static void execute_source(const struct executable *source) {
         print("BASICOS_INET_POOL_PEAK ");number(elf_inet_peak);
         print(" DYNAMIC_KIB ");number(elf_inet_dynamic_peak*(ELF_INET_BYTES/1024));
         print(" LIVE ");number(elf_inet_live);print("\n");
+    }
+    for(unsigned i=0;i<RENDER_SLOTS;i++)if(!render_slots[i].active){
+        render_slots[i].task.elf_space=NULL;render_space_release(i);
+    }
+    if(render_space_peak){
+        print("BASICOS_RENDER_SPACE_PEAK ");number(render_space_peak);
+        print(" DYNAMIC_KIB ");number(render_space_dynamic_peak*(RENDER_SPACE_BYTES/1024));
+        print(" LIVE ");number(render_space_live);print("\n");
     }
     elf_inet_peak=elf_inet_dynamic_peak=0;
 }
