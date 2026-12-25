@@ -54,9 +54,10 @@ void executable_memory_high(void *base,size_t capacity){
     high_arena=base;high_capacity=capacity;high_remaining=capacity;
 }
 void executable_memory_finalize(void){
-    if(!extra_arena||extra_capacity<(128u<<20)||tmp_low_begin)return;
+    if(!extra_arena||extra_capacity<(32u<<20)||tmp_low_begin)return;
     size_t reserve=extra_capacity>=(512u<<20)?(16u<<20):
-                   extra_capacity>=(256u<<20)?(8u<<20):(4u<<20);
+                   extra_capacity>=(256u<<20)?(8u<<20):
+                   extra_capacity>=(128u<<20)?(4u<<20):(1u<<20);
     size_t aligned=extra_capacity&~(size_t)4095;
     if(reserve>aligned)return;
     tmp_low_begin=extra_arena+aligned-reserve;
@@ -1002,7 +1003,7 @@ static int elf_wayland_send(struct elf_socket *socket,const uint8_t *data,size_t
     struct orux_wl_fd fd={.pixels=pixels,.size=capacity};
     return elf_wayland_send_fds(socket,data,size,pixels?&fd:NULL,pixels?1:0);
 }
-enum { ELF_TMP_FILES=1024, ELF_TMP_PATH=256, ELF_TMP_CAPACITY=16384 };
+enum { ELF_TMP_FILES=1024, ELF_TMP_PATH=256, ELF_TMP_CAPACITY=4096 };
 struct elf_stamp { int64_t sec; uint32_t nsec; };
  #ifdef __x86_64__
 static uint64_t epoch_ns;
@@ -1157,17 +1158,25 @@ static bool elf_tmp_reserve(struct vm *vm,struct elf_tmp_file *file,uint64_t len
         if(extra>(1u<<20))extra=1u<<20;
         if(size<=SIZE_MAX-extra-4095)size=(size+extra+4095)&~(size_t)4095;
     }
-    uint8_t *data;
-    if(file->guest_owned){
+    uint8_t *data=NULL;
+    bool global_data=false;
+    /* Anonymous descriptor-private /proc snapshots are short-lived. Use the
+       same reusable pool as shared temporary files when available, instead
+       of taking a new monotonic process reservation on every large open. */
+    if(file->guest_owned||!file->path[0]){
         data=tmp_global_allocate(size);
         if(!data){size=(length+4095)&~UINT64_C(4095);if(size<file->capacity)size=file->capacity;data=tmp_global_allocate(size);}
-        if(!data)return false;
-    }else if(size<=room){
-        vm->elf_map_limit-=size;
-        data=elf_low_physical(vm->elf_space,(size_t)(vm->elf_map_limit-vm->base));
-    }else{
-        data=elf_spill_allocate(vm,size);
-        if(!data)return false;
+        if(data)global_data=true;
+        else if(file->guest_owned)return false;
+    }
+    if(!data){
+        if(size<=room){
+            vm->elf_map_limit-=size;
+            data=elf_low_physical(vm->elf_space,(size_t)(vm->elf_map_limit-vm->base));
+        }else{
+            data=elf_spill_allocate(vm,size);
+            if(!data)return false;
+        }
     }
     memcpy(data,file->data,file->length);
     memset(data+file->length,0,size-file->length);
@@ -1175,7 +1184,7 @@ static bool elf_tmp_reserve(struct vm *vm,struct elf_tmp_file *file,uint64_t len
     if(file->global_data)tmp_global_release(file->data,file->capacity);
     file->data=data;
     file->capacity=size;
-    file->global_data=file->guest_owned;
+    file->global_data=global_data;
     return true;
 }
 static bool elf_ozone_frame(const struct vm *vm,const struct elf_tmp_file *file) {
@@ -1469,7 +1478,8 @@ static int elf_proc_maps(struct vm *vm) {
     }
     return (int)slot+1;
 fail:
-    file->used=false;return 0;
+    if(file->global_data)tmp_global_release(file->data,file->capacity);
+    memset(file,0,sizeof(*file));return 0;
 }
 /* Expose account names, never the BasicOS password records. */
 static const char *linux_username(void) {
@@ -12704,11 +12714,12 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             }
                         }
                     } else if (path&&eq(path,"/proc/self/maps")) {
-                        int temp=(flags&3)?0:elf_proc_maps(vm);
-                        unsigned slot=0;
+                        unsigned slot=0;int temp=0;
                         while (slot<ELF_FD_SLOTS&&vm->linux_files[slot].open) ++slot;
-                        if ((flags&3)||!temp) r[AX]=(uint64_t)(int64_t)-13;
+                        if (flags&3) r[AX]=(uint64_t)(int64_t)-13;
+                        else if (flags&0x10000u) r[AX]=(uint64_t)(int64_t)-20;
                         else if (slot==ELF_FD_SLOTS) r[AX]=(uint64_t)(int64_t)-24;
+                        else if(!(temp=elf_proc_maps(vm))) r[AX]=(uint64_t)(int64_t)-12;
                         else {
                             struct elf_tmp_file *file=&elf_tmp_files[temp-1];
                             ++file->refs;
