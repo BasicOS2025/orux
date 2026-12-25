@@ -638,8 +638,49 @@ static struct elf_socket {
     char client_title[64];
     uint64_t counter;
     uint64_t local_recv_timeout_us,local_send_timeout_us;
-    uint8_t data[16384];
+    uint8_t *data;
 } elf_sockets[ELF_FD_SLOTS];
+/* Allocate the unchanged 16 KiB byte queue only for live descriptions.
+ * A modest emergency pool supports recovery guests with no page allocator.
+ * Pair creation reserves both queues before publishing either descriptor. */
+enum { ELF_SOCKET_BYTES=16384, ELF_SOCKET_FALLBACK=32 };
+static uint8_t elf_socket_fallback[ELF_SOCKET_FALLBACK][ELF_SOCKET_BYTES];
+static bool elf_socket_fallback_used[ELF_SOCKET_FALLBACK];
+static unsigned elf_socket_queue_live,elf_socket_queue_peak,elf_socket_queue_dynamic,elf_socket_queue_dynamic_peak;
+static uint8_t *elf_socket_queue_allocate(void){
+    uint8_t *data=tmp_global_allocate(ELF_SOCKET_BYTES);
+    if(data){if(++elf_socket_queue_dynamic>elf_socket_queue_dynamic_peak)elf_socket_queue_dynamic_peak=elf_socket_queue_dynamic;}
+    else for(unsigned i=0;i<ELF_SOCKET_FALLBACK;i++)if(!elf_socket_fallback_used[i]){
+        elf_socket_fallback_used[i]=true;data=elf_socket_fallback[i];break;
+    }
+    if(!data)return NULL;
+    memset(data,0,ELF_SOCKET_BYTES);
+    if(++elf_socket_queue_live>elf_socket_queue_peak)elf_socket_queue_peak=elf_socket_queue_live;
+    return data;
+}
+static void elf_socket_queue_release(struct elf_socket *socket){
+    uint8_t *data=socket->data;
+    if(!data)return;
+    socket->data=NULL;
+    if(elf_socket_queue_live)--elf_socket_queue_live;
+    for(unsigned i=0;i<ELF_SOCKET_FALLBACK;i++)if(data==elf_socket_fallback[i]){
+        elf_socket_fallback_used[i]=false;memset(data,0,ELF_SOCKET_BYTES);return;
+    }
+    if(elf_socket_queue_dynamic)--elf_socket_queue_dynamic;
+    memset(data,0,ELF_SOCKET_BYTES);
+    tmp_global_release(data,ELF_SOCKET_BYTES);
+}
+static bool elf_socket_init(struct elf_socket *socket,struct elf_socket value){
+    uint8_t *data=elf_socket_queue_allocate();if(!data)return false;
+    *socket=value;socket->data=data;return true;
+}
+static bool elf_socket_pair_queues(struct elf_socket *a,struct elf_socket *b){
+    uint8_t *first=elf_socket_queue_allocate();if(!first)return false;
+    uint8_t *second=elf_socket_queue_allocate();
+    if(!second){a->data=first;elf_socket_queue_release(a);return false;}
+    a->data=first;b->data=second;return true;
+}
+
 /* Only AF_INET descriptors need the TCP/UDP state and its 24 KiB
  * payload queues. Reserve pages on demand instead of embedding one
  * endpoint in every pipe, eventfd, inotify and Unix socket. Keep two
@@ -673,7 +714,7 @@ static void elf_inet_release(struct elf_socket *socket){
     tmp_global_release((uint8_t *)e,ELF_INET_BYTES);
 }
 static void elf_socket_reset(struct elf_socket *socket){
-    elf_inet_release(socket);memset(socket,0,sizeof(*socket));
+    elf_inet_release(socket);elf_socket_queue_release(socket);memset(socket,0,sizeof(*socket));
 }
 static void elf_socket_table_reset(void){
     for(unsigned i=0;i<ELF_FD_SLOTS;i++)elf_socket_reset(&elf_sockets[i]);
@@ -740,7 +781,7 @@ static bool elf_wayland_keymap_fd(void *context){
 }
 static bool elf_wayland_emit(void *context,const uint8_t *data,size_t size) {
     struct elf_socket *socket=context;
-    if (size>sizeof(socket->data)-socket->length) return false;
+    if (size>ELF_SOCKET_BYTES-socket->length) return false;
     memcpy(socket->data+socket->length,data,size);
     if(size)++socket->read_epoch;
     socket->length+=(unsigned)size;
@@ -774,7 +815,7 @@ static void elf_wayland_clip_sync(void *ctx){
         if(!w||w->failed)continue;
         /* A full socket queue is backpressure, not a fake delivered offer.
            Retry on focus or the next native Wayland request. */
-        if(sizeof(sock->data)-sock->length<4096)continue;
+        if(ELF_SOCKET_BYTES-sock->length<4096)continue;
         const struct orux_wl_clip_source *visible=active_wayland_socket==i+1?src:NULL;
         (void)orux_wl_clipboard_selection(w,active_wayland_socket==i+1,visible?elf_clipboard.token:0,visible,elf_wayland_emit,sock);
     }
@@ -809,7 +850,7 @@ static bool elf_wayland_clip_receive(void *ctx,uint64_t token,const char *mime,u
     struct orux_wl *owner=elf_wayland_live(elf_clipboard.client);
     if(!owner||!orux_wl_clipboard_has_mime(orux_wl_clipboard_source(owner,elf_clipboard.source),mime))return true;
     struct elf_socket *sock=&elf_sockets[elf_clipboard.client-1];
-    if(sock->rights_count>=16||sizeof(sock->data)-sock->length<128||!elf_wayland_pipe_hold(NULL,pipe))return true;
+    if(sock->rights_count>=16||ELF_SOCKET_BYTES-sock->length<128||!elf_wayland_pipe_hold(NULL,pipe))return true;
     struct elf_file *f=&sock->rights[sock->rights_count++];
     *f=(struct elf_file){.open=true,.socket=pipe,.open_flags=1};
     if(!orux_wl_clipboard_send(owner,elf_clipboard.source,mime,elf_wayland_emit,sock)){
@@ -840,7 +881,7 @@ static void elf_wayland_foreign_sync(void){
     for(unsigned i=0;i<ELF_FD_SLOTS;i++){
         struct elf_socket *sock=&elf_sockets[i];
         struct orux_wl *w=elf_wayland_live(i+1);
-        if(w&&w->foreign_action&&!w->failed&&sizeof(sock->data)-sock->length>=4096)
+        if(w&&w->foreign_action&&!w->failed&&ELF_SOCKET_BYTES-sock->length>=4096)
             (void)orux_wl_foreign_sync(w,views,used,elf_wayland_emit,sock);
     }
 }
@@ -1741,7 +1782,7 @@ static void elf_socket_close(unsigned id) {
         if (socket->peer) elf_socket_reset(&elf_sockets[socket->peer-1]);
     } else if (socket->peer) elf_sockets[socket->peer-1].peer=0;
     for(unsigned i=0;i<socket->pending_count;i++)elf_socket_close(socket->pending_connections[i]);
-    memset(socket,0,sizeof(*socket));
+    elf_socket_reset(socket);
 }
 
 
@@ -4145,7 +4186,7 @@ static void elf_notify(const char *path,unsigned event) {
         }
         unsigned bytes=*name?(strlen(name)+4)&~3u:0;
         struct elf_socket *s=&elf_sockets[id-1];
-        if (16+bytes>sizeof(s->data)-s->length) continue;
+        if (16+bytes>ELF_SOCKET_BYTES-s->length) continue;
         uint8_t *entry=s->data+s->length;
         memset(entry,0,16+bytes);
         put_u32(entry,i+1);
@@ -4164,11 +4205,11 @@ static int elf_inotify(struct vm *vm,uint64_t *r) {
         while (fd<ELF_FD_SLOTS&&vm->linux_files[fd].open) ++fd;
         while (id<ELF_FD_SLOTS&&elf_sockets[id].references) ++id;
         if (fd==ELF_FD_SLOTS||id==ELF_FD_SLOTS) return -24;
+        if(!elf_socket_init(&elf_sockets[id],(struct elf_socket){.references=1,.notify=true,.flags=flags&0x800}))return -12;
         memset(&vm->linux_files[fd],0,sizeof(vm->linux_files[fd]));
         vm->linux_files[fd].open=true;
         vm->linux_files[fd].socket=id+1;
         vm->linux_files[fd].descriptor_flags=!!(flags&0x80000);
-        elf_sockets[id]=(struct elf_socket){.references=1,.notify=true,.flags=flags&0x800};
         return fd+3;
     }
     if (r[DI]<3||r[DI]>=ELF_FD_LIMIT||!vm->linux_files[r[DI]-3].open) return -9;
@@ -4230,7 +4271,7 @@ static void elf_socket_consumed(struct elf_socket *s,unsigned before){
         print("Wayland button queue consumed client ");number(s->wayland);print(" ");number(before);print(" -> ");number(s->length);print("\n");
         if(!s->length)s->pointer_event_pending=false;
     }
-    if(s->peer&&before>s->length&&(before==sizeof(s->data)||!s->length))
+    if(s->peer&&before>s->length&&(before==ELF_SOCKET_BYTES||!s->length))
         ++elf_sockets[s->peer-1].write_epoch;
 }
 static int elf_message(struct vm *vm,uint64_t fd,uint64_t ptr,unsigned flags,bool send) {
@@ -4299,7 +4340,7 @@ static int elf_message(struct vm *vm,uint64_t fd,uint64_t ptr,unsigned flags,boo
     } else if (!s->length) return s->peer?-11:0;
     unsigned prefix=s->packet?4:0;
     if (!send&&s->length<prefix) return -5;
-    unsigned limit=send?sizeof(s->data)-prefix:prefix?le32(s->data):s->length;
+    unsigned limit=send?ELF_SOCKET_BYTES-prefix:prefix?le32(s->data):s->length;
     if (!send&&limit>s->length-prefix) return -5;
     unsigned n=0;
     for (unsigned i=0;i<count;i++) {
@@ -4614,6 +4655,7 @@ static int elf_pty_open(struct vm *vm,const char *path,unsigned flags){
         while(index<ELF_PTYS&&elf_ptys[index].used)++index;
         for(unsigned i=0;i<ELF_FD_SLOTS&&count<2;i++)if(!elf_sockets[i].references)ids[count++]=i+1;
         if(index==ELF_PTYS||count<2)return -24;
+        if(!elf_socket_pair_queues(&elf_sockets[ids[0]-1],&elf_sockets[ids[1]-1]))return -12;
         struct elf_pty *p=&elf_ptys[index];memset(p,0,sizeof(*p));
         p->used=p->locked=true;p->master=ids[0];p->slave=ids[1];
         p->owner_uid=guest_uid(vm);p->owner_namespace=vm->userns.namespace_id;
@@ -4624,7 +4666,7 @@ static int elf_pty_open(struct vm *vm,const char *path,unsigned flags){
         p->winsize[0]=24;p->winsize[2]=80;
         for(unsigned i=0;i<2;i++){
             struct elf_socket *socket=&elf_sockets[ids[i]-1];
-            *socket=(struct elf_socket){.references=1,.flags=2|(i?0:flags&0x800),.peer=ids[1-i],.pty=index+1};
+            *socket=(struct elf_socket){.references=1,.flags=2|(i?0:flags&0x800),.peer=ids[1-i],.pty=index+1,.data=socket->data};
             elf_socket_creator(socket,vm);
         }
         id=ids[0];
@@ -4668,7 +4710,7 @@ static int64_t elf_pty_write(struct elf_socket *s,const uint8_t *data,size_t n){
         if(!master){
             uint8_t out[2]={c,0};unsigned count=1;
             if((output_flags&5)==5&&c==10){out[0]=13;out[1]=10;count=2;}
-            if(count>sizeof(peer->data)-peer->length)break;
+            if(count>ELF_SOCKET_BYTES-peer->length)break;
             elf_pty_queue(peer,out,count);continue;
         }
         if(c==13&&(input&0x80))continue;
@@ -4680,7 +4722,7 @@ static int64_t elf_pty_write(struct elf_socket *s,const uint8_t *data,size_t n){
         if(canonical&&c&&c==p->termios[19]){
             if(p->line_length){
                 const uint8_t erase[]={8,32,8};
-                if(echo&&sizeof(s->data)-s->length<sizeof erase)break;
+                if(echo&&ELF_SOCKET_BYTES-s->length<sizeof erase)break;
                 --p->line_length;if(echo)elf_pty_queue(s,erase,sizeof erase);
             }
             continue;
@@ -4690,17 +4732,17 @@ static int64_t elf_pty_write(struct elf_socket *s,const uint8_t *data,size_t n){
         }
         bool eof=canonical&&c&&c==p->termios[21];
         if(eof){
-            if(p->line_length>sizeof(peer->data)-peer->length)break;
+            if(p->line_length>ELF_SOCKET_BYTES-peer->length)break;
             if(p->line_length)elf_pty_queue(peer,p->line,p->line_length);
             else {p->eof=true;++peer->read_epoch;}
             p->line_length=0;continue;
         }
         bool flush=!canonical||c==10;
         if(canonical&&p->line_length==sizeof(p->line))break;
-        if(flush&&1u+(canonical?p->line_length:0)>sizeof(peer->data)-peer->length)break;
+        if(flush&&1u+(canonical?p->line_length:0)>ELF_SOCKET_BYTES-peer->length)break;
         uint8_t echoed[2]={c,0};unsigned echo_n=1;
         if(c==10&&(output_flags&5)==5){echoed[0]=13;echoed[1]=10;echo_n=2;}
-        if(echo&&echo_n>sizeof(s->data)-s->length)break;
+        if(echo&&echo_n>ELF_SOCKET_BYTES-s->length)break;
         if(canonical){p->line[p->line_length++]=c;if(flush){elf_pty_queue(peer,p->line,p->line_length);p->line_length=0;}}
         else elf_pty_queue(peer,&c,1);
         if(echo)elf_pty_queue(s,echoed,echo_n);
@@ -4731,7 +4773,7 @@ static int64_t elf_pipe_write(struct elf_socket *s,const uint8_t *data,size_t n,
     if(!s->peer)return -32; /* EPIPE; process signal delivery is separate */
     if(!data)return -14;
     struct elf_socket *reader=&elf_sockets[s->peer-1];
-    size_t room=sizeof(reader->data)-reader->length;
+    size_t room=ELF_SOCKET_BYTES-reader->length;
     if(!room||(atomic&&room<n))return -11;
     if(n>room)n=room;
     memcpy(reader->data+reader->length,data,n);reader->length+=(unsigned)n;++reader->read_epoch;
@@ -4745,21 +4787,21 @@ static int64_t elf_pipe_read(struct vm *vm,struct elf_socket *s,uint64_t addr,si
     uint8_t *out=memory(vm,addr,n);if(!out)return -14;
     memcpy(out,s->data,n);unsigned before=s->length;s->length-=(unsigned)n;
     memmove(s->data,s->data+n,s->length);
-    if(s->peer&&before>sizeof(s->data)-ELF_PIPE_ATOMIC&&s->length<=sizeof(s->data)-ELF_PIPE_ATOMIC)
+    if(s->peer&&before>ELF_SOCKET_BYTES-ELF_PIPE_ATOMIC&&s->length<=ELF_SOCKET_BYTES-ELF_PIPE_ATOMIC)
         ++elf_sockets[s->peer-1].write_epoch;
     return (int64_t)n;
 }
 static __attribute__((unused)) unsigned elf_pipe_ready(struct elf_socket *s){
     if((s->flags&3)==0)return (s->length?1u:0u)|(!s->peer?16u:0u);
     if(!s->peer)return 8u;
-    return sizeof(s->data)-elf_sockets[s->peer-1].length>=ELF_PIPE_ATOMIC?4u:0u;
+    return ELF_SOCKET_BYTES-elf_sockets[s->peer-1].length>=ELF_PIPE_ATOMIC?4u:0u;
 }
 static __attribute__((unused)) unsigned elf_pty_ready(struct elf_socket *s){
     struct elf_pty *p=&elf_ptys[s->pty-1];bool master=elf_pty_master(s,p);
     bool connected=s->peer&&(!master||elf_sockets[s->peer-1].references>1);
     unsigned events=(s->length||(!master&&p->eof)||!connected)?1:0;
     if(!connected)return events|16;
-    if(elf_sockets[s->peer-1].length<sizeof(s->data))events|=4;
+    if(elf_sockets[s->peer-1].length<ELF_SOCKET_BYTES)events|=4;
     return events;
 }
 static const struct vm *elf_find_proc(const struct vm *,unsigned,bool *);
@@ -4856,7 +4898,7 @@ static int64_t elf_local_vector(struct vm *vm,const uint64_t *r) {
         pipe_vector_atomic=requested<=ELF_PIPE_ATOMIC;
         if(requested&&!socket->peer)return -32;
         if(requested&&requested<=ELF_PIPE_ATOMIC&&
-           requested>sizeof(socket->data)-elf_sockets[socket->peer-1].length)return -11;
+           requested>ELF_SOCKET_BYTES-elf_sockets[socket->peer-1].length)return -11;
     }
     if(stream&&((writing&&stream==1)||(!writing&&(stream==2||stream==3)))) return -9;
     if(file&&!socket&&!stream&&((writing&&file->readonly)||(!writing&&(file->open_flags&3)==1))) return -9;
@@ -4886,7 +4928,7 @@ static int64_t elf_local_vector(struct vm *vm,const uint64_t *r) {
             }else if(writing) {
                 if(!socket->peer) return total?(int64_t)total:-32;
                 struct elf_socket *peer=&elf_sockets[socket->peer-1];
-                if(n>sizeof(peer->data)-peer->length)n=sizeof(peer->data)-peer->length;
+                if(n>ELF_SOCKET_BYTES-peer->length)n=ELF_SOCKET_BYTES-peer->length;
                 if(!n) return total?(int64_t)total:-11;
                 if(peer->pass_credentials&&peer->length&&peer->sender_pid!=vm->pid)return total?(int64_t)total:-11;
                 elf_record_sender(peer,vm);
@@ -4985,7 +5027,7 @@ static int elf_netlink_call(struct vm *vm,struct elf_socket *s,uint64_t *r) {
                 used+=(size_t)n;
             }
         }
-        s->length=(unsigned)netlink_route_snapshot(request,used,s->data,sizeof(s->data));
+        s->length=(unsigned)netlink_route_snapshot(request,used,s->data,ELF_SOCKET_BYTES);
         s->offset=0;
         return (int)used;
     }
@@ -4993,7 +5035,7 @@ static int elf_netlink_call(struct vm *vm,struct elf_socket *s,uint64_t *r) {
         uint8_t *msg=NULL;
         uint64_t count=0,base=0,flags=op==45?r[10]:r[DX];
         size_t capacity=0;
-        if (op==45) capacity=r[DX]>sizeof(s->data)?sizeof(s->data):(size_t)r[DX];
+        if (op==45) capacity=r[DX]>ELF_SOCKET_BYTES?ELF_SOCKET_BYTES:(size_t)r[DX];
         else {
             msg=memory(vm,r[SI],56);
             if (!msg) return -14;
@@ -5003,7 +5045,7 @@ static int elf_netlink_call(struct vm *vm,struct elf_socket *s,uint64_t *r) {
                 const uint8_t *iov=read_memory(vm,base+i*16,16);
                 if (!iov) return -14;
                 size_t n=(size_t)disk_le64(iov+8);
-                capacity+=n>sizeof(s->data)-capacity?sizeof(s->data)-capacity:n;
+                capacity+=n>ELF_SOCKET_BYTES-capacity?ELF_SOCKET_BYTES-capacity:n;
             }
         }
         if (s->offset>=s->length) return -11;
@@ -5054,7 +5096,7 @@ static int elf_unix_socket(struct vm *vm,uint64_t *r) {
             uint64_t type=r[SI]&~UINT64_C(0x80800);
             if ((type!=1&&type!=2&&type!=3)||r[DX]) return -93;
             if (fd==ELF_FD_SLOTS||id==ELF_FD_SLOTS) return -24;
-            elf_sockets[id]=(struct elf_socket){.references=1,.netlink=true,.flags=2|(r[SI]&0x800)};
+            if(!elf_socket_init(&elf_sockets[id],(struct elf_socket){.references=1,.netlink=true,.flags=2|(r[SI]&0x800)}))return -12;
             vm->linux_files[fd]=(struct elf_file){.open=true,.socket=id+1,.descriptor_flags=!!(r[SI]&0x80000)};
             return (int)fd+3;
         }
@@ -5063,10 +5105,11 @@ static int elf_unix_socket(struct vm *vm,uint64_t *r) {
             if (type!=1&&type!=2) return -94;
             if (r[DX]&&r[DX]!=(type==1?6:17)) return -93;
             if (fd==ELF_FD_SLOTS||id==ELF_FD_SLOTS) return -24;
+            if(!elf_socket_init(&elf_sockets[id],(struct elf_socket){.references=1,.network=true,
+                .flags=2|(r[SI]&0x800)}))return -12;
             struct inet_endpoint *endpoint=elf_inet_allocate(type==2);
-            if(!endpoint)return -12;
-            elf_sockets[id]=(struct elf_socket){.references=1,.network=true,
-                .flags=2|(r[SI]&0x800),.endpoint=endpoint};
+            if(!endpoint){elf_socket_reset(&elf_sockets[id]);return -12;}
+            elf_sockets[id].endpoint=endpoint;
             vm->linux_files[fd]=(struct elf_file){.open=true,.socket=id+1,.descriptor_flags=!!(r[SI]&0x80000)};
             print("IPv4 socket ");number(type);print(" fd ");number(fd+3);print("\n");
             return (int)fd+3;
@@ -5076,7 +5119,7 @@ static int elf_unix_socket(struct vm *vm,uint64_t *r) {
         if (r[DX]) return -93;
         if (fd==ELF_FD_SLOTS||id==ELF_FD_SLOTS) return -24;
         flags=r[SI];
-        elf_sockets[id]=(struct elf_socket){.references=1,.flags=2|(flags&0x800)};
+        if(!elf_socket_init(&elf_sockets[id],(struct elf_socket){.references=1,.flags=2|(flags&0x800)}))return -12;
         elf_socket_creator(&elf_sockets[id],vm);
     } else {
         if (r[DI]<3||r[DI]>=ELF_FD_LIMIT||!vm->linux_files[r[DI]-3].open) return -9;
@@ -5146,6 +5189,7 @@ static int elf_unix_socket(struct vm *vm,uint64_t *r) {
                 unsigned index=0;
                 while(index<ORUX_WL_CONNECTIONS&&wayland_connections[index].used) ++index;
                 if (index==ORUX_WL_CONNECTIONS||id==ELF_FD_SLOTS) return -24;
+                if(!elf_socket_init(&elf_sockets[id],(struct elf_socket){.references=1,.peer=handle,.flags=2}))return -12;
                 wayland_connections[index].used=true;
                 wayland_connections[index].layer_seen=wayland_connections[index].toplevel_seen=false;
                 wayland_connections[index].trace_count=0;
@@ -5162,7 +5206,6 @@ static int elf_unix_socket(struct vm *vm,uint64_t *r) {
                 if(vm->elf_path&&eq(vm->elf_path,"/usr/bin/lxqt-panel")&&!guest_fs_sealed(vm)&&guest_uid(vm)==ELF_GUEST_UID)
                     orux_wl_foreign_enable(&wayland_connections[index].state,elf_wayland_foreign_action);
                 orux_wl_seat_enable(&wayland_connections[index].state,wayland_keymap_size,elf_wayland_keymap_fd);
-                elf_sockets[id]=(struct elf_socket){.references=1,.peer=handle,.flags=2};
                 s->peer=id+1;s->wayland=index+1;
                 memcpy(s->name,name,len);s->name_len=len;
                 const char *title=vm->elf_path?vm->elf_path:"Application";
@@ -5184,9 +5227,9 @@ static int elf_unix_socket(struct vm *vm,uint64_t *r) {
             if (!listener->listening) return -111;
             if (listener->pending_count>=listener->pending_limit) return -11;
             if (id==ELF_FD_SLOTS) return -24;
-            elf_sockets[id]=(struct elf_socket){.references=1,.peer=handle,.flags=2,
+            if(!elf_socket_init(&elf_sockets[id],(struct elf_socket){.references=1,.peer=handle,.flags=2,
                 .creator_pid=listener->creator_pid,.creator_pidns=listener->creator_pidns,
-                .creator_local_pid=listener->creator_local_pid};
+                .creator_local_pid=listener->creator_local_pid}))return -12;
             elf_socket_peercred(&elf_sockets[id],s);
             elf_socket_peercred(s,listener);
             s->peer=id+1;
@@ -12254,13 +12297,13 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     while (id<ELF_FD_SLOTS&&elf_sockets[id].references) ++id;
                     if (r[SI]&~UINT64_C(0x80801)) r[AX]=(uint64_t)(int64_t)-22;
                     else if (fd==ELF_FD_SLOTS||id==ELF_FD_SLOTS) r[AX]=(uint64_t)(int64_t)-24;
+                    else if(!elf_socket_init(&elf_sockets[id],(struct elf_socket){.references=1,.event=true,
+                            .semaphore=r[SI]&1,.counter=(uint32_t)r[DI],.flags=2|(r[SI]&0x800)}))r[AX]=(uint64_t)(int64_t)-12;
                     else {
                         memset(&vm->linux_files[fd],0,sizeof(vm->linux_files[fd]));
                         vm->linux_files[fd].open=true;
                         vm->linux_files[fd].socket=id+1;
                         vm->linux_files[fd].descriptor_flags=(r[SI]&0x80000)!=0;
-                        elf_sockets[id]=(struct elf_socket){.references=1,.event=true,
-                            .semaphore=r[SI]&1,.counter=(uint32_t)r[DI],.flags=2|(r[SI]&0x800)};
                         r[AX]=fd+3;
                     }
                 } else if (r[AX]==53&&vm->elf_dynamic) {
@@ -12277,6 +12320,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             if (id_count<2&&!elf_sockets[i].references) ids[id_count++]=i;
                         }
                         if (fd_count<2||id_count<2) r[AX]=(uint64_t)(int64_t)-24;
+                        else if(!elf_socket_pair_queues(&elf_sockets[ids[0]],&elf_sockets[ids[1]]))r[AX]=(uint64_t)(int64_t)-12;
                         else {
                             for (unsigned i=0;i<2;++i) {
                                 unsigned fd=fds[i],id=ids[i];
@@ -12286,7 +12330,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                                 vm->linux_files[fd].socket=id+1;
                                 elf_sockets[id]=(struct elf_socket){
                                     .flags=2|(r[SI]&0x800),.references=1,
-                                    .packet=type==5,.peer=ids[1-i]+1
+                                    .packet=type==5,.peer=ids[1-i]+1,.data=elf_sockets[id].data
                                 };
                                 elf_socket_creator(&elf_sockets[id],vm);
                                 put_u32(out+4*i,fd+3);
@@ -12623,8 +12667,8 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         else if (!socket->peer) r[AX]=(uint64_t)(int64_t)-32;
                         else {
                             struct elf_socket *peer=&elf_sockets[socket->peer-1];
-                            size_t room=sizeof(peer->data)-peer->length;
-                            if (peer->packet&&r[DX]>sizeof(peer->data)-4) r[AX]=(uint64_t)(int64_t)-90;
+                            size_t room=ELF_SOCKET_BYTES-peer->length;
+                            if (peer->packet&&r[DX]>ELF_SOCKET_BYTES-4) r[AX]=(uint64_t)(int64_t)-90;
                             else if (!room||(peer->packet&&room<r[DX]+4)||
                                 (peer->pass_credentials&&peer->length&&(!peer->sender_valid||peer->sender_pid!=vm->pid||peer->sender_pidns!=vm->pid_namespace))) r[AX]=(uint64_t)(int64_t)-11;
                             else {
@@ -13859,7 +13903,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                 } else if (r[AX]==72) {
                     uint64_t fd=r[DI],command=r[SI];
                     if(sid&&elf_sockets[sid-1].pipe&&(command==1031||command==1032))
-                        r[AX]=command==1032||r[DX]==sizeof(elf_sockets[0].data)?sizeof(elf_sockets[0].data):(uint64_t)(int64_t)-95;
+                        r[AX]=command==1032||r[DX]==ELF_SOCKET_BYTES?ELF_SOCKET_BYTES:(uint64_t)(int64_t)-95;
                     else if (command==0||command==1030)
                         r[AX]=(uint64_t)(int64_t)elf_dup(vm,fd,r[DX],command==1030);
                     else if(fd<3){
@@ -14361,6 +14405,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             if (id_count<2&&!elf_sockets[i].references) ids[id_count++]=i;
                         }
                         if (fd_count<2||id_count<2||elf_pipe_serial==0x0fffffffu) r[AX]=(uint64_t)(int64_t)-24;
+                        else if(!elf_socket_pair_queues(&elf_sockets[ids[0]],&elf_sockets[ids[1]]))r[AX]=(uint64_t)(int64_t)-12;
                         else {
                             uint32_t inode=0xd0000000u|++elf_pipe_serial;
                             for (unsigned i=0;i<2;++i) {
@@ -14370,7 +14415,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                                 vm->linux_files[fd].descriptor_flags=(flags&0x80000)!=0;
                                 vm->linux_files[fd].socket=id+1;
                                 elf_sockets[id]=(struct elf_socket){
-                                    .flags=i|(flags&0x800),.references=1,.peer=ids[1-i]+1,.pipe=true,.pipe_inode=inode
+                                    .flags=i|(flags&0x800),.references=1,.peer=ids[1-i]+1,.pipe=true,.pipe_inode=inode,.data=elf_sockets[id].data
                                 };
                                 put_u32(out+4*i,fd+3);
                             }
@@ -14537,7 +14582,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             else if(s->netlink)events=s->length>s->offset?1:4;
                             else if(s->listening||s->notify)events=s->pending_count||s->length?1:0;
                             else if(s->event)events=(s->counter?1:0)|(s->counter<UINT64_MAX-1?4:0);
-                            else events=(s->length||!s->peer?1:0)|(!s->peer?16:elf_sockets[s->peer-1].length<sizeof(s->data)?4:0);
+                            else events=(s->length||!s->peer?1:0)|(!s->peer?16:elf_sockets[s->peer-1].length<ELF_SOCKET_BYTES?4:0);
                         }else if(fd>=3&&vm->linux_files[fd-3].pidfd_slot){
                             events=elf_pidfd_exited(&vm->linux_files[fd-3])?1:0;
                         }else if(fd==0)events=elf_stdio(vm,fd)==4?5:0;
@@ -14639,7 +14684,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                                 } else {
                                     if (s->length||!s->peer) result|=events&1;
                                     if (!s->peer) result|=16;
-                                    else if (elf_sockets[s->peer-1].length<sizeof(s->data)) result|=events&4;
+                                    else if (elf_sockets[s->peer-1].length<ELF_SOCKET_BYTES) result|=events&4;
                                 }
                             } else if(fd>=3&&vm->linux_files[fd-3].pidfd_slot){
                                 if(elf_pidfd_exited(&vm->linux_files[fd-3]))result|=events&1;
@@ -15987,6 +16032,19 @@ static void execute_source(const struct executable *source) {
        or network endpoint backing. Keep the local Wayland cleanup order. */
     elf_watch_reset();
     for(unsigned i=0;i<ELF_FD_SLOTS;i++)if(elf_sockets[i].endpoint)elf_socket_reset(&elf_sockets[i]);
+    /* Non-graphical root invocation is finished; there is no live user
+       of its remaining Unix queues. Keep current Wayland cleanup order
+       for the graphical root until the normal session teardown. */
+    bool had_wayland=false;
+    for(unsigned i=0;i<ORUX_WL_CONNECTIONS;i++)if(wayland_connections[i].used)had_wayland=true;
+    if(!had_wayland)elf_socket_table_reset();
+    if(elf_socket_queue_peak){
+        print("BASICOS_SOCKET_QUEUE_PEAK ");number(elf_socket_queue_peak);
+        print(" DYNAMIC_KIB ");number(elf_socket_queue_dynamic_peak*(ELF_SOCKET_BYTES/1024));
+        print(" LIVE ");number(elf_socket_queue_live);print("\n");
+    }
+    elf_socket_queue_peak=elf_socket_queue_live;
+    elf_socket_queue_dynamic_peak=elf_socket_queue_dynamic;
     if(elf_inet_peak){
         print("BASICOS_INET_POOL_PEAK ");number(elf_inet_peak);
         print(" DYNAMIC_KIB ");number(elf_inet_dynamic_peak*(ELF_INET_BYTES/1024));
