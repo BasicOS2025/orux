@@ -10698,14 +10698,18 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                 uint64_t address;
                 if (!operand_address(vm,modrm,rex,&address)) break;
                 if (vm->long_mode&&(modrm>>6)==0&&(modrm&7)==5) address+=op==0xf6?1:4;
+                if (fs_override) address+=vm->linux_fs_base;
                 const uint8_t *source=read_memory(vm,address,width);
                 if (!source) break;
                 value=width==1?*source:read_pointer(source,width);
             }
             if (!fetch(vm,op==0xf6?1:4,&immediate)) break;
             uint64_t mask=width==8?(uint64_t)(int64_t)(int32_t)immediate:immediate;
-            vm->cpu.zero=(value&mask)==0;
-            vm->cpu.carry=false;
+            uint64_t result=value&mask;
+            vm->cpu.zero=!result;
+            vm->cpu.sign=(result>>(width*8-1))&1;
+            vm->cpu.parity=!__builtin_parity((uint8_t)result);
+            vm->cpu.carry=vm->cpu.overflow=false;
             continue;
         }
         if (op==0x84) {

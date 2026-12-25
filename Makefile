@@ -187,6 +187,8 @@ verify-native:
 	build/check/rep-ret-test
 	$(CC) -nostdlib -static -no-pie tests/stdio-fd.S -o build/check/stdio-fd-test
 	build/check/stdio-fd-test
+	$(CC) -nostdlib -static -no-pie tests/fs-test-immediate.S -o build/check/fs-test-immediate-test
+	build/check/fs-test-immediate-test
 	$(PYTHON) tests/disk-image-layout.py
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/va-range.c -o build/check/va-range-test
 	build/check/va-range-test
