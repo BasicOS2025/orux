@@ -7870,35 +7870,41 @@ static const struct executable *running_elf;
 #define ELF_SHARE_BYTES (UINT64_C(2)<<30)
 _Static_assert(ELF_SHARE_PDPT+RENDER_SLOTS*2<=384u,"ELF supervisor alias window capacity");
 static uint64_t elf_share_pd[RENDER_SLOTS][2][512] __attribute__((aligned(4096)));
-/* Each populated table covers 2 MiB. Most live applications reserve
-   far less than a full 2 GiB alias. Allocate table rows only for actual
-   mappings rather than reserving 128 MiB of kernel BSS for all 32
-   slots. 12288 rows permit 24 GiB of simultaneous alias mappings. */
+/* Each populated 4 KiB table covers a 2 MiB virtual span. Allocate
+   table backing only for mappings that are actually live; retain the
+   previous 12288-row system limit, not a 48 MiB static kernel array. */
 enum { ELF_SHARE_PT_ROWS=12288 };
-_Static_assert(ELF_SHARE_PT_ROWS<=UINT16_MAX,"alias page table row index");
-static uint64_t elf_share_pt_pool[ELF_SHARE_PT_ROWS][512] __attribute__((aligned(4096)));
-static bool elf_share_pt_used[ELF_SHARE_PT_ROWS];
-static uint16_t elf_share_pt_id[RENDER_SLOTS][1024];
+static uint64_t *elf_share_pt_storage[RENDER_SLOTS];
+static unsigned elf_share_pt_count[RENDER_SLOTS],elf_share_pt_live,elf_share_pt_peak;
 static bool elf_share_active[RENDER_SLOTS];
 static uint64_t *elf_share_pt_row(unsigned slot,unsigned table){
-    return elf_share_pt_pool[elf_share_pt_id[slot][table]-1u];
+    return elf_share_pt_storage[slot]+(size_t)table*512;
 }
 static void elf_share_pt_release(unsigned slot){
-    for(unsigned i=0;i<1024;i++){
-        uint16_t id=elf_share_pt_id[slot][i];
-        if(id){elf_share_pt_used[id-1u]=false;elf_share_pt_id[slot][i]=0;}
-    }
+    unsigned count=elf_share_pt_count[slot];
+    if(!count)return;
+    uint8_t *storage=(uint8_t *)elf_share_pt_storage[slot];
+    size_t bytes=(size_t)count*4096u;
+    /* Caller has cleared the supervisor page directory and flushed CR3. */
+    memset(storage,0,bytes);
+    elf_share_pt_count[slot]=0;elf_share_pt_storage[slot]=NULL;
+    elf_share_pt_live-=count;
+    tmp_global_release(storage,bytes);
+    if(!elf_share_pt_live){print("BASICOS_ALIAS_PT_LIVE_KIB 0\n");}
 }
 static bool elf_share_pt_reserve(unsigned slot,unsigned tables){
-    unsigned got=0;
-    for(unsigned i=0;i<ELF_SHARE_PT_ROWS&&got<tables;i++)
-        if(!elf_share_pt_used[i]){
-            elf_share_pt_used[i]=true;
-            elf_share_pt_id[slot][got++]=(uint16_t)(i+1u);
-        }
-    if(got==tables)return true;
-    elf_share_pt_release(slot);
-    return false;
+    if(!tables||tables>1024||elf_share_pt_count[slot]||tables>ELF_SHARE_PT_ROWS-elf_share_pt_live)return false;
+    size_t bytes=(size_t)tables*4096u;
+    uint8_t *storage=tmp_global_allocate(bytes);
+    if(!storage)return false;
+    if((uintptr_t)storage&4095u){tmp_global_release(storage,bytes);return false;}
+    elf_share_pt_storage[slot]=(uint64_t *)storage;elf_share_pt_count[slot]=tables;
+    elf_share_pt_live+=tables;
+    if(elf_share_pt_live>elf_share_pt_peak){
+        elf_share_pt_peak=elf_share_pt_live;
+        print("BASICOS_ALIAS_PT_PEAK_KIB ");number(elf_share_pt_peak*4);print("\n");
+    }
+    return true;
 }
 /* Each scheduled child may take its own bounded physical COW pool.
    A parent write snapshots every live child that still borrows that page.
