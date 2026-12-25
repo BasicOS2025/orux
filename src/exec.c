@@ -9103,13 +9103,24 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
        extent is a separate physical range. Prefer bounded COW for these
        isolated renderer forks, avoiding another full copy for each tab.
        A pressure-only fallback also preserves the older contiguous case.
-       A child that is itself a COW snapshot instead uses the ordinary
-       full private copy; we never borrow recursively fragmented pages. */
-    bool ordinary_parent=!nested_cow[parent->pid-2].active&&!old->borrowed_tail;
+       A second generation may reuse the original contiguous source only
+       when its parent has no new low extent. The parent's private changed
+       pages are copied, never borrowed from a fragmented snapshot. */
+    const struct nested_cow_state *source_cow=&nested_cow[parent->pid-2];
+    bool ordinary_parent=!source_cow->active&&!old->borrowed_tail;
     bool pressure=retired<0&&(!high_arena||minimum>high_remaining)&&(room<=reserve||minimum>room-reserve);
+    bool snapshot_parent=pressure&&source_cow->active&&!source_cow->suspended&&
+        old->shared_prefix&&((old->borrowed_tail&&old->shared_first==immutable)||
+        (!old->borrowed_tail&&old->shared_first==used))&&
+        used==old->shared_size&&used==source_cow->borrowed&&
+        source_cow->pool&&!(source_cow->used&4095u)&&
+        source_cow->used<=source_cow->pool_capacity&&source_cow->used<=NESTED_COW_POOL;
+    if(snapshot_parent)for(size_t i=0;i<source_cow->used/4096u;i++)
+        if(source_cow->page[i]>=used/4096u){snapshot_parent=false;break;}
+    bool snapshot_fork=false;
     bool bootstrap_cow=orux_cow_bootstrap_eligible(parent->elf_chrome_zygote,parent->pid_namespace!=0,
                                                     flags,shared&&old->shared_size,private_used);
-    if(ordinary_parent&&(pressure||bootstrap_cow||(isolated_child&&private_used>=(128u<<20)))&&
+    if((snapshot_parent||(ordinary_parent&&(pressure||bootstrap_cow||(isolated_child&&private_used>=(128u<<20)))))&&
        used>=(64u<<20)&&!(used&4095u)&&used<ELF_SHARE_BYTES&&
        high<=ELF_SHARE_BYTES-used&&high<=SIZE_MAX-(96u<<20)-NESTED_COW_POOL-4095u){
         /* Actual zygote children used ~21 MiB new low growth and less
@@ -9122,20 +9133,23 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
                measured 21 MiB and a private 4 MiB copy-on-write pool.
                No snapshot shares writable bytes without a real copy. */
             size_t growth,pool;
-            if(!(bootstrap_cow?orux_cow_bootstrap_budget(pass,&growth,&pool):
+            if(!((bootstrap_cow||snapshot_parent)?orux_cow_bootstrap_budget(pass,&growth,&pool):
                                  orux_cow_budget(compact_snapshot,pass,&growth,&pool)))break;
+            /* Copy all inherited dirty pages and leave a real 4MiB pool. */
+            if(snapshot_parent&&(pool<(4u<<20)||source_cow->used>pool-(4u<<20)))continue;
             size_t mapped=(high+growth+4095u)&~(size_t)4095;
             size_t target=mapped+pool;
             int small=arena_find_retired(target,parent);
             size_t low_reserve=reserve<(96u<<20)?reserve:(96u<<20);
             if(mapped<=ELF_SHARE_BYTES-used&&(small>=0||(high_arena&&target<=high_remaining)||
                                              (room>low_reserve&&target<=room-low_reserve))){
-                cow_pool=pool;shared=used;private_used=0;
+                cow_pool=pool;shared=used;private_used=0;snapshot_fork=snapshot_parent;
                 need=minimum=preferred=target;retired=small;reserve=low_reserve;isolated_child=false;
                 print("ELF nested COW borrowed MiB ");number(used>>20);
                 print(" private pool MiB ");number(target>>20);
                 print(" low growth MiB ");number(growth>>20);print(" COW MiB ");number(pool>>20);
                 if(bootstrap_cow){print(" ordinary zygote");}
+                if(snapshot_fork){print(" inherited private pages ");number(source_cow->used>>12);}
                 print("\n");
             }
         }
@@ -9216,8 +9230,8 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
     if(shared){
 #ifdef __x86_64__
         uint8_t *prefix=old->shared_size?old->shared_prefix:old->storage;
-        size_t first=cow_pool&&old->shared_size?old->shared_size:shared;
-        uint8_t *borrowed_tail=first<shared?old->physical_tail:NULL;
+        size_t first=snapshot_fork?old->shared_first:cow_pool&&old->shared_size?old->shared_size:shared;
+        uint8_t *borrowed_tail=first<shared?(snapshot_fork?old->borrowed_tail:old->physical_tail):NULL;
         uint8_t *view=elf_share_map_split(index,prefix,shared,first,borrowed_tail,storage,capacity-cow_pool);
         if(!view){
             if(retired>=0)arena_retire(storage,capacity);
@@ -9231,10 +9245,29 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
             struct nested_cow_state *cow=&nested_cow[index];
             cow->active=true;cow->suspended=false;
             uint32_t watch=UINT32_C(1)<<index;
-            nested_cow_mask|=watch;old->cow_watch_mask|=watch;space->cow_watch_mask=watch;
-            cow->origin=old->storage;cow->origin_tail=old->physical_tail;cow->origin_prefix=old->shared_prefix;
+            nested_cow_mask|=watch;space->cow_watch_mask=watch;
+            cow->origin=snapshot_fork?source_cow->origin:old->storage;
+            cow->origin_tail=snapshot_fork?source_cow->origin_tail:old->physical_tail;
+            cow->origin_prefix=snapshot_fork?source_cow->origin_prefix:old->shared_prefix;
             cow->borrowed=shared;cow->mapped=capacity-cow_pool;cow->pool=storage+cow->mapped;cow->used=0;
             cow->pool_capacity=cow_pool;
+            if(snapshot_fork){
+                /* Unchanged pages still reference the original ancestor.
+                   Preserve the parent's dirty pages as independent copies.
+                   If that ancestor remains live, it must snapshot before
+                   every write to an unchanged page. Exited/replaced
+                   ancestors leave their original ranges pinned by child. */
+                for(size_t i=0;i<source_cow->used/4096u;i++){
+                    size_t page=source_cow->page[i];
+                    memcpy(cow->pool+i*4096u,source_cow->pool+i*4096u,4096u);
+                    cow->page[i]=(uint32_t)page;
+                }
+                cow->used=source_cow->used;nested_cow_restore(index);
+                if(nested_cow_applies(root,index,0))root->elf_space->cow_watch_mask|=watch;
+                for(unsigned i=0;i<RENDER_SLOTS;i++)if(render_slots[i].active&&
+                    nested_cow_applies(&render_slots[i].task,index,0))
+                    render_slots[i].task.elf_space->cow_watch_mask|=watch;
+            }else old->cow_watch_mask|=watch;
         }
         size_t pages=immutable>>12;
         memset(old->write_blocked,255,pages>>3);memset(space->write_blocked,255,pages>>3);
