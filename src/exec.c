@@ -396,25 +396,68 @@ struct elf_address_space {
     uint16_t page_hint[4096],high_last_hint;
     uint8_t signal_actions[64][32];
 };
-/* Allocate real epoll rows only for descriptors with registrations.
-   1024 active rows across the system preserve the full 515-FD target
-   space per epoll descriptor, without 512 dense rows in every process. */
-enum { ELF_EPOLL_ROWS=1024 };
-static struct elf_epoll_row { bool used; struct elf_watch watch[ELF_FD_LIMIT]; } elf_epoll_rows[ELF_EPOLL_ROWS];
+/* Allocate epoll watch rows only on first registration. A small group is
+   allocated from real reusable guest backing, then returned when empty.
+   No 12 MiB dense array is reserved in the kernel for idle descriptors. */
+enum { ELF_EPOLL_ROWS=1024, ELF_EPOLL_GROUP_ROWS=4,
+       ELF_EPOLL_GROUPS=ELF_EPOLL_ROWS/ELF_EPOLL_GROUP_ROWS,
+       ELF_EPOLL_ROW_BYTES=((sizeof(struct elf_watch)*ELF_FD_LIMIT+4095)/4096)*4096,
+       ELF_EPOLL_GROUP_BYTES=ELF_EPOLL_ROW_BYTES*ELF_EPOLL_GROUP_ROWS };
+static uint8_t *tmp_global_allocate(size_t);
+static void tmp_global_release(uint8_t *,size_t);
+static struct elf_epoll_group {uint8_t *data;uint8_t used;} elf_epoll_groups[ELF_EPOLL_GROUPS];
+static unsigned epoll_groups_live,epoll_groups_peak;
+static struct elf_watch *elf_watch_id(unsigned id){
+    if(!id||id>ELF_EPOLL_ROWS)return NULL;
+    unsigned g=(id-1)/ELF_EPOLL_GROUP_ROWS,r=(id-1)%ELF_EPOLL_GROUP_ROWS;
+    struct elf_epoll_group *group=&elf_epoll_groups[g];
+    return group->data&&(group->used&(1u<<r))?(struct elf_watch *)(group->data+(size_t)r*ELF_EPOLL_ROW_BYTES):NULL;
+}
 static struct elf_watch *elf_watch_row(const struct elf_address_space *space,unsigned slot){
-    unsigned id=space->watch_row[slot];
-    return id&&id<=ELF_EPOLL_ROWS&&elf_epoll_rows[id-1].used?elf_epoll_rows[id-1].watch:NULL;
+    return elf_watch_id(space->watch_row[slot]);
 }
 static unsigned elf_watch_alloc(void){
-    for(unsigned i=0;i<ELF_EPOLL_ROWS;i++)if(!elf_epoll_rows[i].used){
-        elf_epoll_rows[i].used=true;memset(elf_epoll_rows[i].watch,0,sizeof(elf_epoll_rows[i].watch));return i+1;
+    unsigned empty=ELF_EPOLL_GROUPS;
+    for(unsigned g=0;g<ELF_EPOLL_GROUPS;g++){
+        struct elf_epoll_group *group=&elf_epoll_groups[g];
+        if(!group->data){if(empty==ELF_EPOLL_GROUPS)empty=g;continue;}
+        for(unsigned r=0;r<ELF_EPOLL_GROUP_ROWS;r++)if(!(group->used&(1u<<r))){
+            group->used|=(uint8_t)(1u<<r);
+            memset(group->data+(size_t)r*ELF_EPOLL_ROW_BYTES,0,ELF_EPOLL_ROW_BYTES);
+            return g*ELF_EPOLL_GROUP_ROWS+r+1;
+        }
     }
-    return 0;
+    if(empty==ELF_EPOLL_GROUPS)return 0;
+    struct elf_epoll_group *group=&elf_epoll_groups[empty];
+    group->data=tmp_global_allocate(ELF_EPOLL_GROUP_BYTES);
+    if(!group->data)return 0;
+    memset(group->data,0,ELF_EPOLL_GROUP_BYTES);
+    group->used=1;
+    if(++epoll_groups_live>epoll_groups_peak)epoll_groups_peak=epoll_groups_live;
+    return empty*ELF_EPOLL_GROUP_ROWS+1;
+}
+static void elf_watch_release_id(unsigned id){
+    if(!elf_watch_id(id))return;
+    unsigned g=(id-1)/ELF_EPOLL_GROUP_ROWS,r=(id-1)%ELF_EPOLL_GROUP_ROWS;
+    struct elf_epoll_group *group=&elf_epoll_groups[g];
+    group->used&=(uint8_t)~(1u<<r);
+    if(!group->used){
+        memset(group->data,0,ELF_EPOLL_GROUP_BYTES);
+        tmp_global_release(group->data,ELF_EPOLL_GROUP_BYTES);
+        group->data=NULL;--epoll_groups_live;
+    }
 }
 static void elf_watch_release(struct elf_address_space *space,unsigned slot){
-    unsigned id=space->watch_row[slot];
-    if(id&&id<=ELF_EPOLL_ROWS)elf_epoll_rows[id-1].used=false;
+    elf_watch_release_id(space->watch_row[slot]);
     space->watch_row[slot]=0;space->watch_limit[slot]=0;
+}
+static void elf_watch_reset(void){
+    for(unsigned i=1;i<=ELF_EPOLL_ROWS;i++)elf_watch_release_id(i);
+    if(epoll_groups_peak){
+        print("BASICOS_EPOLL_POOL_PEAK_KIB ");number(epoll_groups_peak*(ELF_EPOLL_GROUP_BYTES/1024));
+        print(" LIVE_GROUPS ");number(epoll_groups_live);print("\n");
+    }
+    epoll_groups_peak=0;
 }
 static void elf_watch_clear_space(struct elf_address_space *space){
     if(!space)return;
@@ -425,7 +468,7 @@ static bool elf_watch_can_copy(const struct elf_address_space *source){
     unsigned need=0,free=0;
     for(unsigned i=0;i<ELF_FD_SLOTS;i++)need+=source->watch_row[i]!=0;
     if(!need)return true;
-    for(unsigned i=0;i<ELF_EPOLL_ROWS;i++)free+=!elf_epoll_rows[i].used;
+    for(unsigned i=1;i<=ELF_EPOLL_ROWS;i++)free+=elf_watch_id(i)==NULL;
     return need<=free;
 }
 static bool elf_watch_copy_slot(struct elf_address_space *dest,unsigned to,
@@ -437,7 +480,7 @@ static bool elf_watch_copy_slot(struct elf_address_space *dest,unsigned to,
     if(old){
         id=elf_watch_alloc();
         if(!id)return false;
-        memcpy(elf_epoll_rows[id-1].watch,old,sizeof(elf_epoll_rows[id-1].watch));
+        memcpy(elf_watch_id(id),old,sizeof(struct elf_watch)*ELF_FD_LIMIT);
     }
     elf_watch_release(dest,to);
     dest->epoll[to]=ep;dest->watch_limit[to]=(uint16_t)bound;dest->watch_row[to]=(uint16_t)id;
@@ -14228,7 +14271,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                                 unsigned id=elf_watch_alloc();
                                 if(!id){r[AX]=(uint64_t)(int64_t)-12;continue;}
                                 vm->elf_space->watch_row[slot]=(uint16_t)id;
-                                row=elf_epoll_rows[id-1].watch;w=&row[fd];
+                                row=elf_watch_id(id);w=&row[fd];
                             }
                             if (op==2) {
                                 w->active=false;
@@ -15573,6 +15616,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
 static void execute_source(const struct executable *source) {
     const struct file *file=source->file;
     if (!file) { print(tr("Program bulunamadi.\n","Program not found.\n")); return; }
+    elf_watch_reset();
     elf_tmp_root_transition();
     ui_guest_reset();
     scratch_alias_reset();
@@ -15582,7 +15626,6 @@ static void execute_source(const struct executable *source) {
     for(unsigned i=0;i<RENDER_SLOTS;i++){nested_cow_clear(i);elf_share_unmap(i);}
     running_elf=source; scheduled_exec_slot=NULL;exec_pending=false; high_remaining=high_capacity; next_guest_tid=1024; memset(render_slots,0,sizeof(render_slots));memset(retired_arena,0,sizeof(retired_arena));
     static_memfd_count=0;
-    for(unsigned i=0;i<ELF_EPOLL_ROWS;i++)elf_epoll_rows[i].used=false;
     memset(elf_sockets,0,sizeof(elf_sockets));
     memset(elf_ptys,0,sizeof(elf_ptys));
     memset(wayland_connections,0,sizeof(wayland_connections));
@@ -15745,6 +15788,8 @@ static void execute_source(const struct executable *source) {
 #endif
         if (vm.windows) run_child();
     }
+    /* The root invocation has ended; no previous guest may use these rows. */
+    elf_watch_reset();
 }
 void execute_args(const struct file *file,const char *args) {
     execute_source(&(struct executable){.file=file,.arguments=args});
