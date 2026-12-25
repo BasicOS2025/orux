@@ -10,6 +10,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 static int fd,mem;static unsigned callback=30;
 static void die(const char *s){perror(s);exit(1);}
@@ -48,6 +49,14 @@ static void layer(unsigned surf,unsigned role,unsigned order,unsigned width,unsi
 }
 int main(void){
  setvbuf(stdout,NULL,_IONBF,0);
+#ifdef TEST_BOOT_AUX
+ /* Emulate a critical startup that exceeds the old watchdog before the
+    optional process even exists. Both are real guest processes. */
+ sleep(47);
+ pid_t worker=fork();if(worker<0)die("fork");
+ if(!worker){execl("/usr/bin/lxqt-notificationd","lxqt-notificationd",NULL);_exit(127);}
+ puts("NATIVE_BOOT_AUX_SPAWNED");usleep(700000);
+#endif
  struct sockaddr_un addr={.sun_family=AF_UNIX};strcpy(addr.sun_path,"/tmp/orux-wayland-0");
  fd=socket(AF_UNIX,SOCK_STREAM,0);if(fd<0||connect(fd,(struct sockaddr*)&addr,sizeof addr))die("connect");
  uint32_t registry=2;request(1,1,&registry,1,-1);roundtrip();
@@ -61,5 +70,8 @@ int main(void){
  puts("NATIVE_BOOT_BACKGROUND_COMMITTED");usleep(300000);
  layer(13,14,2,800,28,13,10,"panel");
  puts("NATIVE_BOOT_PANEL_COMMITTED");usleep(300000);
+#ifdef TEST_BOOT_AUX
+ int status;if(waitpid(worker,&status,0)!=worker||!WIFEXITED(status)||WEXITSTATUS(status))return 6;
+#endif
  puts("NATIVE_BOOT_LAYER_SEQUENCE_OK");return 0;
 }
