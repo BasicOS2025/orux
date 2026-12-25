@@ -89,13 +89,16 @@ static void transmit(const uint8_t *data,size_t length) {
     if (adapter==NET_E1000) e1000_send(data,length);
     else if (adapter==NET_RTL8139) rtl_transmit(data,length);
 }
-static size_t receive(void) {
+/* A readiness probe must not sleep for every idle descriptor. The
+   synchronous DHCP/DNS/connect loops still use their timed receive. */
+static size_t receive_mode(bool wait_idle) {
     static bool scheduled;
     if (!scheduled) { scheduled=true; outb(0x21,(uint8_t)(inb(0x21)&~(1u<<0))); }
     size_t length=adapter==NET_E1000?e1000_receive(frame,sizeof(frame)):rtl_receive();
-    if (!length) hardware_delay(1);
+    if (!length&&wait_idle) hardware_delay(1);
     return length;
 }
+static size_t receive(void){return receive_mode(true);}
 static void ethernet(uint8_t *p,const uint8_t *dest,uint16_t protocol) {
     memcpy(p,dest,6); memcpy(p+6,mac,6); put16(p+12,protocol);
 }
@@ -379,8 +382,8 @@ static void purge_transport(uint8_t proto,uint16_t local){
     if(local)for(unsigned i=0;i<INET_BACKLOG;i++)
         if(inbound[i].order&&inbound[i].protocol==proto&&inbound[i].dest_port==local)inbound[i].order=0;
 }
-static const uint8_t *ip_receive_port(uint32_t source,uint8_t proto,uint16_t sport,uint16_t dport,
-                                     size_t *length,uint32_t *actual_source){
+static const uint8_t *ip_receive_port_mode(uint32_t source,uint8_t proto,uint16_t sport,uint16_t dport,
+                                          size_t *length,uint32_t *actual_source,bool wait_idle){
     unsigned chosen=INET_BACKLOG;
     for(unsigned i=0;i<INET_BACKLOG;i++){
         struct pending_ip *p=&inbound[i];
@@ -394,7 +397,7 @@ static const uint8_t *ip_receive_port(uint32_t source,uint8_t proto,uint16_t spo
         memcpy(inbound_result,p->data,p->size);p->order=0;
         return inbound_result;
     }
-    size_t got=receive();arp_reply(got);
+    size_t got=receive_mode(wait_idle);arp_reply(got);
     uint32_t from;uint8_t protocol;size_t size;
     const uint8_t *data=parse_ip_frame(got,&from,&protocol,&size);
     if(!data)return NULL;
@@ -405,6 +408,10 @@ static const uint8_t *ip_receive_port(uint32_t source,uint8_t proto,uint16_t spo
     }
     queue_transport(from,protocol,data,size);
     return NULL;
+}
+static const uint8_t *ip_receive_port(uint32_t source,uint8_t proto,uint16_t sport,uint16_t dport,
+                                     size_t *length,uint32_t *actual_source){
+    return ip_receive_port_mode(source,proto,sport,dport,length,actual_source,true);
 }
 static const uint8_t *ip_receive(uint32_t source,uint8_t proto,size_t *length){
     return ip_receive_port(source,proto,0,0,length,NULL);
@@ -538,12 +545,15 @@ static void tcp_send(struct tcp *c,uint8_t flags,const char *payload,size_t len)
     put16(t+16,checksum(t,header+len,pseudo));
     transmit(p,34+header+len);
 }
-static const uint8_t *tcp_receive(struct tcp *c,size_t *total,unsigned *header) {
-    const uint8_t *p=ip_receive_port(c->dest,6,c->dst_port,c->src_port,total,NULL);
+static const uint8_t *tcp_receive_mode(struct tcp *c,size_t *total,unsigned *header,bool wait_idle) {
+    const uint8_t *p=ip_receive_port_mode(c->dest,6,c->dst_port,c->src_port,total,NULL,wait_idle);
     if (!p||*total<20||be16(p)!=c->dst_port||be16(p+2)!=c->src_port) return NULL;
     *header=(p[12]>>4)*4u;
     if (*header<20||*header>*total) return NULL;
     return p;
+}
+static const uint8_t *tcp_receive(struct tcp *c,size_t *total,unsigned *header){
+    return tcp_receive_mode(c,total,header,true);
 }
 static bool connect_tcp(struct tcp *c,uint16_t *window) {
     for (unsigned attempt=0;attempt<3;++attempt) {
@@ -953,7 +963,7 @@ static void inet_poll(struct inet_endpoint *e) {
     if (e->udp) {
         if (e->datagram_ready) return;
         uint32_t from;
-        const uint8_t *u=ip_receive_port(c->dest,17,c->dst_port,c->src_port,&total,&from);
+        const uint8_t *u=ip_receive_port_mode(c->dest,17,c->dst_port,c->src_port,&total,&from,false);
         if (!u||total<8||be16(u+4)<8||be16(u+4)>total) return;
         e->used=be16(u+4)-8;e->received_address=from;e->received_port=be16(u);
         e->datagram_ready=true;memcpy(e->buf,u+8,e->used);++e->read_epoch;
@@ -961,7 +971,7 @@ static void inet_poll(struct inet_endpoint *e) {
     }
     if(!c->dest)return;
     unsigned h;
-    const uint8_t *t=tcp_receive(c,&total,&h);
+    const uint8_t *t=tcp_receive_mode(c,&total,&h,false);
     if (!t) {inet_tx_retry(e);return;}
     if (t[13]&4) { e->reset=e->eof=true; ++e->read_epoch; return; }
     if(t[13]&16){

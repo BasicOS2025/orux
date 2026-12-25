@@ -13360,7 +13360,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     }
                     if(!error&&!ready&&(!timed||(clock_ok&&remaining))){
                         vm->cpu.ip-=2;
-                        if(++poll_retries>=32){
+                        if(++poll_retries>=4){
                             poll_retries=0;
                             if(vm->linux_thread_count>1)(void)elf_thread_schedule(vm);
                             if(vm->elf_child_process&&vm->pid>=2&&vm->pid<2+RENDER_SLOTS&&
@@ -13480,7 +13480,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                            a bounded number of unsuccessful readiness checks. */
                         if (retry) {
                             vm->cpu.ip-=2;
-                            if(++poll_retries>=32){
+                            if(++poll_retries>=4){
                                 poll_retries=0;
                                 if(vm->linux_thread_count>1)(void)elf_thread_schedule(vm);
                                 if(vm->elf_child_process&&vm->pid>=2&&vm->pid<2+RENDER_SLOTS&&
