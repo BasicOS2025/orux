@@ -8427,7 +8427,12 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
         if(room<=reserve)capacity=0;
         else{
             if(large_target||((!same_layout||compact_same)&&capacity>target_physical))capacity=target_physical;
-            if(capacity>room-reserve)capacity=(room-reserve)&~(size_t)4095;
+            size_t preferred=capacity;
+            capacity=elf_exec_low_capacity(capacity,room,reserve,minimum);
+            if(capacity>preferred&&capacity>=minimum){
+                print("BASICOS_EXEC_LOW_ADMIT MiB ");number(capacity>>20);
+                print(" root reserve MiB ");number(reserve>>20);print("\n");
+            }
         }
     }
     bool reuse=false;
