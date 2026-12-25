@@ -4499,6 +4499,7 @@ static int elf_unix_socket(struct vm *vm,uint64_t *r) {
                 wayland_connections[index].layer_seen=wayland_connections[index].toplevel_seen=false;
                 wayland_connections[index].trace_count=0;
                 orux_wl_init(&wayland_connections[index].state);
+                orux_wl_external_focus(&wayland_connections[index].state,true);
                 orux_wl_seat_enable(&wayland_connections[index].state,wayland_keymap_size,elf_wayland_keymap_fd);
                 elf_sockets[id]=(struct elf_socket){.references=1,.peer=handle,.flags=2};
                 s->peer=id+1;s->wayland=index+1;

@@ -43,13 +43,14 @@ struct orux_wl {
     uint8_t frame_decoration;
     struct orux_wl_fd fds[ORUX_WL_FDS];
     unsigned fd_count;
-    bool failed;
+    bool failed,external_focus;
     char frame_title[96];
 };
 typedef bool (*orux_wl_emit)(void *,const uint8_t *,size_t);
 typedef void (*orux_wl_frame)(void *,const uint8_t *,unsigned,unsigned,unsigned,
                               unsigned,unsigned,unsigned,unsigned,bool,bool);
 void orux_wl_init(struct orux_wl *);
+void orux_wl_external_focus(struct orux_wl *,bool);
 void orux_wl_grow_shm(struct orux_wl *,const uint8_t *,size_t);
 void orux_wl_set_frame_time(struct orux_wl *,uint32_t);
 void orux_wl_seat_enable(struct orux_wl *,unsigned,orux_wl_emit_fd);

@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,7 +12,13 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
-struct client {int sock,mem;uint32_t *pixels;unsigned cb;};
+struct client {int sock,mem;uint32_t *pixels;unsigned cb;bool activated;};
+#ifndef REQUIRE_ACTIVATION
+#define REQUIRE_ACTIVATION 0
+#endif
+static void check_activation(bool actual,bool expected,const char *stage){
+    if(REQUIRE_ACTIVATION&&actual!=expected){fprintf(stderr,"Wrong xdg activation at %s: %d expected %d\n",stage,actual,expected);exit(6);}
+}
 static void fail(const char *stage){perror(stage);exit(1);}
 static void request(struct client *c,uint32_t obj,uint32_t op,const uint32_t *words,unsigned count,int fd){
     uint32_t packet[32]={obj,((count+2)*4)<<16|op};
@@ -44,7 +51,14 @@ static uint32_t serial(struct client *c,uint32_t target){
         if(bytes<8||bytes>sizeof(data)+8||bytes%4)exit(3);
         if(bytes>8)read_exact(c->sock,data,bytes-8);
         if(h[0]==1&&op==0){fprintf(stderr,"Wayland protocol error object=%u code=%u\n",data[0],data[1]);exit(4);}
+        if(h[0]==11&&op==0&&bytes>=20){
+            unsigned count=data[2];
+            if(count>bytes-20||count%4)exit(7);
+            c->activated=false;
+            for(unsigned k=0;k<count/4;k++)if(data[3+k]==4)c->activated=true;
+        }
         if(h[0]==target&&op==0&&bytes==12)return data[0];
+        if(h[0]==10&&op==0&&bytes==12)request(c,10,4,data,1,-1);
     }
     exit(5);
 }
@@ -92,11 +106,17 @@ int main(void){
     setvbuf(stdout,NULL,_IONBF,0);
     struct client a=connect_client(),b=connect_client();
     map_window(&a,"WINDOW A",0xffff0000);
-    map_window(&b,"WINDOW B",0xff0000ff);
+    check_activation(a.activated,true,"first map");
+    map_window(&b,"WINDOW B",0xff0000ff);roundtrip(&a);
+    check_activation(a.activated,false,"background A");
+    check_activation(b.activated,true,"foreground B");
     puts("NATIVE_WINDOW_B_FRONT");sleep(6);
     paint(&a,0xff00ff00);
+    check_activation(a.activated,false,"background repaint");
     puts("NATIVE_WINDOW_A_REPAINT");sleep(6);
-    close_window(&b);
+    close_window(&b);roundtrip(&a);
+    check_activation(a.activated,true,"restore A");
+    if(REQUIRE_ACTIVATION)puts("NATIVE_XDG_ACTIVATION_STATE_OK");
     puts("NATIVE_WINDOW_B_CLOSED");sleep(6);
     close_window(&a);puts("NATIVE_WINDOW_CACHE_PROBE_DONE");return 0;
 }

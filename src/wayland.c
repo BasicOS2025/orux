@@ -30,6 +30,7 @@ void orux_wl_grow_shm(struct orux_wl *w,const uint8_t *base,size_t size){
         if(o->id&&o->type==POOL&&o->pixels==base&&o->backing_capacity<size)o->backing_capacity=size;
     }
 }
+void orux_wl_external_focus(struct orux_wl *w,bool enabled){w->external_focus=enabled;}
 void orux_wl_set_frame_time(struct orux_wl *w,uint32_t monotonic_ms){w->frame_time_ms=monotonic_ms;}
 static bool event(orux_wl_emit emit,void *ctx,uint32_t id,unsigned op,const uint8_t *args,unsigned size) {
     uint8_t out[128];
@@ -111,11 +112,13 @@ static unsigned placement(int value,unsigned max) {
    Mode takes effect only when the matching configure is acked and committed. */
 static bool configure_toplevel(struct orux_wl *w,struct orux_wl_object *xdg,
                                 struct orux_wl_object *top,orux_wl_emit emit,void *ctx){
-    uint8_t cfg[12]={0};put(cfg,800);put(cfg+4,600);
+    uint8_t cfg[16]={0};put(cfg,800);put(cfg+4,600);
+    bool activated=orux_wl_toplevel_root(w,w->focused)==xdg->attached;
+    if(activated){put(cfg+8,4);put(cfg+12,4);} /* xdg_toplevel.activated */
     bool decoration_changed=top->decoration_id&&top->decoration_requested!=top->decoration_sent;
     uint32_t serial=++w->serial;
     if(decoration_changed&&!value(emit,ctx,top->decoration_id,0,top->decoration_requested))return false;
-    if(!event(emit,ctx,top->id,0,cfg,12)||!value(emit,ctx,xdg->id,0,serial))return false;
+    if(!event(emit,ctx,top->id,0,cfg,activated?16:12)||!value(emit,ctx,xdg->id,0,serial))return false;
     if(decoration_changed){top->decoration_sent=top->decoration_requested;top->decoration_serial=serial;}
     return true;
 }
@@ -226,13 +229,24 @@ bool orux_wl_focus(struct orux_wl *w,uint32_t surface,orux_wl_emit emit,void *ct
     if(!target||target->type!=SURFACE)surface=0;
     if(!previous||previous->type!=SURFACE)w->focused=0;
     if(w->focused==surface)return true;
-    uint32_t old=w->focused;w->focused=surface;
+    uint32_t old=w->focused,old_root=orux_wl_toplevel_root(w,old);
+    w->focused=surface;
+    uint32_t new_root=orux_wl_toplevel_root(w,surface);
     if(old)for(unsigned i=0;i<ORUX_WL_OBJECTS;i++)if(w->objects[i].id&&w->objects[i].type==KEYBOARD){
         uint8_t p[8];put(p,++w->serial);put(p+4,old);
         if(!event(emit,ctx,w->objects[i].id,2,p,8))return false;
     }
     if(surface)for(unsigned i=0;i<ORUX_WL_OBJECTS;i++)if(w->objects[i].id&&w->objects[i].type==KEYBOARD)
         if(!keyboard_enter(w,&w->objects[i],emit,ctx))return false;
+    if(old_root!=new_root){
+        uint32_t roots[2]={old_root,new_root};
+        for(unsigned i=0;i<2;i++){
+            struct orux_wl_object *s=find(w,roots[i]);
+            struct orux_wl_object *xdg=s&&s->mapped?find(w,s->parent):NULL;
+            struct orux_wl_object *top=xdg&&xdg->type==XDG_SURFACE?find(w,xdg->parent):NULL;
+            if(top&&top->type==TOPLEVEL&&!configure_toplevel(w,xdg,top,emit,ctx))return false;
+        }
+    }
     return true;
 }
 bool orux_wl_key(struct orux_wl *w,unsigned key,bool down,uint32_t time,orux_wl_emit emit,void *ctx){
@@ -578,8 +592,10 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
                         }
                     }
                     if(!layer&&!popup&&role&&role->type==XDG_SURFACE&&!o->mapped){
-                        if(!orux_wl_focus(w,o->id,emit,ctx))return false;
                         o->mapped=true;
+                        /* The native compositor chooses globally across clients.
+                           Standalone wire users may retain local auto-focus. */
+                        if(!w->external_focus&&!orux_wl_focus(w,o->id,emit,ctx))return false;
                     }
                     w->frame_surface=o->id;w->frame_layer=popup?3:layer?role->layer:0;
                     if(popup){
