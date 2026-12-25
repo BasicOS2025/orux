@@ -97,9 +97,47 @@ family,font_files=chosen
 for rel in font_files:
     dest="usr/share/fonts/"+Path(rel).name
     if dest!=rel and not path(dest).is_file():write(dest,path(rel).read_bytes())
+# QTerminal genuinely needs a fixed-pitch font. Qt's basic database scans
+# the flat font directory, so a nested monospace font alone cannot guarantee
+# discovery. Stage the exact signed-package regular and bold faces.
+mono_pairs=(
+    ("Liberation Mono","liberation","LiberationMono-Regular.ttf","LiberationMono-Bold.ttf"),
+    ("Liberation Mono","liberation2","LiberationMono-Regular.ttf","LiberationMono-Bold.ttf"),
+    ("DejaVu Sans Mono","dejavu","DejaVuSansMono.ttf","DejaVuSansMono-Bold.ttf"),
+)
+mono_chosen=None
+for mono_family,directory,regular,bold in mono_pairs:
+    for font_root in ("usr/share/fonts/truetype/"+directory,"usr/share/fonts"):
+        pair=(font_root+"/"+regular,font_root+"/"+bold)
+        if all(ttf(p) for p in pair):
+            mono_chosen=(mono_family,pair)
+            break
+    if mono_chosen:break
+if not mono_chosen:
+    raise SystemExit("BASICOS_MONO_FONT_MISSING: stage signed fonts-liberation or fonts-dejavu-core")
+mono_family,mono_files=mono_chosen
+for rel in mono_files:
+    dest="usr/share/fonts/"+Path(rel).name
+    if dest!=rel and not path(dest).is_file():write(dest,path(rel).read_bytes())
+# Use the image's system-wide QSettings default; the actual user's config
+# in XDG_CONFIG_HOME still takes precedence and is not touched.
+terminal_default="etc/xdg/qterminal.org/qterminal.ini"
+if not path(terminal_default).is_file():
+    write(terminal_default,"[General]\nfontFamily="+mono_family+"\nfontSize=11\n")
 if not path("etc/fonts/fonts.conf").is_file():
     write("etc/fonts/fonts.conf",(assets/"fonts.conf").read_bytes())
+else:
+    # Older generated images have only the sans alias. Add the exact
+    # monospace default without overwriting a pre-existing custom alias.
+    config=path("etc/fonts/fonts.conf").read_text(encoding="utf-8")
+    root_config=ET.fromstring(config)
+    if not any(alias.findtext("family")=="monospace" for alias in root_config.findall("alias")):
+        if root_config.tag!="fontconfig" or "</fontconfig>" not in config:
+            raise ValueError("Unexpected fontconfig root")
+        config=config.replace("</fontconfig>","  <alias><family>monospace</family><prefer><family>Liberation Mono</family><family>DejaVu Sans Mono</family></prefer></alias>\n</fontconfig>",1)
+        write("etc/fonts/fonts.conf",config)
 print("BASICOS_FONT="+family+" (regular and bold TTF installed)")
+print("BASICOS_MONO_FONT="+mono_family+" (regular and bold TTF installed)")
 print("FONTCONFIG_FILE=/etc/fonts/fonts.conf; QT_QPA_FONTDIR=/usr/share/fonts")
 vector_prefix="usr/share/icons/BasicOS/scalable/apps/"
 raster_prefix="usr/share/icons/BasicOS/48x48/apps/"
