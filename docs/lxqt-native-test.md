@@ -17,3 +17,16 @@ ld -pie --dynamic-linker /lib64/ld-linux-x86-64.so.2 --no-as-needed \\
   -L build/disk-tools/tree/lib/x86_64-linux-gnu -l:libc.so.6 -m elf_x86_64 \\
   /tmp/memfd-probe.o -o build/disk-tools/tree/apps/memfd-probe.elf
 ```
+
+## UTF-8 locale data
+
+Extract the signed Debian `libc-bin` and `locales` packages from the same
+glibc version as `libc6` into the dependency staging root. The staging tool
+uses the staged guest glibc loader and extracted localedef to compile C.UTF-8,
+en_US.UTF-8 and tr_TR.UTF-8; it does not modify host locales or execute
+maintainer scripts. Existing complete compiled locale directories are reused.
+A missing source package retains the existing C fallback and reports it.
+
+The dynamically linked `tests/glibc-locale-guest.c` probe calls real glibc
+setlocale, nl_langinfo and mbrtowc inside BasicOS. All three locale choices
+must report UTF-8 and decode the Turkish letter ş as U+015F.

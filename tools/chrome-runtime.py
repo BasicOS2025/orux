@@ -45,6 +45,51 @@ def stage_lxqt_shell(source, target, resolve_guest, safe_copy):
             return
     raise SystemExit("LXQt requires trusted Debian busybox-static extracted into deps_root (or an existing real guest /bin/sh).")
 
+def stage_glibc_locales(source, target, resolve_guest, safe_copy):
+    """Generate guest locale directories using the matching guest glibc.
+    No host locale archive or Debian maintainer script is used.
+    """
+    locales = (("C", "C.utf8"), ("en_US", "en_US.utf8"), ("tr_TR", "tr_TR.utf8"))
+    categories = ("LC_CTYPE","LC_COLLATE","LC_TIME","LC_MESSAGES/SYS_LC_MESSAGES",
+                  "LC_MONETARY","LC_NUMERIC","LC_ADDRESS","LC_IDENTIFICATION",
+                  "LC_MEASUREMENT","LC_NAME","LC_PAPER","LC_TELEPHONE")
+    def complete(path):
+        return all((path/c).is_file() for c in categories)
+    if all(complete(target/"usr/lib/locale"/name) for _, name in locales):
+        return
+    binary = source/"usr/bin/localedef"
+    data = source/"usr/share/i18n"
+    if not binary.is_file() or not (data/"locales/C").is_file():
+        print("BASICOS_LOCALE: extracted matching Debian locales and libc-bin required for UTF-8; C fallback retained", file=sys.stderr)
+        return
+    # Resolve paths within the trusted extracted root. Do not execute a host
+    # localedef or load the host's glibc into a guest locale build.
+    binary = resolve_guest(binary)
+    data = data.resolve(strict=True)
+    if not data.is_relative_to(source):
+        raise ValueError("locale data escapes extracted root")
+    loader = target/"lib64/ld-linux-x86-64.so.2"
+    libs = target/"lib/x86_64-linux-gnu"
+    if not loader.is_file() or not (libs/"libc.so.6").is_file() or not loader.resolve().is_relative_to(target) or not libs.resolve().is_relative_to(target):
+        raise ValueError("matching staged guest glibc is required")
+    env = {"PATH": os.defpath, "LANG":"C", "LC_ALL":"C", "I18NPATH":str(data)}
+    with tempfile.TemporaryDirectory(prefix="basicos-locales-") as temp:
+        root = Path(temp)
+        for language, name in locales:
+            out = root/name
+            subprocess.run([str(loader), "--library-path", str(libs), str(binary),
+                            "--no-archive", "-i", language, "-f", "UTF-8", str(out)],
+                           env=env, check=True, timeout=60)
+            if not complete(out):
+                raise ValueError(f"locale data missing: {name}")
+        # Generate all first; install only actual compiled categories.
+        for _, name in locales:
+            out = root/name
+            for f in out.rglob("*"):
+                if f.is_file() and not f.is_symlink():
+                    safe_copy(f, Path("usr/lib/locale")/name/f.relative_to(out))
+        print("BASICOS_LOCALE: guest C.UTF-8, en_US.UTF-8, tr_TR.UTF-8 staged")
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("deps_root", type=Path, help="Directory containing extracted Debian dependency packages")
@@ -198,6 +243,7 @@ def main():
                 continue
             safe_copy(resolved, p.relative_to(source))
     if a.lxqt:
+        stage_glibc_locales(source,target,resolve_guest,safe_copy)
         assets=Path(__file__).resolve().parents[1]/"assets"
         profile=assets/"lxqt-panel.conf"
         safe_copy(assets/"coast.jpg",Path("usr/share/backgrounds/basicos/coast.jpg"))
