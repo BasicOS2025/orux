@@ -2414,14 +2414,9 @@ static bool elf_thread_schedule(struct vm *vm) {
             return true;
         }
     }
-    if (running->active&&running->waiting) {
-        /* A real timed sleep/futex wait is not EAGAIN just because every
-           thread is currently waiting. Keep it parked until its deadline. */
-        if(running->wake_ns)return false;
-        running->waiting=false;
-        vm->cpu.r[AX]=(uint64_t)(int64_t)-11;
-        running->cpu=vm->cpu;
-    }
+    /* No runnable thread is not a futex value mismatch. A private futex
+       waiter stays parked until an actual wake (or an actual deadline).
+       The process scheduler can still service other guests and input. */
     return false;
 }
 static uint64_t elf_clone_thread(struct vm *vm,uint64_t flags,uint64_t stack,
