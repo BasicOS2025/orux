@@ -98,3 +98,39 @@ the disk staging bytes, and working watchdog/RAMZIP afterwards. A bad
 explicit boot module must also fail even if the valid installed files
 exist on that disposable disk. This test proves a known installed
 dynamic ELF executes natively; it does not enable arbitrary packages.
+
+## Real-kernel parallel fixture
+
+`nativeelfprobe parallel` runs two instances of the same known real
+Debian executable concurrently under the actual BasicOS recovery
+kernel. Each has a distinct CR3, private stack, TLS, file-descriptor
+state, GPR/SSE state and a distinct expected output line. A borrowed
+idle xAPIC one-shot timer is rearmed at approximately 1 ms intervals
+for up to 5000 ticks. The kernel saves/restores the actual user context
+at each interrupt, checks CR3/FS before returning to user mode, and
+switches to the surviving task when the other exits. The task pair
+reserves two 6 MiB pools (12 MiB total) and releases both; actual
+committed fixture pages were about 4.23 MiB per process. Disk staging
+is also released.
+
+In both the explicit-fixture recovery ISO and the installed-file
+test disk, repeat `nativeelfprobe parallel` three times between
+normal `nativeelfprobe`, `nativeprobe watchdog` and `ramzip test`.
+Expect distinct actual echo lines
+`BASICOS_NATIVE_DYNAMIC_TASK_1_OK` and
+`BASICOS_NATIVE_DYNAMIC_TASK_2_OK`, nonzero ticks for each,
+two allocations/releases of 6144 KiB, and
+`NATIVE_REAL_KERNEL_DYNAMIC_PAIR_OK`. The supervisor must remain
+usable after each run.
+
+A separate negative-test kernel that omits the CR3 write in
+`pair_switch` must reject the wrong context before user execution,
+release both pools, and still pass the single ELF/fixed/RAMZIP
+diagnostics. This also exercises restoration of the known kernel SS,
+DS and ES selectors after an interrupt abort. With no xAPIC or
+insufficient temporary RAM (tested in a 512 MiB guest), the pair
+must refuse safely and leave the recovery shell functioning.
+
+The parallel mode is limited to the exact signed diagnostic fixture.
+It is not the production application scheduler, arbitrary ELF,
+signals, process isolation policy or general syscall integration.

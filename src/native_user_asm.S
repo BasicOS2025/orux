@@ -3,7 +3,7 @@
 .section .text
 .global native_probe_enter,native_probe_return,native_probe_syscall_entry
 .global native_probe_pf_entry,native_probe_gp_entry,native_probe_ud_entry
-.global native_watch_irq_entry,native_watch_spurious_entry,native_watch_drain_pending
+.global native_watch_irq_entry,native_watch_spurious_entry,native_watch_drain_pending,native_pair_resume
 native_probe_enter:
     push %rbp
     push %rbx
@@ -34,6 +34,12 @@ native_probe_enter:
     xor %r15d,%r15d
     iretq
 native_probe_return:
+    /* Long-mode ring-3 exceptions/IRQs can enter with null SS. Restore
+       the known kernel data selectors before returning to the shell. */
+    mov $0x10,%ax
+    mov %ax,%ss
+    mov %ax,%ds
+    mov %ax,%es
     mov %rdi,%rax
     mov saved_kernel_rsp(%rip),%rsp
     pop %r15
@@ -82,6 +88,8 @@ native_probe_syscall_entry:
 native_watch_irq_entry:
     testb $3,8(%rsp)
     jz watchdog_kernel_irq
+    cmpb $0,native_pair_active(%rip)
+    jne native_pair_irq
     pushq $0
     mov $0xf0,%esi
     jmp fault
@@ -90,6 +98,45 @@ watchdog_kernel_irq:
     push %rax
     mov native_watch_apic(%rip),%rax
     movl $0,0xb0(%rax)
+    pop %rax
+    iretq
+native_pair_irq:
+    cld
+    push %rax
+    push %rbx
+    push %rcx
+    push %rdx
+    push %rbp
+    push %rsi
+    push %rdi
+    push %r8
+    push %r9
+    push %r10
+    push %r11
+    push %r12
+    push %r13
+    push %r14
+    push %r15
+    mov %rsp,%rdi
+    call native_pair_tick
+    jmp pair_restore
+native_pair_resume:
+    mov %rdi,%rsp
+pair_restore:
+    pop %r15
+    pop %r14
+    pop %r13
+    pop %r12
+    pop %r11
+    pop %r10
+    pop %r9
+    pop %r8
+    pop %rdi
+    pop %rsi
+    pop %rbp
+    pop %rdx
+    pop %rcx
+    pop %rbx
     pop %rax
     iretq
 native_watch_spurious_entry:

@@ -390,6 +390,7 @@ void shell_run(char *cmd) {
     }
     else if (eq(cmd,"nativeelfprobe")) {
         if(wayland_guest_active())print("Native ELF probe needs the idle recovery shell.\n");
+        else if(eq(arg,"parallel"))print(native_elf_parallel_probe()?"NATIVE_ELF_PARALLEL_PROBE_OK\n":"NATIVE_ELF_PARALLEL_PROBE_FAIL\n");
         else print(native_elf_probe()?"NATIVE_ELF_PROBE_OK\n":"NATIVE_ELF_PROBE_FAIL\n");
     }
     else if (eq(cmd,"drivers")) { if (eq(arg,"ids")) hardware_driver_ids(); else print_drivers(); }

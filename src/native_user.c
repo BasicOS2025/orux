@@ -36,6 +36,21 @@ static bool gdt_ready,active;
 static uint8_t saved_fx[512] __attribute__((aligned(16)));
 static native_fixture_dispatch_fn fixture_dispatch;
 static unsigned fixture_syscalls;
+struct native_irq_frame {
+    uint64_t r15,r14,r13,r12,r11,r10,r9,r8,rdi,rsi,rbp,rdx,rcx,rbx,rax,ip,cs,flags,sp,ss;
+};
+struct native_pair_task {
+    struct native_irq_frame frame;
+    uint8_t fx[512] __attribute__((aligned(16)));
+    uint64_t *root,fs;
+    unsigned ticks;
+    long result;
+    bool dead;
+};
+static struct native_pair_task pair_tasks[2];
+bool native_pair_active;
+static unsigned pair_current,pair_ticks;
+extern _Noreturn void native_pair_resume(struct native_irq_frame *);
 /* The idle recovery kernel uses polling. Borrow an already enabled and
    idle xAPIC timer without altering + guessing the PIC vector mapping. */
 volatile uint32_t *native_watch_apic;
@@ -78,7 +93,12 @@ static void watchdog_stop(void){
         ((apic_read(0x350)^watch_lint0)&~0x5000u)==0&&
         ((apic_read(0x360)^watch_lint1)&~0x5000u)==0&&
         inb(0x21)==watch_pic0&&inb(0xa1)==watch_pic1;
-    if(!watch_restored)watch_poisoned=true;
+    if(!watch_restored){
+        watch_poisoned=true;
+        print("Native watchdog restore not verified: ISR/IRR ");number(apic_vector(0x100,WATCH_VECTOR));print("/");number(apic_vector(0x200,WATCH_VECTOR));
+        print(" timer ");number(apic_read(0x380));print("/");number(apic_read(0x390));
+        print(" LVT ");number(apic_read(0x320));print("/");number(watch_lvt);print("\n");
+    }
     watch_active=false;native_watch_apic=NULL;
 }
 static bool watchdog_prepare(unsigned ms){
@@ -160,7 +180,7 @@ static _Noreturn void native_finish(long result){
         print("Native probe: unexpected kernel exit.\n");
         for(;;)__asm__ volatile("cli; hlt");
     }
-    active=false;fixture_dispatch=NULL;
+    active=false;fixture_dispatch=NULL;native_pair_active=false;
     watchdog_stop();
     native_set_cr3(saved_cr3);
     wrmsr_native(0xc0000100,saved_fs);
@@ -171,11 +191,44 @@ static _Noreturn void native_finish(long result){
     __asm__ volatile("lidt %0; fxrstor64 %1"::"m"(saved_idt),"m"(saved_fx):"memory");
     native_probe_return(result);
 }
+unsigned native_user_fixture_index(void){return native_pair_active?pair_current:0;}
+static void pair_switch(unsigned next){
+    pair_current=next;
+    native_set_cr3((uintptr_t)pair_tasks[next].root);
+    if(native_cr3()!=(uintptr_t)pair_tasks[next].root)native_finish(-1);
+    wrmsr_native(0xc0000100,pair_tasks[next].fs);
+    if(rdmsr_native(0xc0000100)!=pair_tasks[next].fs)native_finish(-1);
+    __asm__ volatile("fxrstor64 %0"::"m"(pair_tasks[next].fx):"memory");
+}
+static _Noreturn void pair_exit(long result){
+    struct native_pair_task *old=&pair_tasks[pair_current];
+    if(!native_pair_active||old->dead)native_finish(-1);
+    old->fs=rdmsr_native(0xc0000100);old->result=result;old->dead=true;
+    if(pair_tasks[pair_current^1u].dead){
+        native_finish(pair_tasks[0].result||pair_tasks[1].result||
+                      !pair_tasks[0].ticks||!pair_tasks[1].ticks?-1:0);
+    }
+    pair_switch(pair_current^1u);
+    native_pair_resume(&pair_tasks[pair_current].frame);
+}
+void native_pair_tick(struct native_irq_frame *f){
+    if(!active||!native_pair_active||!watch_active||(f->cs&3)!=3||
+       native_cr3()!=(uintptr_t)pair_tasks[pair_current].root)native_finish(-1);
+    struct native_pair_task *old=&pair_tasks[pair_current];
+    __asm__ volatile("fxsave64 %0":"=m"(old->fx)::"memory");
+    memcpy(&old->frame,f,sizeof(*f));old->fs=rdmsr_native(0xc0000100);++old->ticks;
+    apic_write(0xb0,0);
+    if(++pair_ticks>=5000)native_finish(-110);
+    if(!pair_tasks[pair_current^1u].dead)pair_switch(pair_current^1u);
+    memcpy(f,&pair_tasks[pair_current].frame,sizeof(*f));
+    apic_write(0x380,watch_count);
+}
 long native_probe_dispatch(uint64_t nr,uint64_t address,uint64_t size,uint64_t c,uint64_t d,uint64_t e,uint64_t f){
     if(!active)return -1;
     if(fixture_dispatch){
-        if(++fixture_syscalls>256)native_finish(-110);
-        if(nr==60||nr==231)native_finish((long)address);
+        if(native_pair_active&&(pair_tasks[pair_current].dead||native_cr3()!=(uintptr_t)pair_tasks[pair_current].root))native_finish(-1);
+        if(++fixture_syscalls>(native_pair_active?512u:256u))native_finish(-110);
+        if(nr==60||nr==231){if(native_pair_active)pair_exit((long)address);native_finish((long)address);}
         return fixture_dispatch(nr,address,size,c,d,e,f);
     }
     if(nr==4096&&watch_active){
@@ -206,7 +259,8 @@ void native_probe_fault(struct native_fault_frame *f,unsigned vector){
 }
 static bool native_supported(void){
     unsigned a,b,c,d;
-    if(active||watch_poisoned||(native_flags()&0x200)||!__get_cpuid(0x80000001,&a,&b,&c,&d)||
+    if(watch_poisoned){print("Native watchdog restore unverified; refusing native entry.\n");return false;}
+    if(active||(native_flags()&0x200)||!__get_cpuid(0x80000001,&a,&b,&c,&d)||
        !(d&(1u<<20))||!(d&(1u<<11))||!__get_cpuid(1,&a,&b,&c,&d)||
        !(d&(1u<<24))||!(d&(1u<<26))||!init_gdt())return false;
     return true;
@@ -232,6 +286,7 @@ static long enter_native(uint64_t *root,uint64_t ip,uint64_t stack){
     /* Clear the fixed user's x87/SSE state; save/restore the supervisor state. */
     uint8_t clean[512] __attribute__((aligned(16)))={0};
     clean[0]=0x7f;clean[1]=3;clean[24]=0x80;clean[25]=0x1f;
+    if(native_pair_active)for(unsigned i=0;i<2;i++)memcpy(pair_tasks[i].fx,clean,sizeof clean);
     __asm__ volatile("fxrstor64 %0"::"m"(clean):"memory");
     active=true;native_set_cr3((uintptr_t)root);
     if(watch_active){apic_write(0x320,WATCH_VECTOR);apic_write(0x380,watch_count);}
@@ -264,6 +319,31 @@ long native_user_fixture_run(uint64_t *root,uint64_t ip,uint64_t stack,native_fi
     if(!watchdog_prepare(5000)){print("Native ELF probe: watchdog unavailable.\n");return -1;}
     fixture_dispatch=dispatch;fixture_syscalls=0;
     long status=enter_native(root,ip,stack);
+    return watch_restored?status:-1;
+}
+long native_user_fixture_run_pair(const struct native_fixture_task tasks[2],native_fixture_dispatch_fn dispatch,struct native_fixture_report *report){
+    if(!native_supported()||!tasks||!dispatch||!report||tasks[0].root==tasks[1].root)return -1;
+    for(unsigned i=0;i<2;i++){
+        const struct native_fixture_task *t=&tasks[i];
+        if(!t->root||((uintptr_t)t->root&4095)||t->ip<USER_CODE||t->ip>=USER_CODE+UINT64_C(0x80000000)||
+           t->stack<USER_CODE||t->stack>=USER_CODE+UINT64_C(0x80000000)||(t->stack&15)||!fixture_root_valid(t->root))return -1;
+    }
+    save_native_state();
+    if(!watchdog_prepare(1)){print("Native ELF pair: watchdog unavailable.\n");return -1;}
+    memset(pair_tasks,0,sizeof(pair_tasks));memset(report,0,sizeof(*report));
+    for(unsigned i=0;i<2;i++){
+        pair_tasks[i].root=tasks[i].root;pair_tasks[i].frame.ip=tasks[i].ip;
+        pair_tasks[i].frame.sp=tasks[i].stack;pair_tasks[i].frame.cs=0x23;
+        pair_tasks[i].frame.ss=0x1b;pair_tasks[i].frame.flags=0x202;
+        pair_tasks[i].result=-1;
+    }
+    pair_current=pair_ticks=fixture_syscalls=0;fixture_dispatch=dispatch;native_pair_active=true;
+    long status=enter_native(tasks[0].root,tasks[0].ip,tasks[0].stack);
+    for(unsigned i=0;i<2;i++){
+        report->ticks[i]=pair_tasks[i].ticks;report->fs[i]=pair_tasks[i].fs;
+        report->result[i]=pair_tasks[i].result;
+    }
+    memset(pair_tasks,0,sizeof(pair_tasks));
     return watch_restored?status:-1;
 }
 static long run_probe(const uint8_t *start,const uint8_t *end,unsigned timeout){

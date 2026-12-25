@@ -22,24 +22,50 @@
 #define U 4u
 #define W 2u
 #define PRESENT 1u
-static uint8_t *pool;
-static unsigned pages;
-static uint64_t tables[16][512] __attribute__((aligned(P)));
-static unsigned table_count;
-static uint64_t root[512] __attribute__((aligned(P)));
-static uint64_t pdpt[512] __attribute__((aligned(P)));
-static uint64_t pd[2][512] __attribute__((aligned(P)));
-static uint64_t entry,phdr,heap_base,heap_end,mmap_next=MMAP_MIN,tid_address,robust_address;
-static unsigned phnum;
+struct fixture_state {
+    uint8_t *m_pool;
+    uint64_t m_tables[16][512] __attribute__((aligned(P)));
+    uint64_t m_root[512] __attribute__((aligned(P)));
+    uint64_t m_pdpt[512] __attribute__((aligned(P)));
+    uint64_t m_pd[2][512] __attribute__((aligned(P)));
+    unsigned m_pages,m_table_count,m_phnum;
+    uint64_t m_entry,m_phdr,m_heap_base,m_heap_end,m_mmap_next,m_tid_address,m_robust_address,m_interp_entry,m_interp_base;
+    struct {bool used;unsigned file;uint64_t offset;} m_fdtable[16];
+    bool m_stdio_open[3];
+    unsigned m_descriptor_flags[19],m_file_flags[19];
+    uint8_t m_process_name[16],m_output[64];
+    unsigned m_output_len;
+};
+static struct fixture_state states[2];
+static unsigned selected;
+static bool parallel;
+static size_t fixture_pool_bytes;
 struct fixture_file {const uint8_t *data;size_t n;};
 static struct fixture_file modules[3];
-static struct {bool used;unsigned file;uint64_t offset;} fdtable[16];
-static uint64_t interp_entry,interp_base;
-static uint8_t output[64];static unsigned output_len;
-static bool stdio_open[3]={true,true,true};
-static unsigned descriptor_flags[19],file_flags[19]={0,1,1};
-
-static uint8_t process_name[16]="echo";
+#define pool (states[selected].m_pool)
+#define pages (states[selected].m_pages)
+#define tables (states[selected].m_tables)
+#define table_count (states[selected].m_table_count)
+#define root (states[selected].m_root)
+#define pdpt (states[selected].m_pdpt)
+#define pd (states[selected].m_pd)
+#define entry (states[selected].m_entry)
+#define phdr (states[selected].m_phdr)
+#define heap_base (states[selected].m_heap_base)
+#define heap_end (states[selected].m_heap_end)
+#define mmap_next (states[selected].m_mmap_next)
+#define tid_address (states[selected].m_tid_address)
+#define robust_address (states[selected].m_robust_address)
+#define phnum (states[selected].m_phnum)
+#define fdtable (states[selected].m_fdtable)
+#define interp_entry (states[selected].m_interp_entry)
+#define interp_base (states[selected].m_interp_base)
+#define stdio_open (states[selected].m_stdio_open)
+#define descriptor_flags (states[selected].m_descriptor_flags)
+#define file_flags (states[selected].m_file_flags)
+#define process_name (states[selected].m_process_name)
+#define output (states[selected].m_output)
+#define output_len (states[selected].m_output_len)
 static void put(char c){printn(&c,1);}
 static void str(const char *s){print(s);}
 static void hex(uint64_t n){for(int i=15;i>=0;i--)put("0123456789abcdef"[(n>>(i*4))&15]);}
@@ -64,7 +90,7 @@ static uint64_t *pte(uint64_t va,bool create){
 }
 static bool map_page_replace(uint64_t va,unsigned prot,bool replace){
     if((prot&6)==6||va%P)return false;
-    uint64_t *p=pte(va,true);if(!p||(*p&&!replace)||pages>=POOL_BYTES/P)return false;
+    uint64_t *p=pte(va,true);if(!p||(*p&&!replace)||pages>=fixture_pool_bytes/P)return false;
     uint8_t *b=pool+pages++*P;zero(b,P);
     *p=(uintptr_t)b|PRESENT|(prot?U:0)|(prot&2?W:0)|(prot&4?0:NX);
     __asm__ volatile("invlpg (%0)"::"r"(va):"memory");
@@ -217,10 +243,11 @@ static bool random64(uint64_t *v){
     for(unsigned i=0;i<16;i++){uint8_t ok;__asm__ volatile("rdrand %0; setc %1":"=r"(*v),"=qm"(ok)::"cc");if(ok)return true;}return false;
 }
 static uint64_t stack_string(uint64_t *sp,const char*s){size_t n=1;while(s[n-1])n++;*sp-=n;if(!copyout(*sp,s,n))return 0;return *sp;}
+static const char *fixture_expected(void){return parallel?(selected?"BASICOS_NATIVE_DYNAMIC_TASK_2_OK":"BASICOS_NATIVE_DYNAMIC_TASK_1_OK"):"BASICOS_NATIVE_DYNAMIC_OK";}
 static uint64_t init_stack(void){
     for(uint64_t va=STACK_MIN;va<STACK_MAX;va+=P)if(!map_page(va,3))return 0;
     uint64_t sp=STACK_MAX;
-    uint64_t arg2=stack_string(&sp,"BASICOS_NATIVE_DYNAMIC_OK"),arg1=stack_string(&sp,"/usr/bin/echo"),env=stack_string(&sp,"PATH=/usr/bin"),locale=stack_string(&sp,"LANG=C");
+    uint64_t arg2=stack_string(&sp,fixture_expected()),arg1=stack_string(&sp,"/usr/bin/echo"),env=stack_string(&sp,"PATH=/usr/bin"),locale=stack_string(&sp,"LANG=C");
     if(!arg1||!arg2||!env||!locale)return 0;
     uint64_t rand[2];if(!random64(&rand[0])||!random64(&rand[1]))return 0;
     sp=(sp-16)&~UINT64_C(15);if(!copyout(sp,rand,16))return 0;uint64_t at_random=sp;
@@ -271,6 +298,7 @@ static long guest_stat(uint64_t fd,uint64_t p){
     return copyout(p,b,sizeof b)?0:-14;
 }
 static long fixture_dispatch(uint64_t nr,uint64_t a,uint64_t b,uint64_t c,uint64_t d,uint64_t e,uint64_t f){
+    selected=native_user_fixture_index();
     (void)f;long result=-38;
     switch(nr){
     case 1:return console_write(a,b,c);
@@ -341,7 +369,7 @@ static long fixture_dispatch(uint64_t nr,uint64_t a,uint64_t b,uint64_t c,uint64
         }
         return -38;
     case 158:if(a==0x1002&&user_ptr(b,false)){wrmsr(0xc0000100,b);return 0;}return -22;
-    case 218:if(a&&!mapped_range(a,4,true))return -14;tid_address=a;return 1;
+    case 218:if(a&&!mapped_range(a,4,true))return -14;tid_address=a;return (long)(1001+selected);
     case 273:if(b!=24||!mapped_range(a,24,false))return -22;robust_address=a;return 0;
     case 334:return -38; /* rseq unsupported, libc fallback */
     case 318:{
@@ -353,7 +381,7 @@ static long fixture_dispatch(uint64_t nr,uint64_t a,uint64_t b,uint64_t c,uint64
     case 5:return guest_stat(a,b);
     case 262:{if(d==0x1000&&user_eq(b,""))return guest_stat(a,c);int file=file_for_path(b);return file>=0?stat_file(file,c):-2;}
     case 16:return -25;
-    case 39:case 186:return 1;
+    case 39:case 186:return (long)(1001+selected);
     case 102:case 104:case 107:case 108:return 1000;
     case 105:case 106:return a==1000?0:-1;
     case 24:return 0;
@@ -370,35 +398,66 @@ static void reset_context(void){
     file_flags[1]=file_flags[2]=1;
     const char name[]="echo";zero(process_name,sizeof process_name);for(unsigned i=0;i<sizeof name;i++)process_name[i]=(uint8_t)name[i];
 }
-bool native_elf_probe(void){
-    if(pool||module_memory)return false;
+static bool prepare_fixture(struct native_fixture_task *task){
+    pool=native_fixture_allocate(fixture_pool_bytes);
+    if(!pool){print("Native ELF probe: temporary memory unavailable.\n");return false;}
+    print("NATIVE_FIXTURE_TEMP_ALLOC_KIB ");number((uint32_t)(fixture_pool_bytes/1024));print("\n");
+    reset_context();
+    if(!install_page_root()||!load_elf(modules[0].data,modules[0].n,ELF_MIN,ELF_MAX,true)){print("Native ELF probe: main ELF mapping failed.\n");return false;}
+    interp_base=INTERP_MIN;interp_entry=load_elf(modules[1].data,modules[1].n,interp_base,INTERP_MAX,false);
+    uint64_t sp=interp_entry?init_stack():0;
+    if(!sp){print("Native ELF probe: loader or stack mapping failed.\n");return false;}
+    *task=(struct native_fixture_task){root,interp_entry,sp};
+    return true;
+}
+static bool check_output(void){
+    const char *expected=fixture_expected();
+    size_t n=strlen(expected);
+    return output_len==n+1&&output[n]=='\n'&&!memcmp(output,expected,n);
+}
+static void release_fixture(void){
+    if(pool){
+        print("NATIVE_FIXTURE_COMMITTED_KIB ");number(pages*4);print("\n");
+        zero(pool,(size_t)pages*P);native_fixture_release(pool,fixture_pool_bytes);pool=NULL;
+        print("NATIVE_FIXTURE_TEMP_RELEASE_KIB ");number((uint32_t)(fixture_pool_bytes/1024));print("\n");
+    }
+    zero(&states[selected],sizeof(states[selected]));
+}
+static bool probe_mode(bool pair){
+    if(states[0].m_pool||states[1].m_pool||module_memory)return false;
+    parallel=pair;selected=0;fixture_pool_bytes=pair?POOL_BYTES/2:POOL_BYTES;
     int boot=load_boot_modules();
     if(boot<0||(boot==0&&!load_disk_modules())){
         release_modules();print("Native ELF probe requires the three exact verified Debian files.\n");return false;
     }
-    pool=native_fixture_allocate(POOL_BYTES);
-    if(!pool){release_modules();print("Native ELF probe: temporary memory unavailable.\n");return false;}
-    print("NATIVE_FIXTURE_TEMP_ALLOC_KIB ");number(POOL_BYTES/1024);print("\n");
-    reset_context();
-    bool ok=false;
-    if(install_page_root()&&load_elf(modules[0].data,modules[0].n,ELF_MIN,ELF_MAX,true)){
-        interp_base=INTERP_MIN;interp_entry=load_elf(modules[1].data,modules[1].n,interp_base,INTERP_MAX,false);
-        uint64_t sp=interp_entry?init_stack():0;
-        if(sp){
-            long status=native_user_fixture_run(root,interp_entry,sp,fixture_dispatch);
-            const char expected[]="BASICOS_NATIVE_DYNAMIC_OK\n";
-            ok=status==0&&output_len==sizeof expected-1&&!memcmp(output,expected,output_len);
-        }
+    struct native_fixture_task tasks[2]={0};
+    struct native_fixture_report report={0};
+    unsigned count=pair?2:1;bool ok=true;
+    for(unsigned i=0;i<count;i++){selected=i;if(!prepare_fixture(&tasks[i])){ok=false;break;}}
+    if(ok){
+        selected=0;
+        long status=pair?native_user_fixture_run_pair(tasks,fixture_dispatch,&report):
+                         native_user_fixture_run(root,tasks[0].ip,tasks[0].stack,fixture_dispatch);
+        ok=status==0;
+        if(ok&&pair){
+            uintptr_t tls[2]={0};
+            for(unsigned i=0;i<2;i++){
+                selected=i;
+                tls[i]=(uintptr_t)user_ptr(report.fs[i],false);
+                if(report.result[i]||!report.ticks[i]||!tls[i]||!check_output())ok=false;
+                print("NATIVE_FIXTURE_PAIR_TASK ");number(i+1);print(" TICKS ");number(report.ticks[i]);print("\n");
+            }
+            if(tls[0]==tls[1])ok=false;
+        }else if(ok)ok=check_output();
     }
-    /* Native entry restores the original CR3 before returning. No mapped
-       user page survives release. Clear committed pages before recycling. */
-    zero(pool,(size_t)pages*P);native_fixture_release(pool,POOL_BYTES);pool=NULL;
-    zero(root,sizeof root);zero(pdpt,sizeof pdpt);zero(pd,sizeof pd);zero(tables,sizeof tables);
-    print("NATIVE_FIXTURE_TEMP_RELEASE_KIB ");number(POOL_BYTES/1024);print("\n");
-    release_modules();
-    if(ok)print("NATIVE_REAL_KERNEL_DYNAMIC_ELF_OK\n");
+    for(unsigned i=count;i>0;i--){selected=i-1;release_fixture();}
+    selected=0;release_modules();parallel=false;
+    if(ok)print(pair?"NATIVE_REAL_KERNEL_DYNAMIC_PAIR_OK\n":"NATIVE_REAL_KERNEL_DYNAMIC_ELF_OK\n");
     return ok;
 }
+bool native_elf_probe(void){return probe_mode(false);}
+bool native_elf_parallel_probe(void){return probe_mode(true);}
 #else
+bool native_elf_parallel_probe(void){print("Native ELF probe requires x86-64.\n");return false;}
 bool native_elf_probe(void){print("Native ELF probe requires x86-64.\n");return false;}
 #endif
