@@ -54,10 +54,16 @@ native_probe_syscall_entry:
     push %r8
     push %r9
     push %r10
+    pushq $0
+    push %r9
+    mov %r8,%r9
+    mov %r10,%r8
+    mov %rdx,%rcx
     mov %rsi,%rdx
     mov %rdi,%rsi
     mov %rax,%rdi
     call native_probe_dispatch
+    add $16,%rsp
     pop %r10
     pop %r9
     pop %r8

@@ -989,6 +989,17 @@ static void tmp_global_release(uint8_t *base,size_t bytes){
         tmp_global_free[tmp_global_free_count++].size=bytes;
     }
 }
+/* The digest-pinned native fixture reserves and returns its temporary
+   physical pages using the same bounded allocator. */
+void *native_fixture_allocate(size_t bytes){
+    if(!bytes||(bytes&4095))return NULL;
+    void *p=tmp_global_allocate(bytes);
+    if(p&&((uintptr_t)p&4095)){tmp_global_release(p,bytes);return NULL;}
+    return p;
+}
+void native_fixture_release(void *p,size_t bytes){
+    if(p&&bytes&&!(bytes&4095))tmp_global_release(p,bytes);
+}
 /* Native compositor frames use the same real, bounded high extent
    allocator as shared tmpfs. Extra frame memory is charged only while
    a surface owns it and returned on hide, close, or session reset. */

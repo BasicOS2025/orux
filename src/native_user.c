@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Fixed native ring-3 diagnostic. No arbitrary ELF or production syscall ABI. */
 #include "os.h"
+#include "native_user_internal.h"
 #ifdef __x86_64__
 #include <cpuid.h>
 #define USER_CODE UINT64_C(0x4000000000)
@@ -32,6 +33,9 @@ static uint64_t saved_cr3,saved_fs,saved_efer,saved_star,saved_lstar,saved_fmask
 static uint64_t last_fault_address,last_fault_error;
 static unsigned last_fault_vector;
 static bool gdt_ready,active;
+static uint8_t saved_fx[512] __attribute__((aligned(16)));
+static native_fixture_dispatch_fn fixture_dispatch;
+static unsigned fixture_syscalls;
 extern long native_probe_enter(uint64_t,uint64_t);
 extern _Noreturn void native_probe_return(long);
 extern void native_probe_syscall_entry(void),native_probe_pf_entry(void),native_probe_gp_entry(void),native_probe_ud_entry(void);
@@ -97,18 +101,23 @@ static _Noreturn void native_finish(long result){
         print("Native probe: unexpected kernel exit.\n");
         for(;;)__asm__ volatile("cli; hlt");
     }
-    active=false;
+    active=false;fixture_dispatch=NULL;
     native_set_cr3(saved_cr3);
     wrmsr_native(0xc0000100,saved_fs);
     wrmsr_native(0xc0000081,saved_star);
     wrmsr_native(0xc0000082,saved_lstar);
     wrmsr_native(0xc0000084,saved_fmask);
     wrmsr_native(0xc0000080,saved_efer);
-    __asm__ volatile("lidt %0"::"m"(saved_idt):"memory");
+    __asm__ volatile("lidt %0; fxrstor64 %1"::"m"(saved_idt),"m"(saved_fx):"memory");
     native_probe_return(result);
 }
-long native_probe_dispatch(uint64_t nr,uint64_t address,uint64_t size){
+long native_probe_dispatch(uint64_t nr,uint64_t address,uint64_t size,uint64_t c,uint64_t d,uint64_t e,uint64_t f){
     if(!active)return -1;
+    if(fixture_dispatch){
+        if(++fixture_syscalls>256)native_finish(-110);
+        if(nr==60||nr==231)native_finish((long)address);
+        return fixture_dispatch(nr,address,size,c,d,e,f);
+    }
     if(nr==1){
         if(address<USER_DATA||address>USER_DATA+4096||size>64||size>USER_DATA+4096-address)return -14;
         printn(data_page+(address-USER_DATA),(size_t)size);
@@ -127,18 +136,20 @@ void native_probe_fault(struct native_fault_frame *f,unsigned vector){
     print("Native probe: unexpected supervisor exception.\n");
     for(;;)__asm__ volatile("cli; hlt");
 }
-static long run_probe(const uint8_t *start,const uint8_t *end){
-    size_t n=(size_t)(end-start);
-    if(active||!n||n>sizeof(code_page)||(native_flags()&0x200))return -1;
+static bool native_supported(void){
+    unsigned a,b,c,d;
+    if(active||(native_flags()&0x200)||!__get_cpuid(0x80000001,&a,&b,&c,&d)||
+       !(d&(1u<<20))||!(d&(1u<<11))||!__get_cpuid(1,&a,&b,&c,&d)||
+       !(d&(1u<<24))||!(d&(1u<<26))||!init_gdt())return false;
+    return true;
+}
+static void save_native_state(void){
     saved_cr3=native_cr3();saved_fs=rdmsr_native(0xc0000100);
     saved_efer=rdmsr_native(0xc0000080);saved_star=rdmsr_native(0xc0000081);
     saved_lstar=rdmsr_native(0xc0000082);saved_fmask=rdmsr_native(0xc0000084);
-    __asm__ volatile("sidt %0":"=m"(saved_idt));
-    if(!setup_user_pages())return -1;
-    memset(code_page,0,sizeof(code_page));memcpy(code_page,start,n);
-    memset(stack_page,0,sizeof(stack_page));memset(data_page,0,sizeof(data_page));
-    const char msg[]="NATIVE_USER_PROBE_SYSCALL_OK\n";
-    memcpy(data_page,msg,sizeof(msg)-1);
+    __asm__ volatile("sidt %0; fxsave64 %1":"=m"(saved_idt),"=m"(saved_fx)::"memory");
+}
+static long enter_native(uint64_t *root,uint64_t ip,uint64_t stack){
     last_fault_address=last_fault_error=last_fault_vector=0;
     memset(user_idt,0,sizeof(user_idt));
     set_gate(14,native_probe_pf_entry);set_gate(13,native_probe_gp_entry);set_gate(6,native_probe_ud_entry);
@@ -149,15 +160,52 @@ static long run_probe(const uint8_t *start,const uint8_t *end){
     wrmsr_native(0xc0000082,(uintptr_t)native_probe_syscall_entry);
     wrmsr_native(0xc0000084,0x700);
     wrmsr_native(0xc0000100,0);
-    active=true;native_set_cr3((uintptr_t)user_pml4);
-    long status=native_probe_enter(USER_CODE,USER_STACK+4096-16);
+    /* Clear the fixed user's x87/SSE state; save/restore the supervisor state. */
+    uint8_t clean[512] __attribute__((aligned(16)))={0};
+    clean[0]=0x7f;clean[1]=3;clean[24]=0x80;clean[25]=0x1f;
+    __asm__ volatile("fxrstor64 %0"::"m"(clean):"memory");
+    active=true;native_set_cr3((uintptr_t)root);
+    long status=native_probe_enter(ip,stack);
     if(active||native_cr3()!=saved_cr3||rdmsr_native(0xc0000100)!=saved_fs)return -1;
     return status;
 }
+/* Only a private extension of the existing supervisor identity map is
+   accepted. No root from user space can enter this internal interface. */
+static bool fixture_root_valid(uint64_t *root){
+    const uint64_t *old=(const void *)(uintptr_t)(native_cr3()&PAGE_MASK);
+    if(!(old[0]&1)||(root[0]&7)!=7)return false;
+    const uint64_t *old_pdpt=(const void *)(uintptr_t)(old[0]&PAGE_MASK);
+    const uint64_t *new_pdpt=(const void *)(uintptr_t)(root[0]&PAGE_MASK);
+    if(!old_pdpt||!new_pdpt||old_pdpt==new_pdpt)return false;
+    for(unsigned i=1;i<512;i++)if(((old[i]^root[i])&~UINT64_C(0x60))||(root[i]&4))return false;
+    for(unsigned i=0;i<512;i++){
+        if(i==256||i==257){
+            if(old_pdpt[i]||(new_pdpt[i]&7)!=7)return false;
+        }else if(((old_pdpt[i]^new_pdpt[i])&~UINT64_C(0x60))||(new_pdpt[i]&4))return false;
+    }
+    return true;
+}
+long native_user_fixture_run(uint64_t *root,uint64_t ip,uint64_t stack,native_fixture_dispatch_fn dispatch){
+    if(!native_supported()||!root||((uintptr_t)root&4095)||!dispatch||
+       ip<USER_CODE||ip>=USER_CODE+UINT64_C(0x80000000)||
+       stack<USER_CODE||stack>=USER_CODE+UINT64_C(0x80000000)||(stack&15)||
+       !fixture_root_valid(root))return -1;
+    save_native_state();fixture_dispatch=dispatch;fixture_syscalls=0;
+    return enter_native(root,ip,stack);
+}
+static long run_probe(const uint8_t *start,const uint8_t *end){
+    size_t n=(size_t)(end-start);
+    if(active||!n||n>sizeof(code_page)||(native_flags()&0x200))return -1;
+    save_native_state();
+    if(!setup_user_pages())return -1;
+    memset(code_page,0,sizeof(code_page));memcpy(code_page,start,n);
+    memset(stack_page,0,sizeof(stack_page));memset(data_page,0,sizeof(data_page));
+    const char msg[]="NATIVE_USER_PROBE_SYSCALL_OK\n";
+    memcpy(data_page,msg,sizeof(msg)-1);
+    return enter_native(user_pml4,USER_CODE,USER_STACK+4096-16);
+}
 bool native_user_probe(void){
-    unsigned a,b,c,d;
-    if(active||(native_flags()&0x200)||!__get_cpuid(0x80000001,&a,&b,&c,&d)||
-       !(d&(1u<<20))||!(d&(1u<<11))||!init_gdt()){
+    if(!native_supported()){
         print("Native probe unavailable on this CPU/runtime.\n");return false;
     }
     if(run_probe(native_probe_good_start,native_probe_good_end)!=0)return false;
