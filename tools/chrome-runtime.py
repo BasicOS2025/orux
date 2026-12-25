@@ -77,7 +77,9 @@ def main():
         if not dest.parent.resolve().is_relative_to(target) or dest.is_symlink():
             raise ValueError(f"unsafe destination: {relative}")
         shutil.copy2(source_file, dest)
-    libdirs = [source/x for x in ("usr/lib/x86_64-linux-gnu", "lib/x86_64-linux-gnu", "usr/lib64", "lib64")]
+    libdirs = [source/x for x in ("usr/lib/x86_64-linux-gnu", "lib/x86_64-linux-gnu", "usr/lib64", "lib64",
+                                  "usr/lib/x86_64-linux-gnu/pulseaudio",
+                                  "usr/lib/x86_64-linux-gnu/libproxy")]
     def lookup(name):
         for directory in libdirs:
             p = directory/name
@@ -169,7 +171,8 @@ def main():
         raise SystemExit("Real glibc ELF interpreter missing.")
     safe_copy(loader, Path("lib64/ld-linux-x86-64.so.2"))
     runtime_assets=("usr/bin/dpkg","usr/bin/wget","usr/bin/xdg-open","usr/share/fonts",
-                    "usr/share/glib-2.0/schemas","usr/share/X11/xkb","usr/share/mime","usr/share/ca-certificates")
+                    "usr/share/glib-2.0/schemas","usr/share/X11/xkb","usr/share/mime","usr/share/ca-certificates",
+                    "usr/lib/locale/C.utf8","usr/lib/locale/en_US.utf8","usr/lib/locale/tr_TR.utf8")
     if a.lxqt:
         runtime_assets+=("usr/share/lxqt","etc/xdg/lxqt","usr/share/applications",
                          "usr/share/desktop-directories","usr/share/dbus-1","etc/dbus-1","usr/share/icons","usr/share/themes",
@@ -238,7 +241,6 @@ def main():
             xdg_lxqt=target/"etc/xdg/lxqt/lxqt.conf"
             xdg_lxqt.parent.mkdir(parents=True,exist_ok=True)
             xdg_lxqt.write_text(content)
-        subprocess.run([sys.executable,str(Path(__file__).resolve().parent/'basicos-lxqt-theme.py'),str(target)],check=True)
     certs = sorted((target/"usr/share/ca-certificates").rglob("*.crt"))
     if certs:
         bundle = target/"etc/ssl/certs/ca-certificates.crt"
@@ -257,6 +259,9 @@ def main():
         real = p.resolve()
         if real.is_relative_to(chrome):
             safe_copy(real, Path("opt/google/chrome")/rel)
+    # The theme requires the original official Chrome icon. Stage it first.
+    if a.lxqt:
+        subprocess.run([sys.executable,str(Path(__file__).resolve().parent/'basicos-lxqt-theme.py'),str(target)],check=True)
     print("ELF ABI candidates staged:", len(seen)-len(missing))
     print("Unresolved (including optional Qt shims):", ", ".join(sorted(missing)) or "none")
     print("Run chrome-deps.py on this guest tree, then boot Orux and test Chrome.")
