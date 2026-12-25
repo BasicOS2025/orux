@@ -53,6 +53,7 @@ bool disk_download_end(const char *name,bool save);
 void execute(const struct file *file);
 void execute_args(const struct file *file,const char *args);
 bool execute_system_path(const char *path);
+bool native_user_probe(void);
 void execute_disk(unsigned index);
 uint8_t *package_workspace(size_t *bytes);
 void package_commit_space(size_t remaining);
