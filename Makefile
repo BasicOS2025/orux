@@ -181,6 +181,8 @@ verify-native:
 	build/check/disk-read-span-test
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/tcp-tx.c -o build/check/tcp-tx-test
 	build/check/tcp-tx-test
+	$(CC) -O2 -std=c11 -Wall -Wextra -Werror tests/e1000-ring-host.c -o build/check/e1000-ring-host-test
+	build/check/e1000-ring-host-test
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/cow-budget.c -o build/check/cow-budget-test
 	build/check/cow-budget-test
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/apt-plan.c -o build/check/apt-plan-test

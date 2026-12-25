@@ -1,7 +1,12 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "os.h"
 
-enum { SLOTS=16, BUFFER_SIZE=2048 };
+/* 16 descriptors provide only about 24 KiB of full-MTU receive space,
+   while multiple live TCP connections may burst before the guest runs.
+   Keep the transmit ring unchanged; 128 RX slots add 224 KiB of buffers.
+   8254x RDLEN is a multiple of 128 bytes (8 descriptors). */
+enum { RX_SLOTS=128, TX_SLOTS=16, BUFFER_SIZE=2048 };
+_Static_assert(RX_SLOTS%8==0&&TX_SLOTS%8==0,"E1000 descriptor alignment");
 struct rx_descriptor {
     uint64_t address;
     uint16_t length, checksum;
@@ -15,10 +20,10 @@ struct tx_descriptor {
     uint16_t special;
 };
 _Static_assert(sizeof(struct rx_descriptor)==16&&sizeof(struct tx_descriptor)==16,"E1000 DMA layout");
-static volatile struct rx_descriptor rx_ring[SLOTS] __attribute__((aligned(128)));
-static volatile struct tx_descriptor tx_ring[SLOTS] __attribute__((aligned(128)));
-static uint8_t rx_buffers[SLOTS][BUFFER_SIZE] __attribute__((aligned(16)));
-static uint8_t tx_buffers[SLOTS][BUFFER_SIZE] __attribute__((aligned(16)));
+static volatile struct rx_descriptor rx_ring[RX_SLOTS] __attribute__((aligned(128)));
+static volatile struct tx_descriptor tx_ring[TX_SLOTS] __attribute__((aligned(128)));
+static uint8_t rx_buffers[RX_SLOTS][BUFFER_SIZE] __attribute__((aligned(16)));
+static uint8_t tx_buffers[TX_SLOTS][BUFFER_SIZE] __attribute__((aligned(16)));
 static volatile uint32_t *registers;
 static unsigned rx_slot,tx_slot;
 static bool settled;
@@ -56,12 +61,12 @@ bool e1000_init(uint8_t mac[6]) {
     }
     if ((!lo&&!(hi&65535))||(mac[0]&1)) return false;
     wr(0,rd(0)|0x40);
-    for (unsigned i=0;i<SLOTS;++i) {
+    for (unsigned i=0;i<RX_SLOTS;++i)
         rx_ring[i]=(struct rx_descriptor){.address=(uintptr_t)rx_buffers[i]};
+    for (unsigned i=0;i<TX_SLOTS;++i)
         tx_ring[i]=(struct tx_descriptor){.address=(uintptr_t)tx_buffers[i],.status=1};
-    }
     wr(0x2800,(uint32_t)(uintptr_t)rx_ring); wr(0x2804,0);
-    wr(0x2808,sizeof(rx_ring)); wr(0x2810,0); wr(0x2818,SLOTS-1);
+    wr(0x2808,sizeof(rx_ring)); wr(0x2810,0); wr(0x2818,RX_SLOTS-1);
     wr(0x3800,(uint32_t)(uintptr_t)tx_ring); wr(0x3804,0);
     wr(0x3808,sizeof(tx_ring)); wr(0x3810,0); wr(0x3818,0);
     wr(0x0410,10|(8<<10)|(6<<20));
@@ -80,7 +85,7 @@ void e1000_send(const uint8_t *data,size_t length) {
     tx_ring[slot].commands=0x0b;
     tx_ring[slot].status=0;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    tx_slot=(slot+1)%SLOTS;
+    tx_slot=(slot+1)%TX_SLOTS;
     wr(0x3818,tx_slot);
 }
 size_t e1000_receive(uint8_t *data,size_t capacity) {
@@ -92,7 +97,7 @@ size_t e1000_receive(uint8_t *data,size_t capacity) {
     if (length) memcpy(data,rx_buffers[slot],length);
     rx_ring[slot].status=0;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    rx_slot=(slot+1)%SLOTS;
+    rx_slot=(slot+1)%RX_SLOTS;
     wr(0x2818,slot);
     return length;
 }
