@@ -217,7 +217,7 @@ struct vm {
     uint64_t process_retired,elf_start_ticks;
     /* Bounded I/O response credits; never alter wall-clock time. */
     unsigned net_io_credit,net_thread_credit,net_preferred_tid,ui_io_credit;
-    unsigned elf_session_id,elf_process_group;
+    unsigned elf_session_id,elf_process_group,elf_pending_fatal;
     bool data_limit_set;
     uint64_t data_soft_limit,data_hard_limit;
     uint64_t elf_phdr,elf_entry,elf_interp_base,elf_map_next,elf_map_limit;
@@ -812,6 +812,16 @@ static bool elf_tmp_reserve(struct vm *vm,struct elf_tmp_file *file,uint64_t len
     if(!map&&!file->mapped&&file->capacity<=SIZE_MAX/2){
         size_t grow=file->capacity*2;
         if(grow>size&&grow<=room)size=grow;
+    }
+    /* A guest-owned mapped file has already passed the live raw-pointer
+       pin/alias check above. Reserve bounded extra capacity, not extra
+       logical bytes. Future page-sized growth need not relocate all aliases.
+       Global allocation failure falls back to exact size below. */
+    if(file->mapped&&file->guest_owned&&size>file->capacity){
+        size_t extra=file->capacity/2;
+        if(extra<65536)extra=65536;
+        if(extra>(1u<<20))extra=1u<<20;
+        if(size<=SIZE_MAX-extra-4095)size=(size+extra+4095)&~(size_t)4095;
     }
     uint8_t *data;
     if(file->guest_owned){
@@ -6561,6 +6571,49 @@ static const struct vm *elf_find_proc(const struct vm *viewer,unsigned pid,bool 
     }
     return NULL;
 }
+/* Numeric task lookup is confined to the guest. A cross-user-namespace
+   signal must follow an actual parent chain and each admitted ID mapping;
+   an unmapped overflow UID or a guessed PID never grants permission. */
+static const struct vm *elf_global_task(unsigned pid){
+    if(elf_process_root&&elf_process_root->pid==pid)return elf_process_root;
+    if(pid>=2&&pid<2+RENDER_SLOTS){
+        const struct render_slot *slot=&render_slots[pid-2];
+        if(slot->pid==pid&&slot->task.pid==pid&&(slot->task.elf_space||!slot->active))return &slot->task;
+    }
+    return NULL;
+}
+static bool elf_signal_same_user(const struct vm *a,const struct vm *b){
+    return a->userns.namespace_id==b->userns.namespace_id&&
+        (!a->userns.depth||a->userns.uid_mapped)&&(!b->userns.depth||b->userns.uid_mapped)&&
+        guest_uid(a)==guest_uid(b);
+}
+static bool elf_signal_allowed(const struct vm *sender,const struct vm *target){
+    if(!pidns_visible(sender->pid_namespace,target->pid_namespace))return false;
+    if(sender==target||elf_signal_same_user(sender,target))return true;
+    const struct vm *child=target;
+    for(unsigned step=0;step<RENDER_SLOTS+1&&child->parent_pid;step++){
+        const struct vm *parent=elf_global_task(child->parent_pid);
+        if(!parent||parent==child)return false;
+        if(!elf_signal_same_user(parent,child)&&
+           (child->userns.depth!=parent->userns.depth+1||
+            (parent->userns.depth&&!parent->userns.uid_mapped)||
+            child->userns.parent_uid!=guest_uid(parent)))return false;
+        if(parent==sender)return true;
+        child=parent;
+    }
+    return false;
+}
+static int elf_signal_one(struct vm *sender,const struct vm *target,bool zombie,unsigned sig){
+    if(!elf_signal_allowed(sender,target))return -1;
+    if(!sig||zombie)return 0;
+    /* SIGKILL is never caught, masked or delivered to a host PID. Protect
+       the guest root and same-namespace init from other guest processes. */
+    if(target!=sender&&(target==elf_process_root||
+       (target->pid_namespace==sender->pid_namespace&&guest_pid(target)==1)))return -1;
+    struct vm *live=(struct vm *)target;
+    live->elf_pending_fatal=sig;
+    return 0;
+}
 /* Process group identifiers are actual live guest group identities. Resolve
    only groups in the caller's PID namespace and specified session; retaining
    a group after its leader reaps is valid while another member is alive. */
@@ -6580,6 +6633,38 @@ static unsigned elf_group_resolve(const struct vm *viewer,unsigned id,unsigned s
            member->elf_session_id==session&&member->elf_process_group==id)return id;
     }
     return 0;
+}
+static __attribute__((unused)) int elf_kill(struct vm *vm,uint64_t raw_pid,uint64_t raw_sig){
+    int32_t pid=(int32_t)raw_pid,sig=(int32_t)raw_sig;
+    if(sig<0||sig>64)return -22;
+    if(sig!=0&&sig!=9)return -38; /* Catchable signals need pending delivery. */
+    if(pid>0){
+        bool zombie=false;const struct vm *target=elf_find_proc(vm,(unsigned)pid,&zombie);
+        if(!target)for(unsigned i=0;i<RENDER_SLOTS;i++){
+            const struct render_slot *slot=&render_slots[i];
+            if(!slot->active&&slot->pid&&slot->task.pid==slot->pid&&
+               elf_visible_pid(vm,&slot->task)==(unsigned)pid){target=&slot->task;zombie=true;break;}
+        }
+        return target?elf_signal_one(vm,target,zombie,(unsigned)sig):-3;
+    }
+    if(pid==-1)return -38; /* No broadcast-to-all implementation. */
+    unsigned group=pid==0?vm->elf_process_group:
+        elf_group_resolve(vm,(unsigned)-(int64_t)pid,vm->elf_session_id);
+    if(!group)return -3;
+    bool found=false,allowed=false;
+    const struct vm *root=elf_process_root;
+    if(root&&root->pid_namespace==vm->pid_namespace&&root->elf_process_group==group){
+        found=true;if(!elf_signal_one(vm,root,false,(unsigned)sig))allowed=true;
+    }
+    for(unsigned i=0;i<RENDER_SLOTS;i++){
+        const struct render_slot *slot=&render_slots[i];
+        const struct vm *target=&slot->task;
+        if(slot->pid&&target->pid==slot->pid&&(target->elf_space||!slot->active)&&
+           target->pid_namespace==vm->pid_namespace&&target->elf_process_group==group){
+            found=true;if(!elf_signal_one(vm,target,!slot->active,(unsigned)sig))allowed=true;
+        }
+    }
+    return allowed?0:found?-1:-3;
 }
 static __attribute__((unused)) int elf_setpgid(struct vm *vm,uint64_t raw_pid,uint64_t raw_group){
     int32_t pid=(int32_t)raw_pid,pgid=(int32_t)raw_group;
@@ -6767,7 +6852,7 @@ static void elf_tmp_repoint_mapped(struct vm *caller,struct elf_tmp_file *file,u
     for(unsigned i=0;i<RENDER_SLOTS;i++)if(render_slots[i].active&&
         render_slots[i].task.elf_space!=caller->elf_space)
         elf_tmp_repoint_space(render_slots[i].task.elf_space,file,data);
-    print("ELF shared tmpfs backing relocated across live processes\n");
+    print("ELF shared tmpfs backing relocated across live processes bytes=");number(file->length);print("\n");
 }
 static bool arena_vm_pinned(const struct retired_arena_range *range,const struct vm *vm){
     if(!vm)return false;
@@ -7702,7 +7787,7 @@ static void renderer_step(struct render_slot *slot) {
 #ifdef __x86_64__
     /* A scheduled single-thread process can sleep without monopolizing
        the kernel interpreter. Resume only when the real deadline expires. */
-    if(task->linux_thread_count==1&&space->threads[0].waiting&&space->threads[0].wake_ns&&
+    if(!task->elf_pending_fatal&&task->linux_thread_count==1&&space->threads[0].waiting&&space->threads[0].wake_ns&&
        !space->threads[0].wait_address){
         uint64_t sec,ns;
         if(elf_monotonic_time(&sec,&ns)&&sec*1000000000+ns<space->threads[0].wake_ns)return;
@@ -7714,7 +7799,7 @@ static void renderer_step(struct render_slot *slot) {
     size_t size=arena_size,capacity=arena_capacity;
     arena=space->storage;
     arena_size=arena_capacity=space->size;
-    bool ok=interpret_loop(task,slot->stack);
+    bool ok=task->elf_pending_fatal?true:interpret_loop(task,slot->stack);
     arena=saved; arena_size=size; arena_capacity=capacity;
     if (renderer_yield) return;
     if(scheduled_exec_slot==slot){
@@ -7814,7 +7899,7 @@ static void renderer_step(struct render_slot *slot) {
     tmp_unlock_owner(task->pid,0);
     for(unsigned i=0;i<ELF_FD_SLOTS;i++) drop_file(&task->linux_files[i]);
     elf_pty_session_end(task);elf_socket_stdio_drop(task);
-    slot->status=ok?(task->cpu.exit_code&255u)<<8:4;
+    slot->status=task->elf_pending_fatal?task->elf_pending_fatal:ok?(task->cpu.exit_code&255u)<<8:4;
     slot->active=false;
     elf_watch_clear_space(space);
     elf_spill_retire(space);
@@ -7853,11 +7938,20 @@ static bool elf_schedule_peers(struct vm *root){
     bool boot_loading=ui_lxqt_boot_loading(),hold_aux=false;
 #ifdef __x86_64__
     static uint64_t aux_deadline;
+    static bool aux_extended;
     uint64_t now;
     if(boot_loading&&guest_monotonic_ms(&now)){
-        if(!aux_deadline)aux_deadline=now+45000;
+        if(!aux_deadline){aux_deadline=now+45000;aux_extended=false;}
+        /* Once a real desktop or panel surface has arrived, there is
+           measured forward progress. Give the other critical surface up
+           to 15 more seconds before optional disk-heavy services run.
+           Maximum 60 seconds; no extension if no real progress. */
+        if(!aux_extended&&ui_lxqt_boot_progress()&&now<aux_deadline){
+            aux_deadline+=15000;aux_extended=true;
+            print("LXQt boot progress: optional services deferred within 60s watchdog\n");
+        }
         hold_aux=now<aux_deadline;
-    }else aux_deadline=0;
+    }else{aux_deadline=0;aux_extended=false;}
 #endif
     static uint32_t deferred_mask;
     if(!hold_aux&&deferred_mask){print("LXQt deferred services released\n");deferred_mask=0;}
@@ -7928,7 +8022,7 @@ static bool elf_pid_slot_available(unsigned index){
     return true;
 }
 static void elf_child_identity(struct vm *child,const struct vm *parent,unsigned pid,bool newpid){
-    child->pid=pid;child->elf_execed_since_fork=false;render_slots[pid-2].generation=++elf_process_generation;
+    child->pid=pid;child->elf_execed_since_fork=false;child->elf_pending_fatal=0;render_slots[pid-2].generation=++elf_process_generation;
     child->net_io_credit=child->net_thread_credit=child->net_preferred_tid=child->ui_io_credit=0;
     child->elf_start_ticks=elf_proc_start_ticks();child->parent_pid=parent->pid;child->parent_visible_pid=guest_pid(parent);
     if(newpid){
@@ -8204,6 +8298,17 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
     slot->stack=child->cpu.r[SP];slot->status=0;slot->active=true;
     return (int)slot->pid_for_parent;
 }
+/* A pre-exec scratch child may exit before it ever acquired a scheduled
+   address space. Retain only its actual numeric credentials until wait,
+   never the abandoned scratch pointers. */
+static void elf_scratch_zombie_identity(struct render_slot *slot,const struct vm *child){
+    if(slot->active)return;
+    memset(&slot->task,0,sizeof(slot->task));
+    slot->task.pid=child->pid;slot->task.pid_namespace=child->pid_namespace;
+    slot->task.pid_local=child->pid_local;slot->task.parent_pid=child->parent_pid;
+    slot->task.parent_visible_pid=child->parent_visible_pid;slot->task.userns=child->userns;
+    slot->task.elf_process_group=child->elf_process_group;slot->task.elf_session_id=child->elf_session_id;
+}
 static int elf_shared_vfork(struct vm *parent,uint64_t flags,uint64_t stack,uint64_t tls){
     static struct vm child;
     const uint64_t required=UINT64_C(0x4311),set_tls=UINT64_C(0x80000);
@@ -8252,7 +8357,8 @@ static int elf_shared_vfork(struct vm *parent,uint64_t flags,uint64_t stack,uint
     elf_socket_stdio_drop(&child);
     if(did_exec&&!slot->active)return -12;
     slot->pid=child.pid;slot->parent_pid=parent->pid;slot->pid_for_parent=child.pid;slot->wait_group=child.elf_process_group;
-    slot->status=exited?(child.cpu.exit_code&255u)<<8:4;
+    elf_scratch_zombie_identity(slot,&child);
+    slot->status=child.elf_pending_fatal?child.elf_pending_fatal:exited?(child.cpu.exit_code&255u)<<8:4;
     return (int)slot->pid_for_parent;
 }
 
@@ -8518,7 +8624,8 @@ static int elf_fork(struct vm *parent,uint64_t flags,uint64_t child_tid_address,
     slot->pid=child.pid;slot->parent_pid=parent->pid;slot->pid_for_parent=child.pid;slot->wait_group=child.elf_process_group;
     /* The synchronous pre-exec image has been abandoned. A failed
        replacement must never report exit 0 to its waiting parent. */
-    slot->status=did_exec&&!slot->active?(127u<<8):exited?(child.cpu.exit_code&255u)<<8:4;
+    elf_scratch_zombie_identity(slot,&child);
+    slot->status=child.elf_pending_fatal?child.elf_pending_fatal:did_exec&&!slot->active?(127u<<8):exited?(child.cpu.exit_code&255u)<<8:4;
     /* A descriptor or compositor reference can outlive the scratch child;
        the retired registry will pin such physical data until safe reuse. */
     if(scratch_storage&&!scratch_is_alias)arena_retire(scratch_storage,scratch_room);
@@ -11303,6 +11410,12 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             }
                             r[AX]=0;
                         }
+                    }
+                } else if (r[AX]==62&&vm->elf_space) {
+                    r[AX]=(uint64_t)(int64_t)elf_kill(vm,r[DI],r[SI]);
+                    if(vm->elf_pending_fatal){
+                        if(!vm->elf_child_process)status(vm,128u+vm->elf_pending_fatal);
+                        return true;
                     }
                 } else if (r[AX]==61&&vm->elf_space) {
                     /* wait4's pid_t is signed 32-bit even on x86_64.

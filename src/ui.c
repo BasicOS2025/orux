@@ -711,6 +711,9 @@ static bool guest_panel_visible(void){
     }
     return false;
 }
+bool ui_lxqt_boot_progress(void){
+    return lxqt_default_mode&&(guest_desktop_visible()||guest_panel_visible());
+}
 static void draw_guest_layers(unsigned min_order,unsigned max_order){
     for(unsigned order=min_order;order<=max_order;order++)
         for(unsigned i=0;i<GUEST_LAYERS;i++){
