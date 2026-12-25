@@ -82,7 +82,7 @@ void orux_wl_window_actions(struct orux_wl *,orux_wl_window_action);
 void orux_wl_clipboard_enable(struct orux_wl *,orux_wl_clip_set,orux_wl_clip_receive,orux_wl_clip_sync,orux_wl_pipe_hold,orux_wl_pipe_release);
 const struct orux_wl_clip_source *orux_wl_clipboard_source(const struct orux_wl *,uint32_t);
 bool orux_wl_clipboard_has_mime(const struct orux_wl_clip_source *,const char *);
-bool orux_wl_clipboard_selection(struct orux_wl *,uint64_t,const struct orux_wl_clip_source *,orux_wl_emit,void *);
+bool orux_wl_clipboard_selection(struct orux_wl *,bool,uint64_t,const struct orux_wl_clip_source *,orux_wl_emit,void *);
 bool orux_wl_clipboard_send(struct orux_wl *,uint32_t,const char *,orux_wl_emit,void *);
 bool orux_wl_clipboard_cancel(struct orux_wl *,uint32_t,orux_wl_emit,void *);
 bool orux_wl_clipboard_serial(const struct orux_wl *,uint32_t);

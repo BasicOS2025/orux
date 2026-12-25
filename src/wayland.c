@@ -138,18 +138,32 @@ bool orux_wl_clipboard_has_mime(const struct orux_wl_clip_source *s,const char *
     }
     return false;
 }
-bool orux_wl_clipboard_selection(struct orux_wl *w,uint64_t token,const struct orux_wl_clip_source *source,
+bool orux_wl_clipboard_selection(struct orux_wl *w,bool focused,uint64_t token,const struct orux_wl_clip_source *source,
                                 orux_wl_emit emit,void *ctx){
     if(!w->clip_set)return true;
-    if(!w->focused||!source||!source->count)token=0;
+    /* Wayland selection is announced on keyboard focus or a real
+       selection change. In particular, never send selection(nil) during
+       an unfocused client's initial registry/device roundtrip: Qt has
+       not yet initialized its clipboard object. On focus loss discard
+       our delivery bookkeeping; stale offers cannot transfer data. */
+    if(!source||!source->count)token=0;
     for(unsigned i=0;i<ORUX_WL_OBJECTS;i++){
         struct orux_wl_object *device=&w->objects[i];
-        if(!device->id||device->type!=DATA_DEVICE||(device->clip_sent&&device->clip_token==token))continue;
+        if(!device->id||device->type!=DATA_DEVICE)continue;
+        if(!focused||!w->focused){
+            device->clip_sent=false;device->clip_token=0;
+            for(unsigned j=0;j<ORUX_WL_OBJECTS;j++)if(w->objects[j].id&&w->objects[j].type==DATA_OFFER&&w->objects[j].parent==device->id)
+                w->objects[j].clip_sent=false;
+            continue;
+        }
+        if(device->clip_sent&&device->clip_token==token)continue;
+        for(unsigned j=0;j<ORUX_WL_OBJECTS;j++)if(w->objects[j].id&&w->objects[j].type==DATA_OFFER&&w->objects[j].parent==device->id)
+            w->objects[j].clip_sent=false;
         uint32_t offer_id=0;
         if(token){
             struct orux_wl_object *offer=create_server(w,DATA_OFFER);
             if(!offer)return false;
-            offer->clip_token=token;offer_id=offer->id;
+            offer->clip_token=token;offer->parent=device->id;offer->clip_sent=true;offer_id=offer->id;
             if(!value(emit,ctx,device->id,0,offer_id))return false;
             for(unsigned j=0;j<source->count;j++)if(!string_event(emit,ctx,offer_id,0,source->mime[j]))return false;
         }
@@ -401,6 +415,7 @@ bool orux_wl_focus(struct orux_wl *w,uint32_t surface,orux_wl_emit emit,void *ct
         uint8_t p[8];put(p,++w->serial);put(p+4,old);
         if(!event(emit,ctx,w->objects[i].id,2,p,8))return false;
     }
+    if(w->clip_sync)w->clip_sync(ctx); /* selection precedes keyboard enter */
     if(surface)for(unsigned i=0;i<ORUX_WL_OBJECTS;i++)if(w->objects[i].id&&w->objects[i].type==KEYBOARD)
         if(!keyboard_enter(w,&w->objects[i],emit,ctx))return false;
     if(old_root!=new_root){
@@ -692,7 +707,7 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
         if(op==0&&argc>=8){const char *mime;return wl_string(a+4,argc-4,true,&mime);}
         if(op==1){
             const char *mime;if(!wl_string(a,argc,false,&mime)||!w->fd_count||!w->fds[0].pipe)return false;
-            bool ok=!w->clip_receive||w->clip_receive(ctx,o->clip_token,mime,w->fds[0].pipe);
+            bool ok=!o->clip_sent||!w->clip_receive||w->clip_receive(ctx,o->clip_token,mime,w->fds[0].pipe);
             pop_fd(w,ctx);return ok;
         }
         if(op==2&&!argc)return destroy(o,emit,ctx);

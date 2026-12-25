@@ -17,7 +17,7 @@ struct client {
     int sock,mem,pending[16];uint32_t *pixels;unsigned cb,fd_count;
     uint32_t input_serial,offer,selected;
     bool activated,maximized,text_offered,surface_alive;
-    unsigned sent,cancelled;
+    unsigned sent,cancelled,selection_events;
 };
 static void fail(const char *stage){perror(stage);exit(1);}
 static void request(struct client *c,uint32_t obj,uint32_t op,const uint32_t *words,unsigned count,int fd){
@@ -72,12 +72,13 @@ static uint32_t serial(struct client *c,uint32_t target){
             for(unsigned k=0;k<count/4;k++){if(data[3+k]==4)c->activated=true;if(data[3+k]==1)c->maximized=true;}
         }
         if(h[0]==8&&op==0){int keymap=pop_fd(c);close(keymap);}
-        if(h[0]==8&&op==1)c->input_serial=data[0];
+        if(h[0]==8&&op==1){if(!c->selection_events)exit(26);c->input_serial=data[0];}
+        if(h[0]==8&&op==2){if(c->selected)request(c,c->selected,2,NULL,0,-1);c->selected=0;}
         if(h[0]==22&&op==0){c->offer=data[0];c->text_offered=false;}
         if(h[0]==c->offer&&op==0&&bytes>=16){
             if(data[0]==11&&!memcmp(data+1,"text/plain",11))c->text_offered=true;
         }
-        if(h[0]==22&&op==5)c->selected=data[0];
+        if(h[0]==22&&op==5){c->selected=data[0];c->selection_events++;}
         if(h[0]==21&&op==1){
             int fd=pop_fd(c);if(write(fd,content,sizeof(content)-1)!=(ssize_t)(sizeof(content)-1))fail("clipboard write");
             close(fd);c->sent++;
@@ -135,6 +136,7 @@ static void close_window(struct client *c){
 int main(void){
     setvbuf(stdout,NULL,_IONBF,0);
     struct client a=connect_client(),b=connect_client();
+    if(a.selection_events||b.selection_events)return 27;
     map_window(&a,"CLIPBOARD SOURCE",0xffff0000);
     if(!a.input_serial||!a.activated)return 20;
     uint32_t source=21,mime[4]={11,0,0,0};memcpy(mime+1,"text/plain",11);

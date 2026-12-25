@@ -630,7 +630,7 @@ static void elf_wayland_clip_sync(void *ctx){
            Retry on focus or the next native Wayland request. */
         if(sizeof(sock->data)-sock->length<4096)continue;
         const struct orux_wl_clip_source *visible=active_wayland_socket==i+1?src:NULL;
-        (void)orux_wl_clipboard_selection(w,visible?elf_clipboard.token:0,visible,elf_wayland_emit,sock);
+        (void)orux_wl_clipboard_selection(w,active_wayland_socket==i+1,visible?elf_clipboard.token:0,visible,elf_wayland_emit,sock);
     }
 }
 static bool elf_wayland_clip_set(void *ctx,uint32_t source,uint32_t serial,bool destroyed){
