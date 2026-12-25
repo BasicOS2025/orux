@@ -358,6 +358,10 @@ struct elf_watch {
 struct elf_address_space {
     struct orux_seccomp_chain seccomp;
     uint8_t write_blocked[1u<<17];
+    /* Compact provenance for low MAP_PRIVATE|MAP_ANONYMOUS mappings.
+       Unknown ranges are never discarded. Avoid a second large page bitmap. */
+    struct {uint64_t start,end;} low_anon[192];
+    unsigned low_anon_count;
     struct linux_thread_state threads[ELF_THREADS];
     bool epoll[ELF_FD_SLOTS];
     uint16_t watch_limit[ELF_FD_SLOTS]; /* upper bound of registered descriptors */
@@ -1575,6 +1579,60 @@ static int elf_split_backing(struct vm *vm,uint64_t address) {
     return 0;
 }
 
+/* Forget exactly what was overwritten/unmapped. If a split would overflow
+   the bounded provenance table, forget the affected tail conservatively. */
+static void elf_low_anon_forget(struct elf_address_space *space,uint64_t start,uint64_t end){
+    if(start>=end)return;
+    for(unsigned i=0;i<space->low_anon_count;){
+        uint64_t lo=space->low_anon[i].start,hi=space->low_anon[i].end;
+        if(hi<=start||lo>=end){++i;continue;}
+        if(lo<start&&hi>end){
+            space->low_anon[i].end=start;
+            if(space->low_anon_count<sizeof(space->low_anon)/sizeof(space->low_anon[0])){
+                unsigned j=space->low_anon_count++;
+                space->low_anon[j].start=end;space->low_anon[j].end=hi;
+            }
+            ++i;
+        }else if(lo<start){space->low_anon[i++].end=start;}
+        else if(hi>end){space->low_anon[i++].start=end;}
+        else space->low_anon[i]=space->low_anon[--space->low_anon_count];
+    }
+}
+static void elf_low_anon_record(struct elf_address_space *space,uint64_t start,uint64_t end){
+    /* The caller invalidated overlaps before writing a replacement mapping. */
+    for(unsigned i=0;i<space->low_anon_count;){
+        uint64_t lo=space->low_anon[i].start,hi=space->low_anon[i].end;
+        if(hi<start||lo>end){++i;continue;}
+        if(lo<start)start=lo;
+        if(hi>end)end=hi;
+        space->low_anon[i]=space->low_anon[--space->low_anon_count];i=0;
+    }
+    if(space->low_anon_count>=sizeof(space->low_anon)/sizeof(space->low_anon[0]))return;
+    unsigned i=space->low_anon_count++;
+    space->low_anon[i].start=start;space->low_anon[i].end=end;
+}
+static int elf_discard_low(struct vm *vm,uint64_t start,uint64_t length){
+    struct elf_address_space *space=vm->elf_space;
+    if(!space||(start&4095)||length>UINT64_MAX-4095)return -22;
+    uint64_t size=(length+4095)&~UINT64_C(4095);
+    if(!size)return 0;
+    if(start>UINT64_MAX-size||start<vm->base||start+size>vm->elf_map_next)return -22;
+    if(start-vm->base<space->frozen_prefix)return -22;
+    uint64_t end=start+size,cursor=start;
+    while(cursor<end){
+        uint64_t next=cursor;
+        for(unsigned i=0;i<space->low_anon_count;i++)
+            if(space->low_anon[i].start<=cursor&&space->low_anon[i].end>next)next=space->low_anon[i].end;
+        if(next==cursor)return -22;
+        cursor=next;
+    }
+    size_t offset=(size_t)(start-vm->base),bytes=(size_t)size;
+    if(!scratch_cow_prepare(vm,offset,bytes)||!nested_cow_prepare(vm,offset,bytes))return -12;
+    /* Preserve protection bits; use the supervisor's private view, not the
+       borrowed arena origin, so fork siblings are unaffected. */
+    memset(space->storage+offset,0,bytes);
+    return 0;
+}
 /* MADV_DONTNEED on private anonymous pages discards old contents. A later
  * access must see zero-fill, including after mprotect(PROT_NONE)/recommit.
  * Shared file/memfd backing cannot be cleared by one mapper's advice. */
@@ -13641,6 +13699,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     else if (!r[SI]) r[AX]=0;
                     else if (advice==4&&vm->elf_dynamic&&r[DI]>=UINT64_C(1)<<32)
                         r[AX]=(uint64_t)(int64_t)elf_discard_high(vm,r[DI],r[SI]);
+                    else if (advice==4&&vm->elf_dynamic) r[AX]=(uint64_t)(int64_t)elf_discard_low(vm,r[DI],r[SI]);
                     else if (advice==4) r[AX]=(uint64_t)(int64_t)-22;
                     /* NORMAL, RANDOM, SEQUENTIAL, WILLNEED and lazy FREE are
                        advisory; retaining pages for FREE is valid until pressure. */
@@ -14292,6 +14351,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         if(fixed&&start<vm->base+vm->elf_space->immutable_prefix)vm->elf_space->immutable_prefix=0;
                         /* The contiguous supervisor view may contain private COW pages.
                            Do not write the borrowed physical origin directly. */
+                        elf_low_anon_forget(vm->elf_space,start,start+size);
                         uint8_t *out=vm->elf_space->storage+(size_t)(start-vm->base);
                         memset(out,0,(size_t)size);
                         bool okay=true;
@@ -14315,6 +14375,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             }
                             if (fixed) for (uint64_t i=(start-vm->base)>>12;i<(start+size-vm->base)>>12;i++)
                                 vm->elf_space->write_blocked[i>>3]&=~(1u<<(i&7));
+                            if(anonymous&&(flags&3)==2)elf_low_anon_record(vm->elf_space,start,start+size);
                             if (!fixed||(vm->data_limit_set&&start+size>vm->elf_map_next)) vm->elf_map_next=start+size;
                             r[AX]=start;
                         }
@@ -14353,6 +14414,9 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                        The remaining low runner still keeps mappings reserved. */
                     r[AX]=(vm->elf_space&&vm->elf_space->frozen_prefix&&r[DI]>=vm->base&&
                            r[DI]<vm->base+vm->elf_space->frozen_prefix)?(uint64_t)(int64_t)-22:0;
+                    if(!r[AX]&&vm->elf_space&&!(r[DI]&4095)&&r[SI]&&r[SI]<=UINT64_MAX-4095&&
+                       r[DI]<=UINT64_MAX-((r[SI]+4095)&~UINT64_C(4095)))
+                        elf_low_anon_forget(vm->elf_space,r[DI],r[DI]+((r[SI]+4095)&~UINT64_C(4095)));
                 } else if (r[AX]==10&&r[DI]>=UINT64_C(1)<<32&&vm->elf_dynamic) {
                     r[AX]=(uint64_t)(int64_t)elf_protect_high(vm,r[DI],r[SI],r[DX]);
                 } else if (r[AX]==10&&vm->elf_space) {
