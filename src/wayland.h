@@ -17,6 +17,10 @@ typedef bool (*orux_wl_clip_receive)(void *,uint64_t,const char *,unsigned);
 typedef void (*orux_wl_clip_sync)(void *);
 typedef bool (*orux_wl_pipe_hold)(void *,unsigned);
 typedef void (*orux_wl_pipe_release)(void *,unsigned);
+enum { ORUX_FOREIGN_MAX=1,ORUX_FOREIGN_MIN=2,ORUX_FOREIGN_ACTIVE=4,ORUX_FOREIGN_WINDOWS=8 };
+enum { ORUX_FOREIGN_ACTIVATE=4,ORUX_FOREIGN_CLOSE=5 };
+struct orux_wl_foreign_window {uint64_t token;char title[96],app_id[96];unsigned state;bool visible;};
+typedef bool (*orux_wl_foreign_action)(void *,uint64_t,unsigned);
 typedef bool (*orux_wl_emit_fd)(void *);
 struct orux_wl_position { int32_t ax,ay,aw,ah,ox,oy; uint32_t anchor,gravity,constraint; };
 struct orux_wl_object {
@@ -37,7 +41,10 @@ struct orux_wl_object {
     const uint8_t *pixels;
     size_t capacity,backing_capacity;
     uint64_t clip_token;bool clip_sent;
-    char title[96];
+    uint64_t foreign_token,foreign_epoch,foreign_ignored[ORUX_FOREIGN_WINDOWS];
+    unsigned foreign_state,foreign_output;bool foreign_sent,foreign_closed;
+    int32_t foreign_rectangle[4];unsigned foreign_surface;
+    char title[96],app_id[96];
 };
 struct orux_wl_fd { const uint8_t *pixels; size_t size;unsigned pipe; };
 struct orux_wl {
@@ -57,6 +64,7 @@ struct orux_wl {
     orux_wl_pipe_release pipe_release;
     struct orux_wl_clip_source clip_sources[ORUX_WL_CLIP_SOURCES];
     uint32_t input_serials[8],input_serial_next,next_server_id;
+    uint64_t next_foreign_epoch;orux_wl_foreign_action foreign_action;
     unsigned error_object,error_type,error_opcode,error_size;
     uint32_t frame_surface,frame_layer;
     uint8_t frame_decoration;
@@ -79,6 +87,9 @@ bool orux_wl_clipboard_send(struct orux_wl *,uint32_t,const char *,orux_wl_emit,
 bool orux_wl_clipboard_cancel(struct orux_wl *,uint32_t,orux_wl_emit,void *);
 bool orux_wl_clipboard_serial(const struct orux_wl *,uint32_t);
 void orux_wl_release_pending_fds(struct orux_wl *,void *);
+void orux_wl_foreign_enable(struct orux_wl *,orux_wl_foreign_action);
+bool orux_wl_foreign_sync(struct orux_wl *,const struct orux_wl_foreign_window *,unsigned,orux_wl_emit,void *);
+bool orux_wl_toplevel_info(struct orux_wl *,uint32_t,const char **,const char **);
 void orux_wl_grow_shm(struct orux_wl *,const uint8_t *,size_t);
 void orux_wl_set_frame_time(struct orux_wl *,uint32_t);
 void orux_wl_seat_enable(struct orux_wl *,unsigned,orux_wl_emit_fd);

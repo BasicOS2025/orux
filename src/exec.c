@@ -671,6 +671,33 @@ static bool elf_wayland_clip_receive(void *ctx,uint64_t token,const char *mime,u
     }
     return true;
 }
+static void elf_wayland_foreign_sync(void){
+    bool interested=false;
+    for(unsigned i=0;i<ORUX_WL_CONNECTIONS;i++)if(wayland_connections[i].used&&wayland_connections[i].state.foreign_action){interested=true;break;}
+    if(!interested)return;
+    struct ui_guest_window_info windows[ORUX_FOREIGN_WINDOWS];
+    struct orux_wl_foreign_window views[ORUX_FOREIGN_WINDOWS];
+    unsigned count=ui_guest_wayland_windows(windows,ORUX_FOREIGN_WINDOWS),used=0;
+    for(unsigned i=0;i<count;i++){
+        struct ui_guest_window_info *info=&windows[i];
+        struct orux_wl *w=elf_wayland_live(info->client);
+        const char *title,*app_id;
+        if(!w||!orux_wl_toplevel_info(w,info->surface,&title,&app_id))continue;
+        struct orux_wl_foreign_window *v=&views[used++];
+        memset(v,0,sizeof(*v));v->token=info->token;v->visible=!info->minimized;
+        v->state=(info->maximized?ORUX_FOREIGN_MAX:0)|(info->minimized?ORUX_FOREIGN_MIN:0);
+        if(active_wayland_socket==info->client&&orux_wl_toplevel_root(w,w->focused)==info->surface&&!info->minimized)
+            v->state|=ORUX_FOREIGN_ACTIVE;
+        strcopy(v->title,*title?title:elf_sockets[info->client-1].client_title,sizeof(v->title));
+        strcopy(v->app_id,app_id,sizeof(v->app_id));
+    }
+    for(unsigned i=0;i<ELF_FD_SLOTS;i++){
+        struct elf_socket *sock=&elf_sockets[i];
+        struct orux_wl *w=elf_wayland_live(i+1);
+        if(w&&w->foreign_action&&!w->failed&&sizeof(sock->data)-sock->length>=4096)
+            (void)orux_wl_foreign_sync(w,views,used,elf_wayland_emit,sock);
+    }
+}
 bool wayland_guest_active(void){return active_wayland_socket&&elf_sockets[active_wayland_socket-1].wayland;}
 bool wayland_guest_window_active(void){return active_toplevel_socket&&elf_sockets[active_toplevel_socket-1].wayland;}
 static void wayland_guest_focus(unsigned client,unsigned surface){
@@ -681,7 +708,7 @@ static void wayland_guest_focus(unsigned client,unsigned surface){
     active_wayland_socket=client;
     if(client){struct elf_socket *sock=&elf_sockets[client-1];
         (void)orux_wl_focus(&wayland_connections[sock->wayland-1].state,surface,elf_wayland_emit,sock);}
-    elf_wayland_clip_sync(NULL);
+    elf_wayland_clip_sync(NULL);elf_wayland_foreign_sync();
 }
 static void wayland_guest_sync_toplevel(void){
     unsigned client=0,surface=0;
@@ -703,7 +730,23 @@ static bool elf_wayland_window_action(void *context,uint32_t surface,unsigned ac
         (void)ui_guest_wayland_maximize(client,surface,action==ORUX_WL_MAXIMIZE);
     else return false;
     if(!orux_wl_toplevel_change(w,surface,action,elf_wayland_emit,sock))return false;
-    wayland_guest_sync_toplevel();return true;
+    wayland_guest_sync_toplevel();elf_wayland_foreign_sync();return true;
+}
+static bool elf_wayland_foreign_action(void *ctx,uint64_t token,unsigned action){
+    struct elf_socket *panel=ctx;
+    if(!panel||!panel->wayland||!wayland_connections[panel->wayland-1].state.foreign_action)return false;
+    struct ui_guest_window_info windows[ORUX_FOREIGN_WINDOWS];
+    unsigned count=ui_guest_wayland_windows(windows,ORUX_FOREIGN_WINDOWS);
+    for(unsigned i=0;i<count;i++)if(windows[i].token==token){
+        unsigned client=windows[i].client,surface=windows[i].surface;
+        struct orux_wl *w=elf_wayland_live(client);if(!w)return true;
+        struct elf_socket *sock=&elf_sockets[client-1];
+        if(action==ORUX_FOREIGN_CLOSE)return orux_wl_toplevel_close(w,surface,elf_wayland_emit,sock);
+        if(action==ORUX_FOREIGN_ACTIVATE)action=ORUX_WL_RESTORE;
+        bool ok=elf_wayland_window_action(sock,surface,action);
+        elf_wayland_foreign_sync();return ok;
+    }
+    return true; /* already closed/inert handle has no authority */
 }
 void wayland_guest_minimize(void){
     if(wayland_guest_window_active())
@@ -847,7 +890,7 @@ static int elf_wayland_send_fds(struct elf_socket *socket,const uint8_t *data,si
         print(" size=");number(state->error_size);print(" pending fds=");number(state->fd_count);
         print("\n");orux_wl_release_pending_fds(state,socket);return -71;
     }
-    elf_wayland_clip_sync(NULL);
+    elf_wayland_clip_sync(NULL);elf_wayland_foreign_sync();
     return (int)size;
 }
 static int elf_wayland_send(struct elf_socket *socket,const uint8_t *data,size_t size,
@@ -1410,7 +1453,7 @@ static void elf_socket_close(unsigned id) {
         if(elf_clipboard.client==id){
             elf_clipboard.client=elf_clipboard.source=0;if(++elf_clipboard.token==0)++elf_clipboard.token;
         }
-        wayland_guest_sync_toplevel();elf_wayland_clip_sync(NULL);
+        wayland_guest_sync_toplevel();elf_wayland_clip_sync(NULL);elf_wayland_foreign_sync();
         if (socket->peer) memset(&elf_sockets[socket->peer-1],0,sizeof(elf_sockets[0]));
     } else if (socket->peer) elf_sockets[socket->peer-1].peer=0;
     for(unsigned i=0;i<socket->pending_count;i++)elf_socket_close(socket->pending_connections[i]);
@@ -4630,6 +4673,11 @@ static int elf_unix_socket(struct vm *vm,uint64_t *r) {
                 orux_wl_window_actions(&wayland_connections[index].state,elf_wayland_window_action);
                 orux_wl_clipboard_enable(&wayland_connections[index].state,elf_wayland_clip_set,elf_wayland_clip_receive,
                                          elf_wayland_clip_sync,elf_wayland_pipe_hold,elf_wayland_pipe_release);
+                /* Session-wide window control is restricted to the actual
+                   installed LXQt panel, never a sealed renderer or a
+                   client-supplied application ID. */
+                if(vm->elf_path&&eq(vm->elf_path,"/usr/bin/lxqt-panel")&&!guest_fs_sealed(vm)&&guest_uid(vm)==ELF_GUEST_UID)
+                    orux_wl_foreign_enable(&wayland_connections[index].state,elf_wayland_foreign_action);
                 orux_wl_seat_enable(&wayland_connections[index].state,wayland_keymap_size,elf_wayland_keymap_fd);
                 elf_sockets[id]=(struct elf_socket){.references=1,.peer=handle,.flags=2};
                 s->peer=id+1;s->wayland=index+1;

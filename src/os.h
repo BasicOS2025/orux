@@ -201,6 +201,8 @@ bool png_present(const uint8_t *,size_t);
 void ui_guest_frame(const uint8_t *,unsigned,unsigned,unsigned,unsigned);
 bool ui_guest_wayland_frame(const uint8_t *,unsigned,unsigned,unsigned,bool,unsigned,unsigned,bool,bool,bool,const char *);
 bool ui_guest_wayland_selected(unsigned *,unsigned *);
+struct ui_guest_window_info {unsigned client,surface;uint64_t token;bool minimized,maximized;};
+unsigned ui_guest_wayland_windows(struct ui_guest_window_info *,unsigned);
 bool ui_guest_wayland_activate(unsigned,unsigned);
 bool ui_guest_wayland_cycle(unsigned *,unsigned *);
 bool ui_guest_wayland_minimize(unsigned,unsigned);

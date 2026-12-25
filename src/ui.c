@@ -640,6 +640,14 @@ static void guest_select_window(void){
     ui_guest_title(f->title);
     if(!guest_visible){guest_visible=true;dirty=true;}
 }
+unsigned ui_guest_wayland_windows(struct ui_guest_window_info *out,unsigned limit){
+    unsigned count=0;
+    for(unsigned i=0;i<UI_WINDOW_SLOTS&&count<limit;i++)if(guest_windows.keys[i].client){
+        const struct ui_window_key *k=&guest_windows.keys[i];
+        out[count++]=(struct ui_guest_window_info){k->client,k->surface,k->token,k->minimized,guest_window_frames[i].maximized};
+    }
+    return count;
+}
 bool ui_guest_wayland_selected(unsigned *client,unsigned *surface){
     int slot=uiw_active(&guest_windows);
     if(slot<0)return false;

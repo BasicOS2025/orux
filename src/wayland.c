@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "wayland.h"
-enum { DISPLAY=1,REGISTRY,COMPOSITOR,SURFACE,REGION,SHM,POOL,BUFFER,CALLBACK,XDG_BASE,XDG_SURFACE,TOPLEVEL,OUTPUT,LAYER_SHELL,LAYER_SURFACE,SEAT,POINTER,KEYBOARD,XDG_POSITIONER,XDG_POPUP,SUBCOMPOSITOR,SUBSURFACE,DECORATION_MANAGER,DECORATION,DATA_MANAGER,DATA_SOURCE,DATA_DEVICE,DATA_OFFER };
+enum { DISPLAY=1,REGISTRY,COMPOSITOR,SURFACE,REGION,SHM,POOL,BUFFER,CALLBACK,XDG_BASE,XDG_SURFACE,TOPLEVEL,OUTPUT,LAYER_SHELL,LAYER_SURFACE,SEAT,POINTER,KEYBOARD,XDG_POSITIONER,XDG_POPUP,SUBCOMPOSITOR,SUBSURFACE,DECORATION_MANAGER,DECORATION,DATA_MANAGER,DATA_SOURCE,DATA_DEVICE,DATA_OFFER,FOREIGN_MANAGER,FOREIGN_HANDLE };
 static void bytes(uint8_t *d,const uint8_t *s,size_t n) {while(n--) *d++=*s++;}
 static void clear(void *p,size_t n) {uint8_t *d=p;while(n--) *d++=0;}
 static uint32_t u32(const uint8_t *p) {return (uint32_t)p[0]|(uint32_t)p[1]<<8|(uint32_t)p[2]<<16|(uint32_t)p[3]<<24;}
@@ -180,10 +180,78 @@ static void pop_fd(struct orux_wl *w,void *ctx){
 }
 void orux_wl_release_pending_fds(struct orux_wl *w,void *ctx){while(w->fd_count)pop_fd(w,ctx);}
 
+/* wlr foreign toplevel v1, bound only by a trusted desktop panel.
+   Handles describe real compositor windows, not process names or fake frames. */
+void orux_wl_foreign_enable(struct orux_wl *w,orux_wl_foreign_action action){w->foreign_action=action;}
+static const struct orux_wl_foreign_window *foreign_find(const struct orux_wl_foreign_window *list,unsigned count,uint64_t token){
+    for(unsigned i=0;i<count;i++)if(list[i].token==token)return &list[i];
+    return NULL;
+}
+static bool string_same(const char *a,const char *b){
+    size_t n=len(a);if(n!=len(b))return false;
+    for(size_t i=0;i<n;i++)if(a[i]!=b[i])return false;
+    return true;
+}
+static bool foreign_update(struct orux_wl *w,struct orux_wl_object *h,
+                           const struct orux_wl_foreign_window *info,orux_wl_emit emit,void *ctx){
+    if(h->foreign_closed)return true;
+    if(!info){if(!event(emit,ctx,h->id,6,NULL,0))return false;h->foreign_closed=true;return true;}
+    bool changed=false;unsigned output=0;
+    if(info->visible)for(unsigned i=0;i<ORUX_WL_OBJECTS;i++)if(w->objects[i].id&&w->objects[i].type==OUTPUT){output=w->objects[i].id;break;}
+    if(!h->foreign_sent||!string_same(h->title,info->title)){
+        if(!string_event(emit,ctx,h->id,0,info->title))return false;
+        clear(h->title,sizeof(h->title));bytes((uint8_t*)h->title,(const uint8_t*)info->title,len(info->title)+1);changed=true;
+    }
+    if(!h->foreign_sent||!string_same(h->app_id,info->app_id)){
+        if(!string_event(emit,ctx,h->id,1,info->app_id))return false;
+        clear(h->app_id,sizeof(h->app_id));bytes((uint8_t*)h->app_id,(const uint8_t*)info->app_id,len(info->app_id)+1);changed=true;
+    }
+    if(h->foreign_output!=output){
+        if(h->foreign_output&&!value(emit,ctx,h->id,3,h->foreign_output))return false;
+        if(output&&!value(emit,ctx,h->id,2,output))return false;
+        h->foreign_output=output;changed=true;
+    }
+    if(!h->foreign_sent||h->foreign_state!=info->state){
+        uint8_t a[16]={0};unsigned n=0;
+        if(info->state&ORUX_FOREIGN_MAX){put(a+4+n,0);n+=4;}
+        if(info->state&ORUX_FOREIGN_MIN){put(a+4+n,1);n+=4;}
+        if(info->state&ORUX_FOREIGN_ACTIVE){put(a+4+n,2);n+=4;}
+        put(a,n);if(!event(emit,ctx,h->id,4,a,4+n))return false;
+        h->foreign_state=info->state;changed=true;
+    }
+    h->foreign_sent=true;
+    return !changed||event(emit,ctx,h->id,5,NULL,0);
+}
+bool orux_wl_foreign_sync(struct orux_wl *w,const struct orux_wl_foreign_window *list,unsigned count,orux_wl_emit emit,void *ctx){
+    if(!w->foreign_action)return true;
+    if(count>ORUX_FOREIGN_WINDOWS||(!list&&count))return false;
+    for(unsigned i=0;i<ORUX_WL_OBJECTS;i++){
+        struct orux_wl_object *h=&w->objects[i];
+        if(h->id&&h->type==FOREIGN_HANDLE&&!foreign_update(w,h,foreign_find(list,count,h->foreign_token),emit,ctx))return false;
+    }
+    for(unsigned i=0;i<ORUX_WL_OBJECTS;i++){
+        struct orux_wl_object *m=&w->objects[i];if(!m->id||m->type!=FOREIGN_MANAGER)continue;
+        for(unsigned k=0;k<ORUX_FOREIGN_WINDOWS;k++)
+            if(m->foreign_ignored[k]&&!foreign_find(list,count,m->foreign_ignored[k]))m->foreign_ignored[k]=0;
+        for(unsigned j=0;j<count;j++){
+            bool exists=false;
+            for(unsigned k=0;k<ORUX_FOREIGN_WINDOWS;k++)if(m->foreign_ignored[k]==list[j].token)exists=true;
+            for(unsigned k=0;k<ORUX_WL_OBJECTS;k++){
+                struct orux_wl_object *h=&w->objects[k];
+                if(h->id&&h->type==FOREIGN_HANDLE&&h->foreign_epoch==m->foreign_epoch&&h->foreign_token==list[j].token)exists=true;
+            }
+            if(exists)continue;
+            struct orux_wl_object *h=create_server(w,FOREIGN_HANDLE);if(!h)return false;
+            h->foreign_epoch=m->foreign_epoch;h->foreign_token=list[j].token;
+            if(!value(emit,ctx,m->id,0,h->id)||!foreign_update(w,h,&list[j],emit,ctx))return false;
+        }
+    }
+    return true;
+}
 /* Core Wayland XML and wlr-layer-shell-unstable-v1.xml, versioned to implemented requests. */
-static const char *const globals[]={"wl_compositor","wl_shm","xdg_wm_base","wl_output","zwlr_layer_shell_v1","wl_seat","wl_subcompositor","zxdg_decoration_manager_v1","wl_data_device_manager"};
-static const unsigned types[]={COMPOSITOR,SHM,XDG_BASE,OUTPUT,LAYER_SHELL,SEAT,SUBCOMPOSITOR,DECORATION_MANAGER,DATA_MANAGER};
-static const unsigned versions[]={4,1,1,2,4,4,1,1,1};
+static const char *const globals[]={"wl_compositor","wl_shm","xdg_wm_base","wl_output","zwlr_layer_shell_v1","wl_seat","wl_subcompositor","zxdg_decoration_manager_v1","wl_data_device_manager","zwlr_foreign_toplevel_manager_v1"};
+static const unsigned types[]={COMPOSITOR,SHM,XDG_BASE,OUTPUT,LAYER_SHELL,SEAT,SUBCOMPOSITOR,DECORATION_MANAGER,DATA_MANAGER,FOREIGN_MANAGER};
+static const unsigned versions[]={4,1,1,2,4,4,1,1,1,1};
 static bool output_info(struct orux_wl_object *o,orux_wl_emit emit,void *ctx) {
     uint8_t g[48]={0},mode[16]={0};
     put(g+8,280);put(g+12,210);put(g+20,8);bytes(g+24,(const uint8_t *)"BasicOS",8);
@@ -295,7 +363,8 @@ static bool registry(struct orux_wl *w,orux_wl_emit emit,void *ctx,uint32_t id) 
     for(unsigned i=0;i<sizeof(types)/sizeof(*types);i++) {
         if(types[i]==SEAT&&!w->keymap_fd)continue;
         if(types[i]==DATA_MANAGER&&!w->clip_set)continue;
-        uint8_t p[48]={0}; size_t n=len(globals[i])+1; unsigned padded=(unsigned)(n+3)&~3u;
+        if(types[i]==FOREIGN_MANAGER&&!w->foreign_action)continue;
+        uint8_t p[64]={0}; size_t n=len(globals[i])+1; unsigned padded=(unsigned)(n+3)&~3u;
         put(p,i+1); put(p+4,(uint32_t)n); bytes(p+8,(const uint8_t *)globals[i],n); put(p+8+padded,versions[i]);
         if(!event(emit,ctx,id,0,p,12+padded)) return false;
     }
@@ -387,6 +456,11 @@ static struct orux_wl_object *toplevel_for_surface(struct orux_wl *w,uint32_t su
     *xdg=s&&s->type==SURFACE?find(w,s->parent):NULL;
     struct orux_wl_object *top=*xdg&&(*xdg)->type==XDG_SURFACE?find(w,(*xdg)->parent):NULL;
     return top&&top->type==TOPLEVEL?top:NULL;
+}
+bool orux_wl_toplevel_info(struct orux_wl *w,uint32_t surface,const char **title,const char **app_id){
+    struct orux_wl_object *xdg,*top=toplevel_for_surface(w,surface,&xdg);
+    if(!top)return false;
+    *title=top->title;*app_id=top->app_id;return true;
 }
 unsigned orux_wl_toplevel_state(struct orux_wl *w,uint32_t surface){
     struct orux_wl_object *xdg,*top=toplevel_for_surface(w,surface,&xdg);
@@ -531,7 +605,7 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
         if(op==0) {obj=create(w,id,CALLBACK); return obj&&value(emit,ctx,id,0,++w->serial)&&destroy(obj,emit,ctx);}
         if(op==1) return create(w,id,REGISTRY)&&registry(w,emit,ctx,id);
     } else if(o->type==REGISTRY&&op==0&&argc>=16) {
-        unsigned g=id,sl=u32(a+4); if(g<1||g>sizeof(types)/sizeof(*types)||!sl||sl>32) return false;
+        unsigned g=id,sl=u32(a+4); if(g<1||g>sizeof(types)/sizeof(*types)||!sl||sl>48) return false;
         unsigned padded=(sl+3)&~3u;
         unsigned version=u32(a+8+padded);
         if(argc!=16+padded||sl!=len(globals[g-1])+1||!version||version>versions[g-1]) return false;
@@ -541,6 +615,11 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
         if(!bound_object) return false;
         bound_object->version=(uint8_t)version;
         if(bound_object->type==DATA_MANAGER&&!w->clip_set)return false;
+        if(bound_object->type==FOREIGN_MANAGER){
+            if(!w->foreign_action)return false;
+            if(++w->next_foreign_epoch==0)++w->next_foreign_epoch;
+            bound_object->foreign_epoch=w->next_foreign_epoch;return true;
+        }
         if(bound_object->type==OUTPUT)return output_info(bound_object,emit,ctx);
         if(bound_object->type==SEAT){
             if(!w->keymap_fd||!value(emit,ctx,object_id,0,3))return false;
@@ -548,6 +627,29 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
             return version<2||event(emit,ctx,object_id,1,name,12);
         }
         return g!=2||(value(emit,ctx,object_id,0,0)&&value(emit,ctx,object_id,0,1));
+    } else if(o->type==FOREIGN_MANAGER){
+        if(op==0&&!argc)return event(emit,ctx,o->id,1,NULL,0)&&destroy(o,emit,ctx);
+    } else if(o->type==FOREIGN_HANDLE){
+        if(op==7&&!argc){
+            if(!o->foreign_closed)for(unsigned i=0;i<ORUX_WL_OBJECTS;i++){
+                struct orux_wl_object *m=&w->objects[i];
+                if(m->id&&m->type==FOREIGN_MANAGER&&m->foreign_epoch==o->foreign_epoch)
+                    for(unsigned j=0;j<ORUX_FOREIGN_WINDOWS;j++)if(!m->foreign_ignored[j]){m->foreign_ignored[j]=o->foreign_token;break;}
+            }
+            return destroy(o,emit,ctx);
+        }
+        if(o->foreign_closed)return true;
+        if(op<=3&&!argc)return w->foreign_action&&w->foreign_action(ctx,o->foreign_token,op);
+        if(op==4&&argc==4){struct orux_wl_object *seat=find(w,id);
+            return seat&&seat->type==SEAT&&w->foreign_action&&w->foreign_action(ctx,o->foreign_token,op);}
+        if(op==5&&!argc)return w->foreign_action&&w->foreign_action(ctx,o->foreign_token,op);
+        if(op==6&&argc==20){
+            struct orux_wl_object *surface=find(w,id);int32_t width=(int32_t)u32(a+12),height=(int32_t)u32(a+16);
+            if(!surface||surface->type!=SURFACE||width<0||height<0)return false;
+            o->foreign_surface=width||height?id:0;
+            for(unsigned i=0;i<4;i++)o->foreign_rectangle[i]=(int32_t)u32(a+4+i*4);
+            return true;
+        }
     } else if(o->type==DATA_MANAGER){
         if(op==0&&argc==4){
             unsigned i=0;while(i<ORUX_WL_CLIP_SOURCES&&w->clip_sources[i].id)i++;
@@ -903,9 +1005,10 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
         if(op==0&&!argc) {if(o->decoration_id)return false;struct orux_wl_object *xdg=find(w,o->parent);if(xdg){toplevel_hide(w,find(w,xdg->attached),frame,ctx);xdg->parent=0;}return destroy(o,emit,ctx);}
         if((op==2||op==3)&&argc>=8) {
             unsigned sl=id;if(!sl||sl>argc-4||argc!=4+((sl+3)&~3u)||a[4+sl-1])return false;
-            if(op==2){unsigned count=sl-1;if(count>=sizeof(o->title))count=sizeof(o->title)-1;
-                while(count&&(a[4+count]&0xc0)==0x80)--count;
-                bytes((uint8_t *)o->title,a+4,count);o->title[count]=0;}
+            char *dst=op==2?o->title:o->app_id;
+            unsigned count=sl-1;if(count>=sizeof(o->title))count=sizeof(o->title)-1;
+            while(count&&(a[4+count]&0xc0)==0x80)--count;
+            bytes((uint8_t *)dst,a+4,count);dst[count]=0;
             return true;
         }
         if(op==1&&argc==4) return id==0||(find(w,id)&&find(w,id)->type==TOPLEVEL);

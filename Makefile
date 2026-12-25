@@ -175,6 +175,8 @@ verify-native:
 	build/check/wayland-test
 	$(CC) -std=c11 -Wall -Wextra -Werror src/wayland.c tests/wayland-shm-grow.c -o build/check/wayland-shm-grow-test
 	build/check/wayland-shm-grow-test
+	$(CC) -std=c11 -Wall -Wextra -Werror src/wayland.c tests/wayland-foreign.c -o build/check/wayland-foreign-test
+	build/check/wayland-foreign-test
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/ui-scale.c -o build/check/ui-scale-test
 	build/check/ui-scale-test
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/ui-window.c -o build/check/ui-window-test
