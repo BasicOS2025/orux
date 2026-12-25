@@ -114,9 +114,34 @@ child1:
 #ifdef ELASTIC_COW_TEST
     call spill_verify_release
 #endif
+#ifdef COW_GRANDCHILD_TEST
+    /* An ordinary fork from a COW child must copy its current
+       private view, not another generation of borrowed pages. */
+    mov $0x11,%edi
+    call fork
+    test %rax,%rax
+    js fail
+    jz grandchild_stage
+    mov %rax,%rdi
+    call wait_one
+    cmpb $0x44,(%r12)
+    jne fail
+    cmpb $0x55,4096(%r12)
+    jne fail
+#endif
     mov result_pipe+4(%rip),%edi
     call put_token
     jmp exit_ok
+#ifdef COW_GRANDCHILD_TEST
+grandchild_stage:
+    cmpb $0x44,(%r12)
+    jne fail
+    cmpb $0x55,4096(%r12)
+    jne fail
+    movb $0xa1,(%r12)
+    movb $0xa2,4096(%r12)
+    jmp exit_ok
+#endif
 child2:
 #ifdef ELASTIC_COW_TEST
     mov $0x92,%r15d
@@ -235,13 +260,17 @@ exit:
 .section .rodata
 self:.asciz "/proc/self/exe"
 mode:.asciz "parent"
-#ifdef ELASTIC_COW_TEST
+#ifdef COW_GRANDCHILD_TEST
+success:.ascii "COW_GRANDCHILD_ISOLATION_OK\n"
+#elif defined(ELASTIC_COW_TEST)
 success:.ascii "ELASTIC_COW_ISOLATION_OK\n"
 #else
 success:.ascii "MULTI_SPLIT_COW_ISOLATION_OK\n"
 #endif
 success_end:
-#ifdef ELASTIC_COW_TEST
+#ifdef COW_GRANDCHILD_TEST
+failure:.ascii "COW_GRANDCHILD_ISOLATION_FAIL\n"
+#elif defined(ELASTIC_COW_TEST)
 failure:.ascii "ELASTIC_COW_ISOLATION_FAIL\n"
 #else
 failure:.ascii "MULTI_SPLIT_COW_ISOLATION_FAIL\n"

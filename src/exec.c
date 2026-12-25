@@ -8091,9 +8091,9 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
     if(private_used>SIZE_MAX-high||high+private_used>SIZE_MAX-(64u<<20))return -12;
     /* The measured Chrome zygotes use regular fork before or during
        namespace bootstrap, not always CLONE_NEWPID on that first call.
-       Preserve the entire distinct private copy and 32 MiB growth for
-       these non-isolated bootstrap children; isolated renderer targets
-       keep the existing larger growth and COW selection. */
+       Preserve the full private copy for the namespaced zygote bootstrap.
+       Non-namespaced zygote children may take a real COW snapshot below;
+       their subsequent forks fall back to the ordinary full private copy. */
     bool zygote_bootstrap=parent->elf_chrome_zygote&&
         !(parent->pid_namespace&&(flags&UINT64_C(0x20000000)))&&shared&&
         private_used>=(128u<<20)&&private_used<=(192u<<20);
@@ -8165,7 +8165,9 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
        full private copy; we never borrow recursively fragmented pages. */
     bool ordinary_parent=!nested_cow[parent->pid-2].active&&!old->borrowed_tail;
     bool pressure=retired<0&&(!high_arena||minimum>high_remaining)&&(room<=reserve||minimum>room-reserve);
-    if(ordinary_parent&&(pressure||(isolated_child&&private_used>=(128u<<20)))&&
+    bool bootstrap_cow=orux_cow_bootstrap_eligible(parent->elf_chrome_zygote,parent->pid_namespace!=0,
+                                                    flags,shared&&old->shared_size,private_used);
+    if(ordinary_parent&&(pressure||bootstrap_cow||(isolated_child&&private_used>=(128u<<20)))&&
        used>=(64u<<20)&&!(used&4095u)&&used<ELF_SHARE_BYTES&&
        high<=ELF_SHARE_BYTES-used&&high<=SIZE_MAX-(96u<<20)-NESTED_COW_POOL-4095u){
         /* Actual zygote children used ~21 MiB new low growth and less
@@ -8178,7 +8180,8 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
                measured 21 MiB and a private 4 MiB copy-on-write pool.
                No snapshot shares writable bytes without a real copy. */
             size_t growth,pool;
-            if(!orux_cow_budget(compact_snapshot,pass,&growth,&pool))break;
+            if(!(bootstrap_cow?orux_cow_bootstrap_budget(pass,&growth,&pool):
+                                 orux_cow_budget(compact_snapshot,pass,&growth,&pool)))break;
             size_t mapped=(high+growth+4095u)&~(size_t)4095;
             size_t target=mapped+pool;
             int small=arena_find_retired(target,parent);
@@ -8189,7 +8192,9 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
                 need=minimum=preferred=target;retired=small;reserve=low_reserve;isolated_child=false;
                 print("ELF nested COW borrowed MiB ");number(used>>20);
                 print(" private pool MiB ");number(target>>20);
-                print(" low growth MiB ");number(growth>>20);print(" COW MiB ");number(pool>>20);print("\n");
+                print(" low growth MiB ");number(growth>>20);print(" COW MiB ");number(pool>>20);
+                if(bootstrap_cow){print(" ordinary zygote");}
+                print("\n");
             }
         }
     }

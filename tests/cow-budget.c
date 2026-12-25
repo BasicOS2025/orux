@@ -12,5 +12,15 @@ int main(void){
     assert(orux_cow_budget(false,0,&g,&p)&&g==(96u<<20)&&p==(64u<<20));
     assert(orux_cow_budget(false,1,&g,&p)&&g==(32u<<20)&&p==(64u<<20));
     assert(orux_cow_budget(false,2,&g,&p)&&g==(16u<<20)&&p==(16u<<20));
-    puts("COW_COMPACT_BUDGET_OK");return 0;
+    assert(orux_cow_bootstrap_eligible(true,false,0x1200011,true,139u<<20));
+    assert(!orux_cow_bootstrap_eligible(true,true,0x1200011,true,139u<<20));
+    assert(!orux_cow_bootstrap_eligible(false,false,0x1200011,true,139u<<20));
+    assert(!orux_cow_bootstrap_eligible(true,false,0x20000011,true,139u<<20));
+    assert(!orux_cow_bootstrap_eligible(true,false,0x1200011,false,139u<<20));
+    assert(!orux_cow_bootstrap_eligible(true,false,0x1200011,true,64u<<20));
+    assert(orux_cow_bootstrap_budget(0,&g,&p)&&g==(64u<<20)&&p==(16u<<20));
+    assert(orux_cow_bootstrap_budget(1,&g,&p)&&g==(48u<<20)&&p==(16u<<20));
+    assert(orux_cow_bootstrap_budget(2,&g,&p)&&g==(32u<<20)&&p==(8u<<20));
+    assert(!orux_cow_bootstrap_budget(3,&g,&p));
+    puts("COW_COMPACT_BUDGET_OK");puts("COW_BOOTSTRAP_BUDGET_OK");return 0;
 }
