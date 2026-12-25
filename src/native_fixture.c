@@ -455,9 +455,66 @@ static bool probe_mode(bool pair){
     if(ok)print(pair?"NATIVE_REAL_KERNEL_DYNAMIC_PAIR_OK\n":"NATIVE_REAL_KERNEL_DYNAMIC_ELF_OK\n");
     return ok;
 }
+/* Exact original no_std high-address Rust ELF; a constrained diagnostic. */
+static bool load_rust_module(void){
+    struct exfat_node n;
+    if(!disk_system_file("/usr/bin/rust-native-probe",&n)||n.length!=5112)return false;
+    module_memory_bytes=(5112+4095)&~(size_t)4095;
+    module_memory=native_fixture_allocate(module_memory_bytes);
+    if(!module_memory){module_memory_bytes=0;return false;}
+    char hash[65];
+    if(!exfat_read(&n,0,module_memory,5112)){release_modules();return false;}
+    package_digest_hex(module_memory,5112,hash);
+    if(!eq(hash,"a066086f08f9fb37612260c20b024e340980210c4c6eba79e85a88024962bff3")){release_modules();return false;}
+    print("NATIVE_RUST_VERIFIED_INSTALLED_ELF\n");return true;
+}
+static uint64_t load_static_rust(const uint8_t *e,size_t n){
+    if(n<64||fixture_le32(e)!=0x464c457f||e[4]!=2||e[5]!=1||
+       fixture_le16(e+16)!=2||fixture_le16(e+18)!=62||fixture_le16(e+54)!=56)return 0;
+    uint64_t ep=fixture_le64(e+24),off=fixture_le64(e+32);unsigned count=fixture_le16(e+56);
+    if(!count||count>4||off<64||off>n||count>(n-off)/56)return 0;
+    bool entered=false;
+    for(unsigned i=0;i<count;i++){
+        const uint8_t*p=e+off+i*56;unsigned type=fixture_le32(p),flags=fixture_le32(p+4);
+        if(type!=1)return 0;
+        uint64_t foff=fixture_le64(p+8),va=fixture_le64(p+16),files=fixture_le64(p+32),mem=fixture_le64(p+40);
+        if(va<ELF_MIN||va>=ELF_MAX||!(flags&4)||(flags&~7u)||(flags&3)==3||
+           !mem||files>mem||foff>n||files>n-foff||mem>ELF_MAX-va||(foff&4095)!=(va&4095))return 0;
+        unsigned prot=1|(flags&2?2:0)|(flags&1?4:0);
+        for(uint64_t a=va&~(uint64_t)(P-1);a<va+mem;a+=P)if(!map_page(a,prot))return 0;
+        if(!load_copy(va,e+foff,(size_t)files))return 0;
+        if((flags&1)&&ep>=va&&ep-va<files)entered=true;
+    }
+    return entered?ep:0;
+}
+static long rust_dispatch(uint64_t nr,uint64_t a,uint64_t b,uint64_t c,uint64_t d,uint64_t e,uint64_t f){
+    (void)d;(void)e;(void)f;
+    return nr==1?console_write(a,b,c):-38;
+}
+bool native_rust_probe(void){
+    if(states[0].m_pool||states[1].m_pool||module_memory)return false;
+    selected=0;parallel=false;fixture_pool_bytes=64u*1024u;
+    if(!load_rust_module()){print("Native Rust probe requires the exact installed test ELF.\n");return false;}
+    pool=native_fixture_allocate(fixture_pool_bytes);
+    if(!pool){release_modules();return false;}
+    print("NATIVE_FIXTURE_TEMP_ALLOC_KIB ");number((uint32_t)(fixture_pool_bytes/1024));print("\n");
+    reset_context();bool ok=false;
+    if(install_page_root()){
+        uint64_t ip=load_static_rust(module_memory,5112);
+        if(ip&&map_page(STACK_MAX-P,3)){
+            long status=native_user_fixture_run(root,ip,STACK_MAX-16,rust_dispatch);
+            const char expected[]="BASICOS_NATIVE_RUST_CHECKSUM_OK\n";
+            ok=status==0&&output_len==sizeof expected-1&&!memcmp(output,expected,output_len);
+        }
+    }
+    release_fixture();release_modules();
+    if(ok)print("NATIVE_REAL_KERNEL_RUST_ELF_OK\n");
+    return ok;
+}
 bool native_elf_probe(void){return probe_mode(false);}
 bool native_elf_parallel_probe(void){return probe_mode(true);}
 #else
+bool native_rust_probe(void){print("Native Rust probe requires x86-64.\n");return false;}
 bool native_elf_parallel_probe(void){print("Native ELF probe requires x86-64.\n");return false;}
 bool native_elf_probe(void){print("Native ELF probe requires x86-64.\n");return false;}
 #endif

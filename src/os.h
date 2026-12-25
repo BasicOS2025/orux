@@ -57,6 +57,7 @@ bool native_user_probe(void);
 bool native_user_watchdog_probe(void);
 bool native_elf_probe(void);
 bool native_elf_parallel_probe(void);
+bool native_rust_probe(void);
 void execute_disk(unsigned index);
 uint8_t *package_workspace(size_t *bytes);
 void package_commit_space(size_t remaining);
