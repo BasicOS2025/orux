@@ -586,7 +586,7 @@ static struct elf_socket {
     unsigned ui_pending_bytes;uint32_t ui_input_ms;
     unsigned sender_pid,sender_pidns,sender_local_pid;
     bool sender_valid;
-    struct inet_endpoint endpoint;
+    struct inet_endpoint *endpoint;
     bool packet, pass_credentials,event,semaphore,network,netlink;
     bool bound,listening,notify;
     unsigned name_len,pending_count,pending_limit;
@@ -601,6 +601,44 @@ static struct elf_socket {
     uint64_t local_recv_timeout_us,local_send_timeout_us;
     uint8_t data[16384];
 } elf_sockets[ELF_FD_SLOTS];
+/* Only AF_INET descriptors need the TCP/UDP state and its 24 KiB
+ * payload queues. Reserve pages on demand instead of embedding one
+ * endpoint in every pipe, eventfd, inotify and Unix socket. Keep two
+ * emergency endpoints for small/recovery guests with no page pool. */
+enum { ELF_INET_FALLBACK=2,
+       ELF_INET_BYTES=(sizeof(struct inet_endpoint)+4095u)&~4095u };
+static struct inet_endpoint elf_inet_fallback[ELF_INET_FALLBACK];
+static bool elf_inet_fallback_used[ELF_INET_FALLBACK];
+static unsigned elf_inet_live,elf_inet_peak,elf_inet_dynamic,elf_inet_dynamic_peak;
+static struct inet_endpoint *elf_inet_allocate(bool udp){
+    struct inet_endpoint *e=(void *)tmp_global_allocate(ELF_INET_BYTES);
+    if(e){if(++elf_inet_dynamic>elf_inet_dynamic_peak)elf_inet_dynamic_peak=elf_inet_dynamic;}
+    else for(unsigned i=0;i<ELF_INET_FALLBACK;i++)if(!elf_inet_fallback_used[i]){
+        elf_inet_fallback_used[i]=true;e=&elf_inet_fallback[i];break;
+    }
+    if(!e)return NULL;
+    memset(e,0,sizeof(*e));e->udp=udp;
+    if(++elf_inet_live>elf_inet_peak)elf_inet_peak=elf_inet_live;
+    return e;
+}
+static void elf_inet_release(struct elf_socket *socket){
+    struct inet_endpoint *e=socket->endpoint;
+    if(!e)return;
+    socket->endpoint=NULL;
+    inet_close(e);
+    if(elf_inet_live)--elf_inet_live;
+    for(unsigned i=0;i<ELF_INET_FALLBACK;i++)if(e==&elf_inet_fallback[i]){
+        elf_inet_fallback_used[i]=false;memset(e,0,sizeof(*e));return;
+    }
+    if(elf_inet_dynamic)--elf_inet_dynamic;
+    tmp_global_release((uint8_t *)e,ELF_INET_BYTES);
+}
+static void elf_socket_reset(struct elf_socket *socket){
+    elf_inet_release(socket);memset(socket,0,sizeof(*socket));
+}
+static void elf_socket_table_reset(void){
+    for(unsigned i=0;i<ELF_FD_SLOTS;i++)elf_socket_reset(&elf_sockets[i]);
+}
 static uint32_t elf_pipe_serial __attribute__((unused));
 /* A native virtual PTY pair owns two ordinary, bounded byte queues.
    The master holds one slave reference until the last master closes.
@@ -1626,7 +1664,7 @@ static void elf_socket_close(unsigned id) {
         }
         if(!p->master&&!p->slave)memset(p,0,sizeof(*p));
     }
-    if (socket->network) inet_close(&socket->endpoint);
+    if (socket->network) elf_inet_release(socket);
     if (socket->notify) for (unsigned i=0;i<ELF_WATCH_COUNT;i++)
         if (elf_watches[i].owner==id) elf_watches[i].owner=0;
     for (unsigned i=0;i<socket->rights_count;i++) {
@@ -1645,7 +1683,7 @@ static void elf_socket_close(unsigned id) {
             elf_clipboard.client=elf_clipboard.source=0;if(++elf_clipboard.token==0)++elf_clipboard.token;
         }
         wayland_guest_sync_toplevel();elf_wayland_clip_sync(NULL);elf_wayland_foreign_sync();
-        if (socket->peer) memset(&elf_sockets[socket->peer-1],0,sizeof(elf_sockets[0]));
+        if (socket->peer) elf_socket_reset(&elf_sockets[socket->peer-1]);
     } else if (socket->peer) elf_sockets[socket->peer-1].peer=0;
     for(unsigned i=0;i<socket->pending_count;i++)elf_socket_close(socket->pending_connections[i]);
     memset(socket,0,sizeof(*socket));
@@ -2816,7 +2854,7 @@ static bool elf_load(const struct executable *source,struct vm *vm) {
             if(pages&7)vm->elf_space->write_blocked[pages>>3]=(uint8_t)((1u<<(pages&7))-1);
         }
         vm->elf_space->size=ARENA;
-        if (!vm->elf_child_process) { for(unsigned i=0;i<ORUX_WL_CONNECTIONS;i++)if(wayland_connections[i].used)orux_wl_release_surfaces(&wayland_connections[i].state); memset(elf_sockets,0,sizeof(elf_sockets)); memset(wayland_connections,0,sizeof(wayland_connections)); }
+        if (!vm->elf_child_process) { for(unsigned i=0;i<ORUX_WL_CONNECTIONS;i++)if(wayland_connections[i].used)orux_wl_release_surfaces(&wayland_connections[i].state); elf_socket_table_reset(); memset(wayland_connections,0,sizeof(wayland_connections)); }
         if (!vm->elf_child_process) memset(elf_watches,0,sizeof(elf_watches));
         vm->elf_space->next_reservation=UINT64_C(1)<<32;
     }
@@ -4969,8 +5007,10 @@ static int elf_unix_socket(struct vm *vm,uint64_t *r) {
             if (type!=1&&type!=2) return -94;
             if (r[DX]&&r[DX]!=(type==1?6:17)) return -93;
             if (fd==ELF_FD_SLOTS||id==ELF_FD_SLOTS) return -24;
+            struct inet_endpoint *endpoint=elf_inet_allocate(type==2);
+            if(!endpoint)return -12;
             elf_sockets[id]=(struct elf_socket){.references=1,.network=true,
-                .flags=2|(r[SI]&0x800),.endpoint={.udp=type==2}};
+                .flags=2|(r[SI]&0x800),.endpoint=endpoint};
             vm->linux_files[fd]=(struct elf_file){.open=true,.socket=id+1,.descriptor_flags=!!(r[SI]&0x80000)};
             print("IPv4 socket ");number(type);print(" fd ");number(fd+3);print("\n");
             return (int)fd+3;
@@ -8676,8 +8716,8 @@ static bool elf_schedule_peers(struct vm *root){
     if(inet_keep_active()&&guest_monotonic_ms(&keep_now)&&keep_now>=keep_deadline){
         keep_deadline=keep_now+250;
         for(unsigned i=0;i<ELF_FD_SLOTS;i++)
-            if(elf_sockets[i].references&&elf_sockets[i].network&&elf_sockets[i].endpoint.keep.enabled)
-                inet_keep_service(&elf_sockets[i].endpoint);
+            if(elf_sockets[i].references&&elf_sockets[i].network&&elf_sockets[i].endpoint->keep.enabled)
+                inet_keep_service(elf_sockets[i].endpoint);
     }
     else if(!inet_keep_active())keep_deadline=0;
 #endif
@@ -12057,12 +12097,12 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     r[AX]==54||r[AX]==55)) {
                     r[AX]=(uint64_t)(int64_t)elf_netlink_call(vm,&elf_sockets[sid-1],r);
                 } else if (sid&&elf_sockets[sid-1].network&&(r[AX]==19||r[AX]==20)) {
-                    r[AX]=(uint64_t)(int64_t)inet_vector(vm,&elf_sockets[sid-1].endpoint,r);
+                    r[AX]=(uint64_t)(int64_t)inet_vector(vm,elf_sockets[sid-1].endpoint,r);
                 } else if (sid&&elf_sockets[sid-1].network&&(r[AX]==299||r[AX]==307)) {
-                    r[AX]=(uint64_t)(int64_t)inet_mmsg_call(vm,&elf_sockets[sid-1].endpoint,r,r[AX]==307);
+                    r[AX]=(uint64_t)(int64_t)inet_mmsg_call(vm,elf_sockets[sid-1].endpoint,r,r[AX]==307);
                 } else if (sid&&elf_sockets[sid-1].network&&(r[AX]<=1||r[AX]==42||
                     (r[AX]>=44&&r[AX]<=47)||r[AX]==49||r[AX]==51||r[AX]==52||r[AX]==54||r[AX]==55)) {
-                    r[AX]=(int64_t)inet_call(vm,&elf_sockets[sid-1].endpoint,r);
+                    r[AX]=(int64_t)inet_call(vm,elf_sockets[sid-1].endpoint,r);
                 } else if ((r[AX]>=253&&r[AX]<=255)||r[AX]==294) {
                     r[AX]=(uint64_t)(int64_t)elf_inotify(vm,r);
                 } else if (r[AX]==46||r[AX]==47) {
@@ -13667,7 +13707,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         if(request==0x541b){ /* FIONREAD: actual queued bytes */
                             uint8_t *out=memory(vm,r[DX],4);
                             if(!out)r[AX]=(uint64_t)(int64_t)-14;
-                            else {unsigned count=sock->network?sock->endpoint.used:
+                            else {unsigned count=sock->network?sock->endpoint->used:
                                 sock->event?(sock->counter?8:0):sock->length-sock->offset;
                                 put_u32(out,count);r[AX]=0;}
                         }else { /* FIONBIO */
@@ -14351,7 +14391,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         unsigned socket=elf_fd_socket(vm,fd);
                         if(socket){
                             struct elf_socket *s=&elf_sockets[socket-1];
-                            if(s->network)events=inet_ready(&s->endpoint);
+                            if(s->network)events=inet_ready(s->endpoint);
                             else if(s->pty)events=elf_pty_ready(s);
                             else if(s->pipe)events=elf_pipe_ready(s);
                             else if(s->netlink)events=s->length>s->offset?1:4;
@@ -14438,12 +14478,12 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                                 struct elf_socket *s=&elf_sockets[socket-1];
                                 if(!s->netlink)edge_socket=s;
                                 if(s->network){
-                                    result=inet_ready(&s->endpoint)&(events|8);
+                                    result=inet_ready(s->endpoint)&(events|8);
                                     /* A fresh TCP/UDP packet must be a new
                                        edge even if recv drained the old
                                        buffer between two epoll scans. */
-                                    s->read_epoch=s->endpoint.read_epoch;
-                                    s->write_epoch=s->endpoint.tx.write_epoch;
+                                    s->read_epoch=s->endpoint->read_epoch;
+                                    s->write_epoch=s->endpoint->tx.write_epoch;
                                 }
                                 else if(s->pty) result=elf_pty_ready(s)&(events|16);
                                 else if(s->pipe) result=elf_pipe_ready(s)&(events|8|16);
@@ -14739,7 +14779,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                    (io_call||(!wait_socket->network&&wait_socket->listening&&accept_call))&&
                    ((int64_t)r[AX]==-11||(!wait_socket->network&&vm->cpu.ip==vm->instruction_start))){
                     bool sending=fd_trace_nr==1||fd_trace_nr==20||fd_trace_nr==44||fd_trace_nr==46;
-                    uint64_t timeout=wait_socket->network?(sending?wait_socket->endpoint.send_timeout_us:wait_socket->endpoint.recv_timeout_us):
+                    uint64_t timeout=wait_socket->network?(sending?wait_socket->endpoint->send_timeout_us:wait_socket->endpoint->recv_timeout_us):
                         (sending?wait_socket->local_send_timeout_us:wait_socket->local_recv_timeout_us);
                     io_retry=true;
                     if(timeout){
@@ -15638,9 +15678,9 @@ static void execute_source(const struct executable *source) {
     switch_alt_down=switch_tab_down=switch_alt_consumed=false;memset(&elf_clipboard,0,sizeof(elf_clipboard));wayland_prepare_keymap();
     next_namespace_id=1;pidns_count=0;
     for(unsigned i=0;i<RENDER_SLOTS;i++){nested_cow_clear(i);elf_share_unmap(i);}
+    elf_socket_table_reset();
     running_elf=source; scheduled_exec_slot=NULL;exec_pending=false; high_remaining=high_capacity; next_guest_tid=1024; memset(render_slots,0,sizeof(render_slots));memset(retired_arena,0,sizeof(retired_arena));
     static_memfd_count=0;
-    memset(elf_sockets,0,sizeof(elf_sockets));
     memset(elf_ptys,0,sizeof(elf_ptys));
     memset(wayland_connections,0,sizeof(wayland_connections));
 #ifdef ORUX_TRACE_ELF
@@ -15802,8 +15842,16 @@ static void execute_source(const struct executable *source) {
 #endif
         if (vm.windows) run_child();
     }
-    /* The root invocation has ended; no previous guest may use these rows. */
+    /* The root invocation has ended; no previous guest may use these rows
+       or network endpoint backing. Keep the local Wayland cleanup order. */
     elf_watch_reset();
+    for(unsigned i=0;i<ELF_FD_SLOTS;i++)if(elf_sockets[i].endpoint)elf_socket_reset(&elf_sockets[i]);
+    if(elf_inet_peak){
+        print("BASICOS_INET_POOL_PEAK ");number(elf_inet_peak);
+        print(" DYNAMIC_KIB ");number(elf_inet_dynamic_peak*(ELF_INET_BYTES/1024));
+        print(" LIVE ");number(elf_inet_live);print("\n");
+    }
+    elf_inet_peak=elf_inet_dynamic_peak=0;
 }
 void execute_args(const struct file *file,const char *args) {
     execute_source(&(struct executable){.file=file,.arguments=args});
