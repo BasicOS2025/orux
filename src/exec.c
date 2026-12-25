@@ -2463,7 +2463,11 @@ static bool executable_address(const struct vm *vm,uint64_t address) {
         if (address>=vm->code[i].start&&address<vm->code[i].end) return true;
     return false;
 }
-static bool fetch_slow(struct vm *vm,unsigned len,uint32_t *out) {
+static
+#ifdef __x86_64__
+__attribute__((noinline))
+#endif
+bool fetch_slow(struct vm *vm,unsigned len,uint32_t *out) {
     if(vm->elf_dynamic&&vm->cpu.ip>=UINT64_C(1)<<32){
         /* Check execute permission on every fetch, even after mprotect or
            munmap. Instructions spanning two adjacent committed chunks are
@@ -2513,24 +2517,31 @@ static bool fetch_slow(struct vm *vm,unsigned len,uint32_t *out) {
  * validated executable span. The fast path repeats the exact low-address,
  * code-range and storage-range checks of fetch_slow; high VA and all
  * cross-range accesses retain the original permission-aware path. */
+#ifdef __x86_64__
+/* Keep expensive high-address and permission fallback paths out of the
+ * hot low-address fetch leaf. The same checks are made on every byte. */
+static __attribute__((noinline)) bool fetch_high(struct vm *vm,unsigned len,uint32_t *out){
+    uint64_t ip=vm->cpu.ip;
+    struct elf_address_space *space=vm->elf_space;
+    unsigned key=((ip>>12)^(ip>>24))&4095,i=elf_high_hint(space,ip,key);
+    if(i<space->backing_count){
+        const struct elf_backing *span=&space->backing[i];
+        /* Live execute permission must hold for every requested byte.
+           Lazy/uncommitted or cross-span instructions use slow path. */
+        if(span->bytes&&(span->protection&4)&&len<=span->end-ip){
+            const uint8_t *p=span->bytes+(size_t)(ip-span->start);
+            space->high_last_hint=(uint16_t)i;
+            *out=len==1?*p:len==2?le16(p):le32(p);vm->cpu.ip=ip+len;return true;
+        }
+    }
+    return fetch_slow(vm,len,out);
+}
+#endif
 static inline bool fetch(struct vm *vm,unsigned len,uint32_t *out){
 #ifdef __x86_64__
     uint64_t ip=vm->cpu.ip;
-    if(vm->elf_dynamic&&ip>=UINT64_C(1)<<32){
-        struct elf_address_space *space=vm->elf_space;
-        unsigned key=((ip>>12)^(ip>>24))&4095,i=elf_high_hint(space,ip,key);
-        if(i<space->backing_count){
-            const struct elf_backing *span=&space->backing[i];
-            /* Live execute permission must hold for every requested byte.
-               Lazy/uncommitted or cross-span instructions use slow path. */
-            if(span->bytes&&(span->protection&4)&&len<=span->end-ip){
-                const uint8_t *p=span->bytes+(size_t)(ip-span->start);
-                space->high_last_hint=(uint16_t)i;
-                *out=len==1?*p:len==2?le16(p):le32(p);vm->cpu.ip=ip+len;return true;
-            }
-        }
-    }
-    if(vm->elf_dynamic&&ip<(UINT64_C(1)<<32)&&ip>=vm->cpu.code_start&&
+    if(vm->elf_dynamic&&ip>=UINT64_C(1)<<32)return fetch_high(vm,len,out);
+    if(vm->elf_dynamic&&ip>=vm->cpu.code_start&&
        ip<vm->cpu.code_end&&len<=vm->cpu.code_end-ip&&ip>=vm->base&&
        ip<vm->elf_map_limit&&len<=vm->elf_map_limit-ip){
         const uint8_t *p=vm->elf_space->storage+(size_t)(ip-vm->base);
