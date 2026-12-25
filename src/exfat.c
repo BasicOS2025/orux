@@ -30,7 +30,21 @@ struct lookup_entry {
 };
 static struct lookup_entry lookup_cache[LOOKUP_SETS][LOOKUP_WAYS];
 static uint8_t lookup_victim[LOOKUP_SETS];static uint32_t lookup_epoch=1;
-static void lookup_invalidate(void){if(!++lookup_epoch){memset(lookup_cache,0,sizeof(lookup_cache));lookup_epoch=1;}}
+/* Whole-path cache complements the component dentry cache, particularly for
+   GUI startup's repeated access/stat probes. Bounded independently of disk
+   size, with the same conservative write/remount epoch. */
+enum { PATH_SETS=128, PATH_WAYS=4, PATH_BYTES=256 };
+struct path_entry {
+    const struct exfat_volume *owner;
+    uint32_t epoch;
+    uint16_t length;
+    bool present;
+    char path[PATH_BYTES];
+    struct exfat_node node;
+};
+static struct path_entry path_cache[PATH_SETS][PATH_WAYS];
+static uint8_t path_victim[PATH_SETS];
+static void lookup_invalidate(void){if(!++lookup_epoch){memset(lookup_cache,0,sizeof(lookup_cache));memset(path_cache,0,sizeof(path_cache));lookup_epoch=1;}}
 static bool volume_write(uint64_t lba,const uint8_t *data){lookup_invalidate();return volume.write(lba,data);}
 void exfat_external(bool external) {
     selected=external?&external_volume:&system_volume;
@@ -323,24 +337,68 @@ static void lookup_store(const struct exfat_node *dir,const uint16_t *name,unsig
     e->contiguous=dir->contiguous;e->count=(uint8_t)n;e->present=node!=NULL;
     memcpy(e->name,name,n*2);if(node)e->node=*node;
 }
-bool exfat_find(const struct exfat_node *dir,const char *name,struct exfat_node *found) {
+/* Distinguish a proven absent entry from an interrupted directory scan. */
+enum lookup_result { LOOKUP_ERROR, LOOKUP_ABSENT, LOOKUP_FOUND };
+static enum lookup_result exfat_find_result(const struct exfat_node *dir,const char *name,struct exfat_node *found) {
     uint16_t wanted[64], candidate[64];
     unsigned length=utf16(name,wanted);
-    if (!length||!dir->directory) return false;
+    if (!length||!dir->directory) return LOOKUP_ABSENT;
     for(unsigned i=0;i<length;i++)wanted[i]=volume.uppercase[wanted[i]];
     struct lookup_entry *cached=lookup_get(dir,wanted,length);
-    if(cached){if(cached->present)*found=cached->node;return cached->present;}
+    if(cached){if(cached->present)*found=cached->node;return cached->present?LOOKUP_FOUND:LOOKUP_ABSENT;}
     uint64_t cursor=0;bool complete=false;
     char other[64];
     while (exfat_entry_internal(dir,&cursor,found,other,&complete)) {
         unsigned n=utf16(other,candidate);if(!n)continue;
         for(unsigned i=0;i<n;i++)candidate[i]=volume.uppercase[candidate[i]];
         lookup_store(dir,candidate,n,found);
-        if(n==length&&!memcmp(wanted,candidate,length*2))return true;
+        if(n==length&&!memcmp(wanted,candidate,length*2))return LOOKUP_FOUND;
     }
-    if(complete)lookup_store(dir,wanted,length,NULL);
-    return false;
+    if(complete){lookup_store(dir,wanted,length,NULL);return LOOKUP_ABSENT;}
+    return LOOKUP_ERROR;
 }
+bool exfat_find(const struct exfat_node *dir,const char *name,struct exfat_node *found) {
+    return exfat_find_result(dir,name,found)==LOOKUP_FOUND;
+}
+static enum lookup_result path_walk(const char *path,struct exfat_node *node) {
+    if(!path||*path++!='/')return LOOKUP_ABSENT;
+    struct exfat_node parent=volume.root;
+    while(*path){
+        char part[64];unsigned length=0;
+        while(*path&&*path!='/'){
+            if(length+1>=sizeof(part)||*path=='\\')return LOOKUP_ABSENT;
+            part[length++]=*path++;
+        }
+        part[length]=0;
+        if(!length||(part[0]=='.'&&(length==1||(length==2&&part[1]=='.')))||!parent.directory)return LOOKUP_ABSENT;
+        enum lookup_result result=exfat_find_result(&parent,part,node);
+        if(result!=LOOKUP_FOUND)return result;
+        parent=*node;
+        if(*path)++path;
+    }
+    *node=parent;return LOOKUP_FOUND;
+}
+bool exfat_find_path(const char *path,struct exfat_node *node) {
+    if(!path||!node)return false;
+    unsigned n=0;uint32_t hash=2166136261u;
+    for(;n<PATH_BYTES&&path[n];++n)hash=(hash^(uint8_t)path[n])*16777619u;
+    if(n==PATH_BYTES)return path_walk(path,node)==LOOKUP_FOUND;
+    hash&=PATH_SETS-1;
+    struct path_entry *set=path_cache[hash],*victim=NULL;
+    for(unsigned i=0;i<PATH_WAYS;i++){
+        struct path_entry *e=&set[i];
+        if(e->epoch==lookup_epoch&&e->owner==&volume){
+            if(e->length==n&&!memcmp(e->path,path,n)){if(e->present)*node=e->node;return e->present;}
+        }else if(!victim)victim=e;
+    }
+    enum lookup_result result=path_walk(path,node);
+    if(result==LOOKUP_ERROR)return false;
+    if(!victim)victim=&set[path_victim[hash]++&(PATH_WAYS-1)];
+    victim->epoch=lookup_epoch;victim->owner=&volume;victim->length=(uint16_t)n;victim->present=result==LOOKUP_FOUND;
+    memcpy(victim->path,path,n);if(victim->present)victim->node=*node;
+    return victim->present;
+}
+
 static void store(uint8_t *p,uint64_t value,unsigned bytes) {
     for (unsigned i=0;i<bytes;++i) p[i]=(uint8_t)(value>>(8*i));
 }

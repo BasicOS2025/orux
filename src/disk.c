@@ -1020,24 +1020,7 @@ bool disk_ensure_machine_id(void) {
     return exfat_store(&etc,"machine-id",text,sizeof(text),false);
 }
 bool disk_system_stat(const char *path,struct exfat_node *node) {
-    if (!mounted||!exfat||!path||*path++!='/') return false;
-    struct exfat_node parent=*exfat_root();
-    if (!*path) { *node=parent; return true; }
-    while (*path) {
-        char part[64];
-        unsigned length=0;
-        while (*path&&*path!='/') {
-            if (length+1>=sizeof(part)||*path=='\\') return false;
-            part[length++]=*path++;
-        }
-        part[length]=0;
-        if (!length||eq(part,".")||eq(part,"..")||!parent.directory||
-            !exfat_find(&parent,part,node)) return false;
-        parent=*node;
-        if (*path) ++path;
-    }
-    *node=parent;
-    return true;
+    return mounted&&exfat&&exfat_find_path(path,node);
 }
 bool disk_system_file(const char *path,struct exfat_node *node) {
     return disk_system_stat(path,node)&&!node->directory;

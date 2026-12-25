@@ -28,6 +28,7 @@ struct exfat_writer {
     uint8_t tail[DISK_SECTOR];
 };
 bool exfat_find(const struct exfat_node *dir,const char *name,struct exfat_node *found);
+bool exfat_find_path(const char *path,struct exfat_node *found);
 bool exfat_append(struct exfat_writer *writer,const void *data,size_t bytes);
 bool exfat_finish(struct exfat_writer *writer,struct exfat_node *node);
 void exfat_abort(const struct exfat_writer *writer);
