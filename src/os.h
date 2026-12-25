@@ -224,10 +224,16 @@ struct inet_endpoint {
     uint16_t read_epoch; /* Incoming packet/FIN readiness generation. */
     uint32_t local_address,received_address;
     uint16_t received_port;
-    bool udp,eof,reset,datagram_ready,receive_errors;
+    bool udp,eof,reset,datagram_ready,receive_errors,connecting,connect_failed;
+    uint8_t connect_attempts;
+    unsigned connect_error;
+    uint64_t connect_due_ms;
 };
 int inet_bind(struct inet_endpoint *,const uint8_t *);
 int inet_connect(struct inet_endpoint *,const uint8_t *);
+int inet_connect_mode(struct inet_endpoint *,const uint8_t *,bool);
+unsigned inet_socket_error(struct inet_endpoint *);
+bool inet_peer_connected(const struct inet_endpoint *);
 int inet_sendto(struct inet_endpoint *,const uint8_t *,const uint8_t *,size_t);
 void inet_received_name(struct inet_endpoint *,uint8_t *);
 int inet_send(struct inet_endpoint *,const uint8_t *,size_t);

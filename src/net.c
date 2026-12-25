@@ -895,16 +895,34 @@ static int inet_autobind(struct inet_endpoint *e){
     e->c.src_port=port;
     return 0;
 }
-int inet_connect(struct inet_endpoint *e,const uint8_t *addr) {
+static bool inet_tx_clock(uint64_t *ms);
+static void inet_poll(struct inet_endpoint *e);
+static void inet_connect_transmit(struct inet_endpoint *e,uint64_t now){
+    memcpy(peer,e->route,6);
+    tcp_send(&e->c,2,NULL,0);
+    ++e->connect_attempts;e->connect_due_ms=now+2000u;
+}
+int inet_connect_mode(struct inet_endpoint *e,const uint8_t *addr,bool nonblock) {
     if(be16(addr)==0&&e->udp){e->c.dest=0;e->c.dst_port=0;return 0;}
     if (be16(addr)!=512) return -97;
-    if (e->c.dest&&!e->udp) return -106;
+    if(!e->udp){
+        if(e->connecting)return -114; /* EALREADY */
+        if(e->connect_failed)return -(int)(e->connect_error?e->connect_error:107);
+        if(e->c.dest)return -106;
+    }
     net_configure();
     if (!net_address(false)) return -100;
     uint32_t dst=be32(addr+4),hop=(dst&netmask)==(guest&netmask)?dst:gateway;
     if (!dst||!hop||!be16(addr+2)||!arp(hop)) return -113;
     int bound=inet_autobind(e);if(bound)return bound;
     struct tcp c={dst,0x4f525800u+(uint32_t)next_id*2048u,0,e->c.src_port,be16(addr+2)};
+    if(!e->udp&&nonblock){
+        uint64_t now;if(!inet_tx_clock(&now))return -5;
+        e->c=c;memcpy(e->route,peer,6);
+        e->connecting=true;e->connect_attempts=0;e->connect_error=0;
+        inet_connect_transmit(e,now);
+        return -115; /* EINPROGRESS; poll and SO_ERROR observe the actual SYN reply. */
+    }
     uint16_t window=0;
     if (!e->udp&&!connect_tcp(&c,&window)) { print("TCP connect failed dest=");number(dst);print(" port=");number(c.dst_port);print("\n");return -111; }
     e->c=c;
@@ -912,6 +930,10 @@ int inet_connect(struct inet_endpoint *e,const uint8_t *addr) {
     memcpy(e->route,peer,6);
     print(e->udp?"UDP connected dest=":"TCP connected dest=");number(dst);print(" port=");number(c.dst_port);print("\n");
     return 0;
+}
+int inet_connect(struct inet_endpoint *e,const uint8_t *addr){return inet_connect_mode(e,addr,false);}
+bool inet_peer_connected(const struct inet_endpoint *e){
+    return e->c.dest&&!e->connecting&&!e->connect_failed;
 }
 void inet_name(struct inet_endpoint *e,uint8_t *out,bool remote) {
     memset(out,0,16);
@@ -956,9 +978,34 @@ static void inet_tx_retry(struct inet_endpoint *e){
     ++e->tx.retries;e->tx.due_ms=now+tcp_tx_rto(e->tx.retries);
     print("TCP retransmit bytes=");number(bytes);print(" retry=");number(e->tx.retries);print("\n");
 }
+static void inet_connect_fail(struct inet_endpoint *e,unsigned error){
+    e->connecting=false;e->connect_failed=true;e->connect_error=error;e->connect_due_ms=0;
+    ++e->read_epoch;++e->tx.write_epoch;
+}
+static void inet_connect_poll(struct inet_endpoint *e){
+    size_t total;unsigned h;
+    const uint8_t *t=tcp_receive_mode(&e->c,&total,&h,false);
+    if(t&&(t[13]&4)&&(t[13]&16)&&be32(t+8)==e->c.seq+1){
+        inet_connect_fail(e,111);return; /* ECONNREFUSED */
+    }
+    if(t&&(t[13]&0x12)==0x12&&be32(t+8)==e->c.seq+1){
+        e->c.ack=be32(t+4)+1;++e->c.seq;
+        e->tx=(struct tcp_tx_state){.base=e->c.seq,.window=be16(t+14),.write_epoch=1};
+        memcpy(peer,e->route,6);tcp_send(&e->c,16,NULL,0);
+        e->connecting=false;e->connect_due_ms=0;
+        print("TCP nonblocking connected dest=");number(e->c.dest);print(" port=");number(e->c.dst_port);print("\n");
+        return;
+    }
+    uint64_t now;
+    if(!inet_tx_clock(&now)){inet_connect_fail(e,5);return;}
+    if(now<e->connect_due_ms)return;
+    if(e->connect_attempts>=3){inet_connect_fail(e,110);return;}
+    inet_connect_transmit(e,now);
+}
 static void inet_poll(struct inet_endpoint *e) {
     struct tcp *c=&e->c;
-    if (!c->src_port||e->reset||(e->eof&&!e->tx.used)||network_disabled()) return;
+    if(!c->src_port||e->reset||e->connect_failed||(e->eof&&!e->tx.used)||network_disabled())return;
+    if(e->connecting){inet_connect_poll(e);return;}
     size_t total;
     if (e->udp) {
         if (e->datagram_ready) return;
@@ -994,8 +1041,15 @@ static void inet_poll(struct inet_endpoint *e) {
     tcp_send(c,16,NULL,0);
     inet_tx_retry(e);
 }
+unsigned inet_socket_error(struct inet_endpoint *e){
+    inet_poll(e);
+    if(e->connect_failed){unsigned error=e->connect_error;e->connect_error=0;return error;}
+    return e->reset?104:0;
+}
 unsigned inet_ready(struct inet_endpoint *e) {
     inet_poll(e);
+    if(e->connecting)return 0;
+    if(e->connect_failed)return 4|8;
     unsigned write=e->reset?8:(e->udp||!e->c.dest||tcp_tx_room(&e->tx)?4:0);
     return (e->used||e->datagram_ready||e->eof?1:0)|write;
 }
@@ -1003,6 +1057,8 @@ int inet_send(struct inet_endpoint *e,const uint8_t *data,size_t n) {
     if (network_disabled()) return -100;
     if (!e->c.dest) return -107;
     if(!e->udp)inet_poll(e);
+    if(e->connecting)return -11;
+    if(e->connect_failed)return -(int)(e->connect_error?e->connect_error:107);
     if (e->reset) return -104;
     memcpy(peer,e->route,6);
     if (e->udp) {
@@ -1039,6 +1095,8 @@ int inet_sendto(struct inet_endpoint *e,const uint8_t *addr,const uint8_t *data,
 int inet_recv(struct inet_endpoint *e,uint8_t *data,size_t n,bool peek) {
     if (!n&&!e->udp) return 0;
     if (!e->used&&!e->datagram_ready) inet_poll(e);
+    if(e->connecting)return -11;
+    if(e->connect_failed)return -(int)(e->connect_error?e->connect_error:107);
     if (!e->used&&!e->datagram_ready) return e->reset?-104:e->eof?0:-11;
     if (n>e->used) n=e->used;
     if(n)memcpy(data,e->buf,n);
@@ -1049,7 +1107,7 @@ int inet_recv(struct inet_endpoint *e,uint8_t *data,size_t n,bool peek) {
     return n;
 }
 void inet_close(struct inet_endpoint *e) {
-    if (e->c.dest&&!e->udp&&!e->reset&&!network_disabled()) {
+    if (e->c.dest&&!e->udp&&!e->reset&&!e->connecting&&!e->connect_failed&&!network_disabled()) {
         memcpy(peer,e->route,6);
         tcp_send(&e->c,17,NULL,0);
     }

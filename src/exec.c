@@ -3616,7 +3616,9 @@ static int inet_call(struct vm *vm,struct inet_endpoint *e,uint64_t *r) {
     if (op==42) {
         if (r[DX]<16) return -22;
         const uint8_t *a=read_memory(vm,r[SI],16);
-        int result=a?inet_connect(e,a):-14;
+        unsigned socket=elf_fd_socket(vm,(unsigned)r[DI]);
+        bool nonblock=socket&&(elf_sockets[socket-1].flags&0x800u);
+        int result=a?inet_connect_mode(e,a,nonblock):-14;
         if(!result&&!e->udp)elf_net_progress(vm,false);
         print("inet connect result ");number((uint32_t)(result<0?-result:result));print("\n");
         return result;
@@ -3631,7 +3633,7 @@ static int inet_call(struct vm *vm,struct inet_endpoint *e,uint64_t *r) {
             uint32_t value=0;
             if (r[SI]==1) {
                 if (r[DX]==3) value=e->udp?2:1; /* SO_TYPE */
-                else if (r[DX]==4) value=e->reset?104:0; /* SO_ERROR */
+                else if (r[DX]==4) value=inet_socket_error(e); /* SO_ERROR */
                 else if (r[DX]==7||r[DX]==8) value=65536;
                 else if (r[DX]==2||r[DX]==6||r[DX]==9||r[DX]==15) value=1;
                 else return -92;
@@ -3642,7 +3644,7 @@ static int inet_call(struct vm *vm,struct inet_endpoint *e,uint64_t *r) {
             } else return -92;
             put_u32(buf,value);
         } else {
-            if (op==52&&!e->c.dest) return -107;
+            if (op==52&&!inet_peer_connected(e)) return -107;
             inet_name(e,buf,op==52);
         }
         uint8_t *out=memory(vm,opt?r[10]:r[SI],n);
