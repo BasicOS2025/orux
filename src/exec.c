@@ -916,7 +916,7 @@ static bool elf_wall_stamp(struct elf_stamp *out){
     #endif
     return true;
 }
-struct elf_tmp_file { char path[ELF_TMP_PATH]; struct elf_stamp atime,mtime,ctime; uint8_t local[ELF_TMP_CAPACITY],*data; size_t length,capacity; unsigned refs; uint32_t inode; uint16_t mode; bool used,symlink,mapped,guest_owned,global_data; };
+struct elf_tmp_file { char path[ELF_TMP_PATH]; struct elf_stamp atime,mtime,ctime; uint8_t local[ELF_TMP_CAPACITY],*data; size_t length,capacity; unsigned refs,links; uint32_t inode; uint16_t mode; bool used,symlink,mapped,guest_owned,global_data; };
 /* Named tmpfs data belongs to the boot, not one ELF invocation. Small
    files live in their own static slot; larger files reserve pages at the
    unused bottom of the high physical arena. Process allocations continue
@@ -1041,6 +1041,20 @@ static bool elf_ozone_frame(const struct vm *vm,const struct elf_tmp_file *file)
     return false;
 }
 static struct elf_tmp_file elf_tmp_files[ELF_TMP_FILES];
+/* Names are separate from the real RAM inode. Keep one canonical name per
+   inode plus a bounded alias table; removing that name promotes another. */
+enum { ELF_TMP_ALIASES=1024 };
+static struct { unsigned slot; char path[ELF_TMP_PATH]; } elf_tmp_aliases[ELF_TMP_ALIASES];
+static unsigned elf_tmp_alias_count;
+static int elf_tmp_alias_find(const char *path){
+    if(!path||!elf_tmp_alias_count)return -1;
+    for(unsigned i=0;i<ELF_TMP_ALIASES;i++)if(elf_tmp_aliases[i].slot&&eq(elf_tmp_aliases[i].path,path))return (int)i;
+    return -1;
+}
+static void elf_tmp_alias_clear(unsigned i){
+    if(elf_tmp_aliases[i].slot){elf_tmp_aliases[i].slot=0;elf_tmp_aliases[i].path[0]=0;--elf_tmp_alias_count;}
+}
+
 static uint32_t tmp_inode_serial;
 static uint8_t *memory_access(struct vm *,uint64_t,size_t,bool,size_t *);
 static bool scratch_cow_prepare(struct vm *,size_t,size_t);
@@ -1188,6 +1202,8 @@ static int elf_tmp_find(const char *path,bool create) {
             if (n==length&&!memcmp(file->path,path,length)) return (int)i+1;
         } else if (!file->mapped&&free_slot==ELF_TMP_FILES) free_slot=i;
     }
+    int alias=elf_tmp_alias_find(path);
+    if(alias>=0)return (int)elf_tmp_aliases[alias].slot;
     if (!create) return 0;
     if (free_slot==ELF_TMP_FILES) {
         static bool reported;
@@ -1203,6 +1219,7 @@ static int elf_tmp_find(const char *path,bool create) {
     file->inode=0xf0000000u|++tmp_inode_serial;
     file->guest_owned=starts(path,"/tmp/");
     file->mode=0644;
+    file->links=1;
     file->used=true;
     elf_tmp_changed(file,7);
     return (int)free_slot+1;
@@ -1359,12 +1376,16 @@ static const struct elf_tmp_file *tmp_fd_stat(const struct elf_file *f,struct ex
 }
 
 static void elf_tmp_discard(struct elf_tmp_file *file){
+    if(elf_tmp_alias_count){
+        unsigned slot=(unsigned)(file-elf_tmp_files)+1;
+        for(unsigned i=0;i<ELF_TMP_ALIASES;i++)if(elf_tmp_aliases[i].slot==slot)elf_tmp_alias_clear(i);
+    }
     if(file->global_data)tmp_global_release(file->data,file->capacity);
     memset(file,0,sizeof(*file));
 }
 static void elf_tmp_maybe_discard(struct elf_tmp_file *file){
     /* Unlinked files remain alive while a descriptor or mapping owns them. */
-    if(!file->refs&&!file->mapped&&!file->path[0])elf_tmp_discard(file);
+    if(!file->refs&&!file->mapped&&!file->links)elf_tmp_discard(file);
 }
 static void elf_tmp_release(unsigned slot) {
     struct elf_tmp_file *file=&elf_tmp_files[slot-1];
@@ -1396,30 +1417,68 @@ static int elf_tmp_parent(const char *path){
     if(!disk_system_stat(parent,&node))return -2;
     return node.directory?0:-20;
 }
+static bool elf_tmp_remove_name(unsigned slot,const char *path){
+    struct elf_tmp_file *file=&elf_tmp_files[slot-1];
+    if(eq(file->path,path)){
+        file->path[0]=0;
+        for(unsigned i=0;i<ELF_TMP_ALIASES;i++)if(elf_tmp_aliases[i].slot==slot){
+            strcopy(file->path,elf_tmp_aliases[i].path,ELF_TMP_PATH);
+            elf_tmp_alias_clear(i);break;
+        }
+    }else{
+        int alias=elf_tmp_alias_find(path);
+        if(alias<0||elf_tmp_aliases[alias].slot!=slot)return false;
+        elf_tmp_alias_clear((unsigned)alias);
+    }
+    if(file->links)--file->links;
+    elf_tmp_changed(file,4);elf_tmp_maybe_discard(file);
+    return true;
+}
+static int elf_tmp_link(struct vm *vm,const char *path,const char *dest,bool follow){
+    if(!path||!dest)return -14;
+    if(strlen(path)>=ELF_TMP_PATH||strlen(dest)>=ELF_TMP_PATH)return -36;
+    if(!starts(path,"/tmp/")||!starts(dest,"/tmp/"))return -18;
+    if(guest_uid(vm)==65534u)return -1;
+    int slot=elf_tmp_find(path,false);
+    struct exfat_node existing;
+    if(!slot){
+        if(!disk_system_stat(path,&existing))return -2;
+        return existing.directory?-1:-95; /* exFAT has no genuine hard links */
+    }
+    struct elf_tmp_file *file=&elf_tmp_files[slot-1];
+    if(!file->guest_owned)return -30;
+    if(follow&&file->symlink)return -95; /* do not fabricate followed symlink identity */
+    int parent=elf_tmp_parent(dest);if(parent)return parent;
+    if(elf_tmp_find(dest,false)||disk_system_stat(dest,&existing))return -17;
+    unsigned alias=0;while(alias<ELF_TMP_ALIASES&&elf_tmp_aliases[alias].slot)alias++;
+    if(alias==ELF_TMP_ALIASES)return -28;
+    elf_tmp_aliases[alias].slot=(unsigned)slot;
+    strcopy(elf_tmp_aliases[alias].path,dest,ELF_TMP_PATH);
+    ++elf_tmp_alias_count;++file->links;elf_tmp_changed(file,4);
+    return 0;
+}
 static int elf_tmp_move(const char *path,const char *dest) {
     if (!path) return -14;
     if (strlen(path)<6||memcmp(path,"/tmp/",5)) return -30;
     int slot=elf_tmp_find(path,false);
-    if (!slot) return -2;
-    if (dest) {
-        if (strlen(dest)>=ELF_TMP_PATH) return -36;
-        if (strlen(dest)<6||memcmp(dest,"/tmp/",5)) return -18;
-        int parent=elf_tmp_parent(dest);if(parent)return parent;
-        struct exfat_node existing;
-        if(disk_system_stat(dest,&existing)&&existing.directory)return -21;
-        int old=elf_tmp_find(dest,false);
-        if (old==slot) return 0;
-        if (old) {
-            elf_tmp_files[old-1].path[0]=0;
-            elf_tmp_maybe_discard(&elf_tmp_files[old-1]);
-        }
-        strcopy(elf_tmp_files[slot-1].path,dest,ELF_TMP_PATH);
-        elf_tmp_changed(&elf_tmp_files[slot-1],4);
-    } else {
-        elf_tmp_changed(&elf_tmp_files[slot-1],4);
-        elf_tmp_files[slot-1].path[0]=0;
-        elf_tmp_maybe_discard(&elf_tmp_files[slot-1]);
+    if(!slot)return -2;
+    if(!dest)return elf_tmp_remove_name((unsigned)slot,path)?0:-2;
+    if(strlen(dest)>=ELF_TMP_PATH)return -36;
+    if(strlen(dest)<6||memcmp(dest,"/tmp/",5))return -18;
+    int parent=elf_tmp_parent(dest);if(parent)return parent;
+    struct exfat_node existing;
+    if(disk_system_stat(dest,&existing)&&existing.directory)return -21;
+    int old=elf_tmp_find(dest,false);
+    if(old==slot)return 0; /* two names of the same inode: rename is a no-op */
+    if(old&&!elf_tmp_remove_name((unsigned)old,dest))return -2;
+    struct elf_tmp_file *file=&elf_tmp_files[slot-1];
+    if(eq(file->path,path))strcopy(file->path,dest,ELF_TMP_PATH);
+    else{
+        int alias=elf_tmp_alias_find(path);
+        if(alias<0||elf_tmp_aliases[alias].slot!=(unsigned)slot)return -2;
+        strcopy(elf_tmp_aliases[alias].path,dest,ELF_TMP_PATH);
     }
+    elf_tmp_changed(file,4);
     return 0;
 }
 
@@ -9125,12 +9184,12 @@ static bool elf_resolve_at_path(const struct vm *vm,uint64_t dirfd,const char *p
 /* /tmp directories physically exist in the exFAT namespace, but their
    regular guest-owned files are boot-local RAM identities. Enumerate both,
    one directory level at a time, with non-overlapping seekable cookies. */
-static const char *elf_tmp_child_name(const struct elf_tmp_file *file,const char *dir){
-    if(!file->used||!file->guest_owned||!file->path[0])return NULL;
+static const char *elf_tmp_child_name(const char *path,const char *dir){
+    if(!path||!*path)return NULL;
     size_t n=strlen(dir);while(n>1&&dir[n-1]=='/')--n;
-    size_t pathlen=strlen(file->path);
-    if(pathlen<=n+1||memcmp(file->path,dir,n)||file->path[n]!='/')return NULL;
-    const char *name=file->path+n+1;
+    size_t pathlen=strlen(path);
+    if(pathlen<=n+1||memcmp(path,dir,n)||path[n]!='/')return NULL;
+    const char *name=path+n+1;
     for(const char *p=name;*p;p++)if(*p=='/')return NULL;
     return name;
 }
@@ -9170,13 +9229,18 @@ static __attribute__((unused)) int64_t elf_tmp_dirents(struct vm *vm,unsigned fd
             }
         }else{
             uint64_t slot=cursor-virt;
-            if(slot>=ELF_TMP_FILES)break;
-            const struct elf_tmp_file *file=&elf_tmp_files[slot];
+            if(slot>=ELF_TMP_FILES+ELF_TMP_ALIASES)break;
+            const struct elf_tmp_file *file=NULL;const char *path=NULL;
+            if(slot<ELF_TMP_FILES){file=&elf_tmp_files[slot];path=file->path;}
+            else{
+                unsigned alias=(unsigned)(slot-ELF_TMP_FILES),target=elf_tmp_aliases[alias].slot;
+                if(target&&target<=ELF_TMP_FILES){file=&elf_tmp_files[target-1];path=elf_tmp_aliases[alias].path;}
+            }
             next=cursor+1;
-            name=elf_tmp_child_name(file,dir);
+            name=file&&file->used&&file->guest_owned?elf_tmp_child_name(path,dir):NULL;
             if(!name){f->offset=next;continue;}
             struct exfat_node physical;
-            if(disk_system_stat(file->path,&physical)&&physical.directory){f->offset=next;continue;}
+            if(disk_system_stat(path,&physical)&&physical.directory){f->offset=next;continue;}
             type=file->symlink?10:8;ino=file->inode;
         }
         size_t len=strlen(name)+1,record=(19+len+7)&~7u;
@@ -12768,7 +12832,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         put_pointer(out,1,8);
                         put_pointer(out+8,node->cluster,8);
                         put_pointer(out+16,virtual_dir?proc_dir_links(vm,virtual_dir):node->directory?2:
-                                    tmp_identity&&!tmp_identity->path[0]?0:1,8);
+                                    tmp_identity?tmp_identity->links:1,8);
                         put_u32(out+24,virtual_mode?virtual_mode:symlink?0120777:node->directory?
                                 0040755:0100644);
                         if (!path_based&&r[DI]>=3&&r[DI]<ELF_FD_LIMIT) {
@@ -12789,6 +12853,24 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         }
                         r[AX]=0;
                     }
+                } else if(r[AX]==86||r[AX]==265){
+                    bool at=r[AX]==265;
+                    const char *path=win_string(vm,r[at?SI:DI],4096);
+                    const char *dest=win_string(vm,r[at?10:SI],4096);
+                    char source_path[GUEST_PATH_MAX],dest_path[GUEST_PATH_MAX];
+                    if(!path||!dest)r[AX]=(uint64_t)(int64_t)-14;
+                    else if(at&&(r[8]&~UINT64_C(0x400)))r[AX]=(uint64_t)(int64_t)-22;
+                    else if(!*path||!*dest)r[AX]=(uint64_t)(int64_t)-2;
+                    else if(!elf_resolve_at_path(vm,at?r[DI]:UINT64_MAX-99,path,source_path)||
+                            !elf_resolve_at_path(vm,at?r[DX]:UINT64_MAX-99,dest,dest_path))r[AX]=(uint64_t)(int64_t)-2;
+                    else r[AX]=(uint64_t)(int64_t)elf_tmp_link(vm,source_path,dest_path,at&&(r[8]&0x400));
+                } else if(r[AX]==264){
+                    const char *path=win_string(vm,r[SI],4096),*dest=win_string(vm,r[10],4096);
+                    char source_path[GUEST_PATH_MAX],dest_path[GUEST_PATH_MAX];
+                    if(!path||!dest)r[AX]=(uint64_t)(int64_t)-14;
+                    else if(!*path||!*dest)r[AX]=(uint64_t)(int64_t)-2;
+                    else if(!elf_resolve_at_path(vm,r[DI],path,source_path)||!elf_resolve_at_path(vm,r[DX],dest,dest_path))r[AX]=(uint64_t)(int64_t)-2;
+                    else r[AX]=(uint64_t)(int64_t)elf_tmp_move(source_path,dest_path);
                 } else if (r[AX]==82||r[AX]==87||r[AX]==263) {
                     bool at=r[AX]==263;
                     const char *path=win_string(vm,at?r[SI]:r[DI],4096);
@@ -12869,7 +12951,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             put_u32(out,0x7ff);
                             put_u32(out+4,4096);
                             put_u32(out+16,virtual_dir?proc_dir_links(vm,virtual_dir):node.directory?2:
-                                      tmp_identity&&!tmp_identity->path[0]?0:1);
+                                      tmp_identity?tmp_identity->links:1);
                             const char *mode_path=*path?absolute:
                                 r[DI]>=3&&r[DI]<ELF_FD_LIMIT?vm->linux_files[r[DI]-3].path:NULL;
                             if(mode_path&&eq(mode_path,"/proc/self/exe"))mode_path=vm->elf_path;
@@ -12890,6 +12972,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             put_pointer(out+48,(node.length+511)/512,8);
                             const struct elf_tmp_file *timed=tmp_identity?tmp_identity:temp?&elf_tmp_files[temp-1]:NULL;
                             if(timed){
+                                put_u32(out+16,timed->links);
                                 put_pointer(out+64,(uint64_t)timed->atime.sec,8);put_u32(out+72,timed->atime.nsec);
                                 put_pointer(out+96,(uint64_t)timed->ctime.sec,8);put_u32(out+104,timed->ctime.nsec);
                                 put_pointer(out+112,(uint64_t)timed->mtime.sec,8);put_u32(out+120,timed->mtime.nsec);
