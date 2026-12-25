@@ -3,9 +3,14 @@
 `nativeelfprobe` is a deliberately limited diagnostic in the real x86-64
 BasicOS recovery shell. It runs only the exact three previously verified
 Debian binaries listed in [native-dynamic.md](native-dynamic.md), as
-boot modules named `native-echo`, `native-ld-linux`, `native-libc`.
-All sizes and SHA-256 fingerprints are checked before allocation or
-execution. They are not included in the default ISO.
+optional boot modules named `native-echo`, `native-ld-linux`, `native-libc`.
+All sizes and SHA-256 fingerprints are checked before native execution.
+They are not included in the default ISO. With no explicit native test
+modules, the diagnostic instead reads the exact installed Debian files
+from the system volume: /usr/bin/echo, /lib64/ld-linux-x86-64.so.2,
+and /lib/x86_64-linux-gnu/libc.so.6 (with usr-merged alternatives).
+A partial or invalid explicit boot set fails without falling back to disk.
+Disk copies are bounded, hashed and released even when verification fails.
 
 The actual Debian coreutils echo PIE and dynamic loader run at private
 high virtual addresses, preserving the original supervisor identity
@@ -55,8 +60,8 @@ Each ELF probe must print the real echo output
 deny supervisor access, RX write, NX execution and I/O, and native ABI
 and RAMZIP tests must pass.
 
-With one missing or modified fixture, the diagnostic must report
-`NATIVE_ELF_PROBE_FAIL` before allocation, and the fixed native probe
+With one missing or modified explicit boot fixture, the diagnostic must report
+`NATIVE_ELF_PROBE_FAIL` before reserving native ELF pages, and the fixed native probe
 and RAMZIP must still work. In an i386 recovery ISO the command reports
 that x86-64 is required, and RAMZIP continues to work.
 
@@ -71,3 +76,25 @@ Run the original probe and real ELF diagnostic again afterwards. A
 QEMU `-cpu max,-apic` guest must fail closed for the watchdog and ELF
 diagnostic, return its temporary memory, and still pass the original
 non-interrupting native probe and RAMZIP test.
+
+## Installed package path
+
+In a separate disposable exFAT guest disk with the exact signed libc6
+runtime files already installed, use the signed Debian coreutils 9.7-3
+package (catalog SHA256
+1299ab6f9389a288eb2f5f3dd222c26cc777b9a2d5ecb6ee4cbd340cebcdada2).
+Do not supply the three explicit native boot fixtures. Verify
+`nativeelfprobe` fails before coreutils installation. Install the known
+package using `sudo dpkg -i coreutils.deb` and require the real package
+installer to save it to disk. Run `nativeelfprobe` again, then reboot
+the same isolated disk and repeat without reinstalling. Expect
+`NATIVE_FIXTURE_VERIFIED_INSTALLED_DEBIAN_FILES`,
+`BASICOS_NATIVE_DYNAMIC_OK`, `NATIVE_FIXTURE_DISK_BYTES_RELEASED`
+and `NATIVE_REAL_KERNEL_DYNAMIC_ELF_OK` both times.
+
+On a separate copied disk, tamper with the same-sized installed echo
+file. Expect failure before reserving the native ELF arena, release of
+the disk staging bytes, and working watchdog/RAMZIP afterwards. A bad
+explicit boot module must also fail even if the valid installed files
+exist on that disposable disk. This test proves a known installed
+dynamic ELF executes natively; it does not enable arbitrary packages.

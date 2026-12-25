@@ -2,6 +2,7 @@
 /* Fixed signed Debian echo pipeline, opt-in diagnostic in the real kernel. */
 #include "os.h"
 #include "native_user_internal.h"
+#include "guest_disk.h"
 #ifdef __x86_64__
 #include <cpuid.h>
 #define P 4096u
@@ -114,23 +115,70 @@ static bool install_page_root(void){
     for(unsigned a=0;a<2;a++)pdpt[256+a]=(uintptr_t)pd[a]|7;
     return true;
 }
-static bool load_modules(void){
-    const char* names[]={"native-echo","native-ld-linux","native-libc"};
-    const char* digests[]={
-        "416903b966ea8a2fc3b11e09b03a30e09aaf3b2e8f5a581b4c1b80899edf545f",
-        "8642358c60bdf4579911381070c69cc7b1a447809b73d483ce799c4421609d21",
-        "cc7377e8816cefadbb4ee083f5387f67a4a883d90bc273160842a6ac075af662"};
+static const char* const module_names[]={"native-echo","native-ld-linux","native-libc"};
+static const char* const module_hashes[]={
+    "416903b966ea8a2fc3b11e09b03a30e09aaf3b2e8f5a581b4c1b80899edf545f",
+    "8642358c60bdf4579911381070c69cc7b1a447809b73d483ce799c4421609d21",
+    "cc7377e8816cefadbb4ee083f5387f67a4a883d90bc273160842a6ac075af662"};
+static const size_t module_sizes[]={43432,225672,1995216};
+static uint8_t *module_memory;
+static size_t module_memory_bytes;
+static bool module_valid(unsigned n,const uint8_t *data,size_t size){
+    if(!data||size!=module_sizes[n])return false;
+    char hash[65];package_digest_hex(data,size,hash);
+    return eq(hash,module_hashes[n]);
+}
+static void release_modules(void){
+    if(module_memory){
+        zero(module_memory,module_memory_bytes);
+        native_fixture_release(module_memory,module_memory_bytes);
+        module_memory=NULL;module_memory_bytes=0;
+        print("NATIVE_FIXTURE_DISK_BYTES_RELEASED\n");
+    }
+    zero(modules,sizeof modules);
+}
+/* Boot fixtures retain priority. If a partial or invalid explicit module
+   set is present, fail rather than silently falling back to disk. */
+static int load_boot_modules(void){
+    unsigned found=0;
     for(unsigned n=0;n<3;n++){
         const struct file *f=NULL;
-        for(unsigned i=0;boot_file_at(i);i++)if(eq(boot_file_at(i)->name,names[n])){
-            if(f)return false;
+        for(unsigned i=0;boot_file_at(i);i++)if(eq(boot_file_at(i)->name,module_names[n])){
+            if(f)return -1;
             f=boot_file_at(i);
         }
-        if(!f||!f->data||!f->size||f->size>8*1024*1024)return false;
-        char hash[65];package_digest_hex(f->data,f->size,hash);
-        if(!eq(hash,digests[n]))return false;
+        if(!f)continue;
+        ++found;
+        if(!module_valid(n,f->data,f->size))return -1;
         modules[n]=(struct fixture_file){f->data,f->size};
     }
+    if(!found)return 0;
+    return found==3?1:-1;
+}
+static bool load_disk_modules(void){
+    static const char* const paths[]={"/usr/bin/echo","/lib64/ld-linux-x86-64.so.2","/lib/x86_64-linux-gnu/libc.so.6"};
+    static const char* const alternate[]={NULL,"/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2","/usr/lib/x86_64-linux-gnu/libc.so.6"};
+    struct exfat_node nodes[3];
+    size_t total=0;
+    for(unsigned i=0;i<3;i++){
+        if(!disk_system_file(paths[i],&nodes[i])&&
+           (!alternate[i]||!disk_system_file(alternate[i],&nodes[i])))return false;
+        if(nodes[i].length!=module_sizes[i])return false;
+        total+=module_sizes[i];
+    }
+    module_memory_bytes=(total+4095)&~(size_t)4095;
+    module_memory=native_fixture_allocate(module_memory_bytes);
+    if(!module_memory){module_memory_bytes=0;return false;}
+    size_t at=0;
+    for(unsigned i=0;i<3;i++){
+        uint8_t *data=module_memory+at;
+        if(!exfat_read(&nodes[i],0,data,module_sizes[i])||!module_valid(i,data,module_sizes[i])){
+            release_modules();return false;
+        }
+        modules[i]=(struct fixture_file){data,module_sizes[i]};
+        at+=module_sizes[i];
+    }
+    print("NATIVE_FIXTURE_VERIFIED_INSTALLED_DEBIAN_FILES\n");
     return true;
 }
 static uint64_t load_elf(const uint8_t *e,size_t n,uint64_t bias,uint64_t limit,bool main){
@@ -323,11 +371,13 @@ static void reset_context(void){
     const char name[]="echo";zero(process_name,sizeof process_name);for(unsigned i=0;i<sizeof name;i++)process_name[i]=(uint8_t)name[i];
 }
 bool native_elf_probe(void){
-    if(pool||!load_modules()){
-        print("Native ELF probe requires the three exact verified boot fixtures.\n");return false;
+    if(pool||module_memory)return false;
+    int boot=load_boot_modules();
+    if(boot<0||(boot==0&&!load_disk_modules())){
+        release_modules();print("Native ELF probe requires the three exact verified Debian files.\n");return false;
     }
     pool=native_fixture_allocate(POOL_BYTES);
-    if(!pool){print("Native ELF probe: temporary memory unavailable.\n");return false;}
+    if(!pool){release_modules();print("Native ELF probe: temporary memory unavailable.\n");return false;}
     print("NATIVE_FIXTURE_TEMP_ALLOC_KIB ");number(POOL_BYTES/1024);print("\n");
     reset_context();
     bool ok=false;
@@ -345,6 +395,7 @@ bool native_elf_probe(void){
     zero(pool,(size_t)pages*P);native_fixture_release(pool,POOL_BYTES);pool=NULL;
     zero(root,sizeof root);zero(pdpt,sizeof pdpt);zero(pd,sizeof pd);zero(tables,sizeof tables);
     print("NATIVE_FIXTURE_TEMP_RELEASE_KIB ");number(POOL_BYTES/1024);print("\n");
+    release_modules();
     if(ok)print("NATIVE_REAL_KERNEL_DYNAMIC_ELF_OK\n");
     return ok;
 }
