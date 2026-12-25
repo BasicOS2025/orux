@@ -1162,6 +1162,14 @@ static void tmp_global_release(uint8_t *base,size_t bytes){
 }
 /* Boot-only disk cache shares the same bounded, reclaimable physical pool.
    A failed reservation retains the always-available small cache. */
+/* PNG snapshot scratch shares the reclaimable physical pool, not static
+   idle kernel BSS. The decoder releases it on every success/error path. */
+void *png_workspace_allocate(size_t bytes){
+    return bytes&&!(bytes&4095u)?tmp_global_allocate(bytes):NULL;
+}
+void png_workspace_release(void *data,size_t bytes){
+    if(data&&bytes&&!(bytes&4095u))tmp_global_release(data,bytes);
+}
 void *disk_cache_memory_allocate(size_t bytes){
     return bytes&&!(bytes&4095u)?tmp_global_allocate(bytes):NULL;
 }

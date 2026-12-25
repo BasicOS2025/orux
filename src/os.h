@@ -211,6 +211,8 @@ uint32_t available_mib(void);
 uint32_t resident_kib(void);
 bool rtc_epoch(uint64_t *epoch);
 bool png_present(const uint8_t *,size_t);
+void *png_workspace_allocate(size_t);
+void png_workspace_release(void *,size_t);
 void ui_guest_frame(const uint8_t *,unsigned,unsigned,unsigned,unsigned);
 bool ui_guest_wayland_frame(const uint8_t *,unsigned,unsigned,unsigned,bool,unsigned,unsigned,bool,bool,bool,const char *,const struct orux_vp_geometry *);
 bool ui_guest_wayland_selected(unsigned *,unsigned *);

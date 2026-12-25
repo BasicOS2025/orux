@@ -202,6 +202,7 @@ verify-native: build/res/wayland-keymap-data.h
 	build/check/disk-read-span-test
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/disk-raw-cache.c -o build/check/disk-raw-cache-test
 	build/check/disk-raw-cache-test
+	$(PYTHON) tests/png-workspace.py
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/tcp-tx.c -o build/check/tcp-tx-test
 	build/check/tcp-tx-test
 	$(CC) -O2 -std=c11 -Wall -Wextra -Werror tests/e1000-ring-host.c -o build/check/e1000-ring-host-test
