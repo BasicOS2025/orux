@@ -11958,6 +11958,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     } else if (path&&(!(flags&0x10000u)||elf_tmp_find(path,false))&&((strlen(path)>=5&&!memcmp(path,"/tmp/",5))||
                                eq(path,"/etc/passwd")||eq(path,"/etc/group")||eq(path,"/etc/resolv.conf")||
                                eq(path,"/etc/hosts")||eq(path,"/etc/nsswitch.conf")||eq(path,"/etc/host.conf")||
+                               eq(path,"/proc/mounts")||eq(path,"/proc/self/mounts")||
                                (strlen(path)==sizeof(watch_limit_path)-1&&!memcmp(path,watch_limit_path,sizeof(watch_limit_path))))) {
                         int temp=elf_tmp_find(path,false);
                         bool existed=temp!=0;int parent_error=0;
@@ -14800,6 +14801,18 @@ static void execute_source(const struct executable *source) {
     linux_config_file("/etc/hosts","127.0.0.1 localhost\n","","");
     linux_config_file("/etc/nsswitch.conf","hosts: files dns\npasswd: files\ngroup: files\n","","");
     linux_config_file("/etc/host.conf","multi on\n","","");
+    /* This is the actual mounted guest exFAT root, never the host mount
+       table. Do not invent block-device names, additional mount points,
+       memory filesystems or permission flags not implemented by BasicOS. */
+    struct exfat_node guest_root;
+    if(disk_system_stat("/",&guest_root)&&guest_root.directory){
+        static const char *mount_paths[]={"/proc/mounts","/proc/self/mounts"};
+        for(unsigned i=0;i<sizeof(mount_paths)/sizeof(*mount_paths);i++){
+            linux_config_file(mount_paths[i],"basicos / exfat rw 0 0\n","","");
+            int slot=elf_tmp_find(mount_paths[i],false);
+            if(slot)elf_tmp_files[slot-1].mode=0444;
+        }
+    }
     int watch_slot=elf_tmp_find(watch_limit_path,true);
     if (watch_slot) {
         struct elf_tmp_file *limit=&elf_tmp_files[watch_slot-1];
