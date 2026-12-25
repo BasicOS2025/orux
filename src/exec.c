@@ -1035,6 +1035,14 @@ static void tmp_global_release(uint8_t *base,size_t bytes){
         tmp_global_free[tmp_global_free_count++].size=bytes;
     }
 }
+/* Boot-only disk cache shares the same bounded, reclaimable physical pool.
+   A failed reservation retains the always-available small cache. */
+void *disk_cache_memory_allocate(size_t bytes){
+    return bytes&&!(bytes&4095u)?tmp_global_allocate(bytes):NULL;
+}
+void disk_cache_memory_release(void *data,size_t bytes){
+    if(data&&bytes&&!(bytes&4095u))tmp_global_release(data,bytes);
+}
 /* The digest-pinned native fixture reserves and returns its temporary
    physical pages using the same bounded allocator. */
 void *native_fixture_allocate(size_t bytes){

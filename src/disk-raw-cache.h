@@ -52,6 +52,25 @@ static inline void disk_raw_store(struct disk_raw_page (*cache)[DISK_RAW_WAYS],u
         data+=(size_t)n*DISK_SECTOR;lba+=n;count-=n;
     }
 }
+/* Rehash only valid pages into an empty cache. Keep the newest four
+ * pages in each destination set, including across clock wraparound. */
+static inline void disk_raw_rehash(struct disk_raw_page (*dest)[DISK_RAW_WAYS],unsigned dest_sets,
+                                  struct disk_raw_page (*src)[DISK_RAW_WAYS],unsigned src_sets,
+                                  uint32_t clock){
+    for(unsigned set=0;set<src_sets;set++)for(unsigned way=0;way<DISK_RAW_WAYS;way++){
+        const struct disk_raw_page *p=&src[set][way];
+        if(!p->valid)continue;
+        struct disk_raw_page *target=dest[disk_raw_set(p->page,dest_sets)];
+        unsigned victim=0;uint32_t oldest=0;
+        for(unsigned i=0;i<DISK_RAW_WAYS;i++){
+            if(!target[i].valid){victim=i;break;}
+            uint32_t age=clock-target[i].age;
+            if(age>=oldest){oldest=age;victim=i;}
+        }
+        if(target[victim].valid&&clock-p->age>=clock-target[victim].age)continue;
+        memcpy(&target[victim],p,sizeof(*p));
+    }
+}
 static inline void disk_raw_invalidate(struct disk_raw_page (*cache)[DISK_RAW_WAYS],unsigned sets,uint64_t lba){
     struct disk_raw_page *p=disk_raw_find(cache,sets,lba/DISK_RAW_PAGE_SECTORS);
     if(p)p->valid&=(uint8_t)~(1u<<(lba%DISK_RAW_PAGE_SECTORS));

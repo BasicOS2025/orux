@@ -15,11 +15,7 @@ static uint8_t selected_first[SECTOR],selected_last[SECTOR];
 
 /* Always-on compressed sector cache.  LZSS-packed sectors use the small
  * compressed tier; incompressible reads use the separately bounded raw tier. */
-#ifdef __x86_64__
-enum { RAW_CACHE_SETS=4096 }; /* 64 MiB data, 4 KiB folio metadata */
-#else
-enum { RAW_CACHE_SETS=256 };
-#endif
+enum { RAW_CACHE_BASE_SETS=256, RAW_CACHE_BOOT_SETS=2048 };
 enum { COMPRESSED_CACHE_SLOTS=512, COMPRESSED_CACHE_BYTES=SECTOR_CODEC_BYTES,
        CACHE_WAYS=4 };
 struct compressed_sector {
@@ -34,27 +30,53 @@ static struct sector_codec compressed_codec;
 static struct {uint32_t raw_hits,packed_hits,backend_reads,packed_stores,raw_stores;} boot_disk_metrics;
 static uint32_t compressed_clock;
 static uint32_t bulk_reads,bulk_sectors,ide_commands;
-/* A bounded raw tier (64 MiB on x86_64, 4 MiB on i386) handles directory sectors and
-   shared libraries. Keep the existing compressed low-RAM tier for data
-   that actually compresses; neither tier may survive disk writes/switches. */
-static struct disk_raw_page raw_cache[RAW_CACHE_SETS][DISK_RAW_WAYS];
+/* Keep 4 MiB of raw data available at all times. A high-memory LXQt boot
+   can borrow a larger cache temporarily; release it once both the real
+   desktop and panel present. Writes invalidate whichever tier is active. */
+static struct disk_raw_page raw_cache_base[RAW_CACHE_BASE_SETS][DISK_RAW_WAYS];
+static struct disk_raw_page (*raw_cache)[DISK_RAW_WAYS]=raw_cache_base;
+static unsigned raw_cache_sets=RAW_CACHE_BASE_SETS;
+static size_t raw_cache_reserved;
+static size_t raw_cache_bytes(unsigned sets){return sizeof(*raw_cache)*sets;}
+void disk_cache_boot_prepare(void){
+#ifdef __x86_64__
+    if(raw_cache_reserved||available_mib()<1024)return;
+    size_t bytes=(raw_cache_bytes(RAW_CACHE_BOOT_SETS)+4095u)&~(size_t)4095u;
+    struct disk_raw_page (*next)[DISK_RAW_WAYS]=disk_cache_memory_allocate(bytes);
+    if(!next)return;
+    memset(next,0,bytes);
+    disk_raw_rehash(next,RAW_CACHE_BOOT_SETS,raw_cache,raw_cache_sets,compressed_clock);
+    raw_cache=next;raw_cache_sets=RAW_CACHE_BOOT_SETS;raw_cache_reserved=bytes;
+    /* The base tier isn't live while the borrowed tier owns the cache. */
+    memset(raw_cache_base,0,sizeof(raw_cache_base));
+#endif
+}
+void disk_cache_boot_finish(void){
+    if(!raw_cache_reserved)return;
+    memset(raw_cache_base,0,sizeof(raw_cache_base));
+    disk_raw_rehash(raw_cache_base,RAW_CACHE_BASE_SETS,raw_cache,raw_cache_sets,compressed_clock);
+    void *old=raw_cache;size_t bytes=raw_cache_reserved;
+    raw_cache=raw_cache_base;raw_cache_sets=RAW_CACHE_BASE_SETS;raw_cache_reserved=0;
+    disk_cache_memory_release(old,bytes);
+    print("BASICOS_DISK_CACHE_RELEASE KiB ");number((uint32_t)(bytes>>10));print("\n");
+}
 static unsigned sector_set(uint64_t lba,unsigned sets){return (unsigned)(lba^(lba>>11)^(lba>>22)^(lba>>33))&(sets-1);}
 static bool raw_cache_read(uint64_t lba,uint8_t *out){
-    return disk_raw_read(raw_cache,RAW_CACHE_SETS,&compressed_clock,lba,out,1)==1;
+    return disk_raw_read(raw_cache,raw_cache_sets,&compressed_clock,lba,out,1)==1;
 }
 static void raw_cache_store(uint64_t lba,const uint8_t *data){
-    disk_raw_store(raw_cache,RAW_CACHE_SETS,&compressed_clock,lba,data,1);
+    disk_raw_store(raw_cache,raw_cache_sets,&compressed_clock,lba,data,1);
 }
 
 static void compressed_cache_clear(void) {
     memset(compressed_cache,0,sizeof(compressed_cache));
-    memset(raw_cache,0,sizeof(raw_cache));compressed_clock=0;
+    memset(raw_cache,0,raw_cache_bytes(raw_cache_sets));compressed_clock=0;
     memset(&compressed_codec,0,sizeof(compressed_codec));memset(&boot_disk_metrics,0,sizeof(boot_disk_metrics));bulk_reads=bulk_sectors=0;
 }
 static void compressed_cache_invalidate(uint64_t lba) {
     unsigned first=sector_set(lba,COMPRESSED_CACHE_SLOTS/CACHE_WAYS)*CACHE_WAYS;
     for(unsigned i=first;i<first+CACHE_WAYS;i++)if(compressed_cache[i].valid&&compressed_cache[i].lba==lba)compressed_cache[i].valid=false;
-    disk_raw_invalidate(raw_cache,RAW_CACHE_SETS,lba);
+    disk_raw_invalidate(raw_cache,raw_cache_sets,lba);
 }
 void disk_cache_info(unsigned *sectors,unsigned *encoded_bytes) {
     unsigned count=0,encoded=0;
@@ -70,6 +92,7 @@ void disk_boot_metrics(const char *phase){
 #ifdef __x86_64__
     uint64_t ms;if(guest_monotonic_ms(&ms)){print(" monotonic_ms=");number((uint32_t)ms);}
 #endif
+    print(" raw_capacity_kib=");number((uint32_t)(raw_cache_bytes(raw_cache_sets)>>10));
     print(" raw_hits=");number(boot_disk_metrics.raw_hits);
     print(" packed_hits=");number(boot_disk_metrics.packed_hits);
     /* Requests to disk backend, not actual controller commands (AHCI read-ahead). */
@@ -240,7 +263,7 @@ static void cache_sector(uint64_t lba,const uint8_t *out){
 }
 
 static bool cache_contains(uint64_t lba){
-    if(disk_raw_contains(raw_cache,RAW_CACHE_SETS,lba))return true;
+    if(disk_raw_contains(raw_cache,raw_cache_sets,lba))return true;
     unsigned first=sector_set(lba,COMPRESSED_CACHE_SLOTS/CACHE_WAYS)*CACHE_WAYS;
     for(unsigned i=first;i<first+CACHE_WAYS;i++)if(compressed_cache[i].valid&&compressed_cache[i].lba==lba)return true;
     return false;
@@ -259,7 +282,7 @@ static bool read_sectors(uint64_t lba,uint8_t *out,unsigned count){
     if(!count)return true;
     if(lba>=active_disk.sectors||count>active_disk.sectors-lba)return false;
     while(count){
-        unsigned hits=disk_raw_read(raw_cache,RAW_CACHE_SETS,&compressed_clock,lba,out,count);
+        unsigned hits=disk_raw_read(raw_cache,raw_cache_sets,&compressed_clock,lba,out,count);
         if(hits){boot_disk_metrics.raw_hits+=hits;lba+=hits;out+=(size_t)hits*SECTOR;count-=hits;continue;}
         if(cached_sector(lba,out)){++lba;out+=SECTOR;--count;continue;}
         unsigned n=1,first=1,limit=active_disk.bulk_limit;
@@ -288,13 +311,13 @@ static bool read_sectors(uint64_t lba,uint8_t *out,unsigned count){
                    and metadata overhead in the streaming path. Overlay all
                    prior cache hits before replacing any cache page. */
                 if(n>=128){
-                    disk_raw_store(raw_cache,RAW_CACHE_SETS,&compressed_clock,lba,out,n);
+                    disk_raw_store(raw_cache,raw_cache_sets,&compressed_clock,lba,out,n);
                     boot_disk_metrics.raw_stores+=n;
                 }else for(unsigned i=0;i<n;++i)
                     if(!(cached[i>>3]&(1u<<(i&7))))
                         cache_sector(lba+i,out+(size_t)i*SECTOR);
             }else if(n>=128){
-                disk_raw_store(raw_cache,RAW_CACHE_SETS,&compressed_clock,lba,out,n);
+                disk_raw_store(raw_cache,raw_cache_sets,&compressed_clock,lba,out,n);
                 boot_disk_metrics.raw_stores+=n;
             }else for(unsigned i=0;i<n;++i)
                 cache_sector(lba+i,out+(size_t)i*SECTOR);

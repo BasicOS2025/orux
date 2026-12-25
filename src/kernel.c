@@ -379,10 +379,15 @@ void shell_run(char *cmd) {
         print(tr("Bu komut için sudo kullanın.\n","Use sudo for this command.\n"));
         return;
     }
-    if (eq(cmd,"help")) print("time [sync|UTC|UTC+03:00]  help  uname  free  ls  pwd  echo  cat\napt update | apt list | apt install <paket>\ndpkg -i <dosya.deb>  run <dosya>  rng  ramzip  drivers  diskstats  nativeprobe  nativeelfprobe\nweb <adres>  ping <host>  ip  proxy <http://host:port|off>  sudo <komut>\ndesktop  lock  reboot\n");
+    if (eq(cmd,"help")) print("time [sync|UTC|UTC+03:00]  help  uname  free  ls  pwd  echo  cat\napt update | apt list | apt install <paket>\ndpkg -i <dosya.deb>  run <dosya>  rng  ramzip  drivers  diskstats [expand|trim]  nativeprobe  nativeelfprobe\nweb <adres>  ping <host>  ip  proxy <http://host:port|off>  sudo <komut>\ndesktop  lock  reboot\n");
     else if (eq(cmd,"time")) clock_command(arg);
     else if (eq(cmd,"uname")) { print("BasicOS "); print(arch_name()); print("\n"); }
-    else if (eq(cmd,"diskstats")) disk_boot_metrics("shell");
+    else if (eq(cmd,"diskstats")) {
+        if(eq(arg,"expand"))disk_cache_boot_prepare();
+        else if(eq(arg,"trim"))disk_cache_boot_finish();
+        else if(*arg){print("diskstats [expand|trim]\n");return;}
+        disk_boot_metrics("shell");
+    }
     else if (eq(cmd,"nativeprobe")) {
         if(wayland_guest_active())print("Native probe needs the idle recovery shell.\n");
         else if(eq(arg,"watchdog"))print(native_user_watchdog_probe()?"NATIVE_WATCHDOG_PROBE_OK\n":"NATIVE_WATCHDOG_PROBE_FAIL\n");
@@ -713,10 +718,12 @@ void kernel_main(uintptr_t mb, uint32_t magic) {
         if(lxqt_pending&&!ui_locked()){
             lxqt_pending=false;
             print("LXQt default session starting\n");
+            disk_cache_boot_prepare();
             disk_boot_metrics("lxqt-start");
             lxqt_autostart_active=true;
             (void)execute_system_path("/usr/bin/basicos-lxqt-session");
             lxqt_autostart_active=false;
+            disk_cache_boot_finish();
             ui_guest_reset();ui_lxqt_default(false);
             print("LXQt session ended; BasicOS recovery desktop.\norxan$ ");
         }

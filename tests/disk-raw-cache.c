@@ -28,6 +28,29 @@ int main(void){
     assert(!disk_raw_contains(cache,8,pages[0]*8));
     assert(disk_raw_read(cache,8,&clock,pages[4]*8,out,1)==1&&out[0]==0x35);
     assert(!disk_raw_contains(cache,8,pages[4]*8+1));
-    printf("DISK_RAW_FOLIO_CACHE_OK split runs, invalidation, replacement, LRU; page bytes=%zu\n",sizeof(struct disk_raw_page));
+    /* Boot cache shrink: collide five pages in the destination while
+       retaining them in a larger source; carry validity and exact bytes. */
+    static struct disk_raw_page large[32][DISK_RAW_WAYS],small[2][DISK_RAW_WAYS];
+    uint64_t shrink_pages[5];found=0;
+    for(uint64_t page=1;found<5;page++)if(disk_raw_set(page,2)==0){
+        bool unique=true;
+        for(unsigned i=0;i<found;i++)if(disk_raw_set(page,32)==disk_raw_set(shrink_pages[i],32))unique=false;
+        if(unique)shrink_pages[found++]=page;
+    }
+    clock=UINT32_MAX-2;
+    for(unsigned i=0;i<5;i++){
+        memset(in,0x61+i,DISK_SECTOR);
+        disk_raw_store(large,32,&clock,shrink_pages[i]*8+3,in,1);
+    }
+    disk_raw_rehash(small,2,large,32,clock);
+    assert(!disk_raw_contains(small,2,shrink_pages[0]*8+3));
+    for(unsigned i=1;i<5;i++){
+        assert(disk_raw_read(small,2,&clock,shrink_pages[i]*8+3,out,2)==1);
+        assert(out[0]==0x61+i&&out[DISK_SECTOR-1]==0x61+i);
+        assert(!disk_raw_contains(small,2,shrink_pages[i]*8+4));
+    }
+    disk_raw_invalidate(small,2,shrink_pages[4]*8+3);
+    assert(!disk_raw_contains(small,2,shrink_pages[4]*8+3));
+    printf("DISK_RAW_FOLIO_CACHE_OK split runs, invalidation, replacement, LRU, resize and wraparound; page bytes=%zu\n",sizeof(struct disk_raw_page));
     return 0;
 }

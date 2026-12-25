@@ -2718,6 +2718,7 @@ void ui_draw(void) {
         bool external_desktop=guest_desktop_visible(),external_panel=guest_panel_visible();
         if(lxqt_default_mode&&!lxqt_boot_ready_reported&&external_desktop&&external_panel){
             lxqt_boot_ready_reported=true;disk_boot_metrics("lxqt-desktop-ready");
+            disk_cache_boot_finish();
         }
         draw_guest_layers(0,1);
         if (current==DESKTOP&&!external_desktop&&!lxqt_default_mode) { widgets(); desktop_files(); }
