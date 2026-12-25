@@ -23,3 +23,11 @@ isolated guest tests with a test-only child executable: exit(7) returned
 7; self SIGKILL returned 137 with the new supervisor versus 0 with the
 old supervisor. The test executables are not part of the production
 desktop.
+
+Subsequent observation of the same run: the real wlroots panel and PCManFM
+desktop both presented frames (lxqt-desktop-ready 856839 ms; 1971 controller
+read commands and 954472 backend sectors). This is cloud TCG, not local
+VirtualBox performance. A single actual Terminal dock press/release at
+guest pointer (447,738) was delivered to LXQt panel pid 6; its Wayland
+button queues drained in 35 and 53 ms. Window launch/activation itself
+is still being tested, not yet claimed.

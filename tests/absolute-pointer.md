@@ -42,3 +42,8 @@ References: [Linux HID report descriptor introduction](https://www.kernel.org/do
 - These tests are native recovery desktop tests, not proof of repeated
   real LXQt taskbar or Chrome window launches. Main local V152 VM remained
   open and unchanged; the separate diskless mouse probe was powered off.
+
+Independent keyboard regression check: QEMU V152 and V156 each ran the
+real native shell help command via USB-only keyboard and PS/2-only
+keyboard. The combined USB tablet + keyboard run verified the tablet
+movement and click, not simultaneous keyboard handling.
