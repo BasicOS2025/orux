@@ -3,6 +3,7 @@
 #include "chrome-shell-args.h"
 #include "exec_reuse.h"
 #include "boot-aux-gate.h"
+#include "ui-launch-policy.h"
 #include "ramzip.h"
 #include "wayland.h"
 #include "va_range.h"
@@ -238,6 +239,7 @@ struct vm {
     uint64_t elf_peak_rss_kib,elf_children_retired,elf_children_peak_kib;
     /* Bounded I/O response credits; never alter wall-clock time. */
     unsigned net_io_credit,net_thread_credit,net_preferred_tid,ui_io_credit;
+    struct ui_launch_credit ui_launch;
     unsigned elf_session_id,elf_process_group,elf_pending_fatal;
     bool data_limit_set;
     uint64_t data_soft_limit,data_hard_limit;
@@ -693,6 +695,11 @@ enum { ORUX_WL_CONNECTIONS=20 };
 static struct { bool used,layer_seen,toplevel_seen; unsigned trace_count; struct orux_wl state; } wayland_connections[ORUX_WL_CONNECTIONS];
 static unsigned active_wayland_socket,active_toplevel_socket,active_toplevel_surface,wayland_keymap_size,active_layer_pointer_socket;
 static void elf_ui_input_progress(struct elf_socket *sock);
+static void elf_ui_launch_click(struct elf_socket *sock);
+static void elf_ui_launch_frame(struct elf_socket *sock);
+static bool elf_ui_launch_priority(struct vm *task);
+static void elf_ui_launch_connected(struct vm *task);
+static void elf_ui_launch_started(struct vm *task);
 static void elf_socket_creator(struct elf_socket *s,const struct vm *vm){
     s->creator_pid=vm->pid;s->creator_pidns=vm->pid_namespace;s->creator_local_pid=guest_pid(vm);
 }
@@ -968,7 +975,8 @@ void wayland_guest_layer_pointer(unsigned client,unsigned surface,int x,int y,un
         print("Wayland layer button client ");number(sock->wayland);print(" surface ");number(surface);
         print(" x ");number((uint32_t)x);print(" y ");number((uint32_t)y);print(" buttons ");number(buttons);
         print(" accepted ");number(accepted);print(" queue ");number(before);print(" -> ");number(sock->length);print("\n");
-        if(accepted&&sock->length>before){sock->pointer_event_pending=true;elf_ui_input_progress(sock);}
+        if(accepted&&sock->length>before){sock->pointer_event_pending=true;elf_ui_input_progress(sock);
+            if((buttons&1)&&!(prior&1))elf_ui_launch_click(sock);}
     }
 }
 static void elf_wayland_frame(void *context,const uint8_t *pixels,unsigned width,unsigned height,unsigned stride,
@@ -992,6 +1000,7 @@ static void elf_wayland_frame(void *context,const uint8_t *pixels,unsigned width
                                   w->frame_title[0]?w->frame_title:sock->client_title,w->frame_cropped?&w->frame_viewport:NULL);
         orux_wl_report_frame_result(w,accepted);if(!accepted){print("Wayland window backing rejected\n");return;}
         wayland_guest_sync_toplevel();
+        if(!(state&ORUX_WL_MINIMIZED))elf_ui_launch_frame(sock);
     }
     orux_wl_set_frame_time(&wayland_connections[sock->wayland-1].state,wayland_time());
     /* Log an actual first layer/toplevel, not every identical repaint. */
@@ -5160,7 +5169,7 @@ static int elf_unix_socket(struct vm *vm,uint64_t *r) {
                 if(eq(title,"/opt/google/chrome/chrome"))title="Google Chrome";
                 else for(const char *q=title;*q;q++)if(*q=='/')title=q+1;
                 strcopy(s->client_title,title,sizeof(s->client_title));
-                print("Wayland client connected\n");
+                print("Wayland client connected\n");elf_ui_launch_connected(vm);
                 return 0;
             }
             if (!listener) return *name?-2:-111;
@@ -8528,6 +8537,8 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
     memset(task,0,sizeof(*task));
     task->pid=forked->pid;task->elf_start_ticks=forked->elf_start_ticks;task->pid_namespace=forked->pid_namespace;
     task->process_retired=forked->process_retired;task->cpu.retired=forked->cpu.retired;
+    task->ui_launch=forked->ui_launch;
+    if(chrome_zygote)task->ui_launch=(struct ui_launch_credit){0};
     task->elf_peak_rss_kib=forked->elf_peak_rss_kib;
     task->elf_children_retired=forked->elf_children_retired;
     task->elf_children_peak_kib=forked->elf_children_peak_kib;
@@ -8598,6 +8609,7 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
         security_nonce((uint8_t *)stack+4000);
         slot->stack=task->cpu.r[SP]=base;
         print("ELF renderer launched\n");print("ELF exec path ");print(task->elf_path);print("\n");
+        elf_ui_launch_started(task);
     } else {
         elf_watch_clear_space(task->elf_space);
         if(shared)elf_share_unmap((unsigned)(slot-render_slots));
@@ -8764,18 +8776,54 @@ static void renderer_step(struct render_slot *slot) {
 /* Only boost an actual foreground Wayland input queue's live owner with
    a matching open socket. Reused PIDs or idle mouse motion get no credit.
    A bounded credit never removes the regular quantum of another guest. */
-static void elf_ui_input_progress(struct elf_socket *sock){
+static struct vm *elf_ui_socket_owner(struct elf_socket *sock){
     unsigned pid=sock->creator_pid,id=(unsigned)(sock-elf_sockets)+1;
-    if(pid<2||pid>=2+RENDER_SLOTS)return;
+    if(pid<2||pid>=2+RENDER_SLOTS)return NULL;
     struct render_slot *slot=&render_slots[pid-2];
     struct vm *task=&slot->task;
-    if(!slot->active||slot->pid!=pid||task->pid!=pid||task->pid_namespace!=sock->creator_pidns)return;
-    bool owns=false;
+    if(!slot->active||slot->pid!=pid||task->pid!=pid||task->pid_namespace!=sock->creator_pidns)return NULL;
     for(unsigned i=0;i<ELF_FD_SLOTS;i++)
-        if(task->linux_files[i].open&&task->linux_files[i].socket==id){owns=true;break;}
-    if(!owns)return;
+        if(task->linux_files[i].open&&task->linux_files[i].socket==id)return task;
+    return NULL;
+}
+static void elf_ui_input_progress(struct elf_socket *sock){
+    struct vm *task=elf_ui_socket_owner(sock);if(!task)return;
     task->ui_io_credit=6;
     if(!sock->ui_pending_bytes){sock->ui_pending_bytes=sock->length;sock->ui_input_ms=wayland_time();}
+}
+static bool elf_ui_launch_priority(struct vm *task){
+    if(!task->ui_launch.phase)return false;
+    if(ui_launch_valid(&task->ui_launch,wayland_time(),task->process_retired))return true;
+    task->ui_launch=(struct ui_launch_credit){0};return false;
+}
+static void elf_ui_launch_click(struct elf_socket *sock){
+    struct vm *t=elf_ui_socket_owner(sock);
+    if(!t||!t->elf_path||!eq(t->elf_path,"/usr/bin/lxqt-panel")||guest_fs_sealed(t)||guest_uid(t)!=ELF_GUEST_UID)return;
+    ui_launch_mark(&t->ui_launch,wayland_time(),t->process_retired);
+    print("BASICOS_UI_LAUNCH_CLICK pid ");number(t->pid);print("\n");
+}
+static void elf_ui_launch_started(struct vm *t){
+    if(!t->ui_launch.phase)return;
+    unsigned prior=t->ui_launch.phase;
+    uint32_t now=wayland_time();ui_launch_exec(&t->ui_launch,now,t->process_retired);
+    if(prior!=2||t->ui_launch.phase!=3)return;
+    if(t->parent_pid>=2&&t->parent_pid<2+RENDER_SLOTS){
+        struct render_slot *p=&render_slots[t->parent_pid-2];
+        if(p->active&&p->pid==t->parent_pid&&p->task.ui_launch.phase==1&&p->task.ui_launch.click_ms==t->ui_launch.click_ms)
+            p->task.ui_launch=(struct ui_launch_credit){0};
+    }
+    print("BASICOS_UI_LAUNCH_EXEC pid ");number(t->pid);print(" ms ");number(now-t->ui_launch.click_ms);print("\n");
+}
+static void elf_ui_launch_connected(struct vm *t){
+    if(t->ui_launch.phase!=3||t->ui_launch.connected||!elf_ui_launch_priority(t))return;
+    t->ui_launch.connected=true;
+    print("BASICOS_UI_LAUNCH_CONNECT pid ");number(t->pid);print(" ms ");number(wayland_time()-t->ui_launch.click_ms);print("\n");
+}
+static void elf_ui_launch_frame(struct elf_socket *sock){
+    struct vm *t=elf_ui_socket_owner(sock);
+    if(!t||t->ui_launch.phase!=3||!elf_ui_launch_priority(t))return;
+    print("BASICOS_UI_LAUNCH_FRAME pid ");number(t->pid);print(" ms ");number(wayland_time()-t->ui_launch.click_ms);print("\n");
+    t->ui_launch=(struct ui_launch_credit){0};
 }
 /* Root process owns event collection. Poll before and during each peer
    round, not only after many full rounds of busy guest work. */
@@ -8851,6 +8899,7 @@ static bool elf_schedule_peers(struct vm *root){
             if(eq(path,"/usr/bin/lxqt-session")||eq(path,"/usr/bin/dbus-daemon")||
                eq(path,"/usr/bin/pcmanfm-qt")||eq(path,"/usr/bin/lxqt-panel"))quanta=6;
         }
+        if(elf_ui_launch_priority(&slot->task)&&quanta<4)quanta=4;
         if(slot->task.net_io_credit){
             if(quanta<4)quanta=4;
             if(slot->task.net_thread_credit)quanta=8;
@@ -8891,6 +8940,7 @@ static void elf_child_identity(struct vm *child,const struct vm *parent,unsigned
     child->elf_children_retired=child->elf_children_peak_kib=0;
     child->pid=pid;child->elf_execed_since_fork=false;child->elf_pending_fatal=0;render_slots[pid-2].generation=++elf_process_generation;
     child->net_io_credit=child->net_thread_credit=child->net_preferred_tid=child->ui_io_credit=0;
+    child->ui_launch=parent->ui_launch.phase?ui_launch_fork(&parent->ui_launch,wayland_time(),parent->process_retired):(struct ui_launch_credit){0};
     child->elf_start_ticks=elf_proc_start_ticks();child->parent_pid=parent->pid;child->parent_visible_pid=guest_pid(parent);
     if(newpid){
         child->pid_namespace=++next_namespace_id;child->pid_local=1;child->parent_visible_pid=0;
@@ -9796,7 +9846,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
            becomes interactive. Restore the normal 4096 instruction quantum
            immediately after PCManFM and LXQt panel both present frames. */
         if (vm->elf_dynamic&&fuel&&!(fuel&4095)&&
-            (!(fuel&32767)||!ui_lxqt_boot_loading())) {
+            (!(fuel&32767)||!(ui_lxqt_boot_loading()||elf_ui_launch_priority(vm)))) {
             if (vm->linux_thread_count>1) (void)elf_thread_schedule(vm);
             if (vm->elf_child_process&&vm->pid>=2&&vm->pid<2+RENDER_SLOTS&&vm==&render_slots[vm->pid-2].task) { renderer_yield=true; return true; }
             if (!vm->elf_child_process&&!elf_schedule_peers(vm))return true;
