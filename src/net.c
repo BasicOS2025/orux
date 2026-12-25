@@ -1178,6 +1178,7 @@ int inet_sendto(struct inet_endpoint *e,const uint8_t *addr,const uint8_t *data,
 }
 int inet_recv(struct inet_endpoint *e,uint8_t *data,size_t n,bool peek) {
     if (!n&&!e->udp) return 0;
+    if (!e->udp&&!e->c.dest) return -107;
     if (!e->used&&!e->datagram_ready) inet_poll(e);
     if(e->connecting)return -11;
     if(e->connect_failed)return -(int)(e->connect_error?e->connect_error:107);

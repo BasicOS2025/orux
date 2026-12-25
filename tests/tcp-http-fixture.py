@@ -9,6 +9,7 @@ the JS validates every payload byte; video=12 requires rendered callbacks.
 import http.server
 import pathlib
 import re
+import time
 from urllib.parse import urlsplit
 
 root = pathlib.Path(__file__).with_name("fixtures")
@@ -29,6 +30,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_response(204)
             self.send_header("Content-Length", "0")
             self.end_headers()
+            return
+        if url.path == "/delay":
+            time.sleep(0.6)
+            self.send_response(200)
+            self.send_header("Content-Length", "1")
+            self.end_headers()
+            try:
+                self.wfile.write(b"x")
+            except (BrokenPipeError, ConnectionResetError):
+                pass
             return
         if url.path not in assets:
             self.send_error(404)

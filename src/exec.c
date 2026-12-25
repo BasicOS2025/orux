@@ -150,6 +150,9 @@ struct thread_context {
     uint64_t retired;
     uint64_t ip,code_start,code_end,r[16],stack_low,stack_high,tls_values[64],fls_values[64];
     uint64_t linux_sigsys_frame,linux_sigsys_fp;
+    uint64_t inet_wait_ip,inet_wait_deadline;
+    unsigned inet_wait_sid,inet_wait_nr;
+    bool inet_wait_active;
     uint64_t xmm[16][2];
     uint8_t fx_legacy[160];
     struct exception_dispatch exception;
@@ -4251,6 +4254,26 @@ static int inet_call(struct vm *vm,struct inet_endpoint *e,uint64_t *r) {
         if(!result&&!e->udp)elf_net_progress(vm,false);
         print("inet connect result ");number((uint32_t)(result<0?-result:result));print("\n");
         return result;
+    }
+    if((op==54||op==55)&&r[SI]==1&&(r[DX]==20||r[DX]==21||r[DX]==66||r[DX]==67)){
+#ifndef __x86_64__
+        return -92;
+#else
+        uint64_t *timeout=(r[DX]==20||r[DX]==66)?&e->recv_timeout_us:&e->send_timeout_us;
+        if(op==54){
+            if(r[8]<16)return -22;
+            const uint8_t *p=read_memory(vm,r[10],16);if(!p)return -14;
+            uint64_t sec=disk_le64(p),usec=disk_le64(p+8);
+            if((int64_t)sec<0||usec>=1000000||sec>(UINT64_MAX-usec)/1000000)return -22;
+            *timeout=sec*1000000+usec;return 0;
+        }
+        uint8_t *len=memory(vm,r[8],4);if(!len)return -14;
+        unsigned size=le32(len);if(size>16)size=16;
+        uint8_t *out=size?memory(vm,r[10],size):NULL;if(size&&!out)return -14;
+        uint8_t value[16];put_pointer(value,*timeout/1000000,8);put_pointer(value+8,*timeout%1000000,8);
+        if(size)memcpy(out,value,size);
+        put_u32(len,size);return 0;
+#endif
     }
     if (op==51||op==52||op==55) {
         bool opt=op==55;
@@ -11842,6 +11865,8 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     r[AX]=(uint64_t)(int64_t)-38;continue;
                 }
                 uint64_t fd_trace_nr=r[AX],fd_trace_a0=r[DI],fd_trace_a1=r[SI];
+                if(vm->cpu.inet_wait_active&&(vm->cpu.inet_wait_ip!=vm->instruction_start||
+                   vm->cpu.inet_wait_nr!=fd_trace_nr))vm->cpu.inet_wait_active=false;
                 if(fd_trace_nr==11||fd_trace_nr==12||fd_trace_nr==25||fd_trace_nr==59||fd_trace_nr==322)
                     elf_usage_sample(vm);
 #ifdef ORUX_TRACE_ELF
@@ -14599,15 +14624,51 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         r[AX]=vm->image_used;
                     }
                 } else { print("syscall "); number((uint32_t)r[AX]); print("\n"); r[AX]=(uint64_t)(int64_t)-38; }
-                /* A local blocking socket must not expose EAGAIN merely
-                   because its peer has not yet received its next quantum.
-                   Preserve the original syscall and retry after real progress. */
-                if(sid&&!elf_sockets[sid-1].network&&!elf_sockets[sid-1].netlink&&
+                /* Real blocking IPv4 calls must wait for readiness, not
+                   leak EAGAIN merely because the next packet has not
+                   arrived. Keep the retry deadline per saved CPU context
+                   so thread switches do not extend SO_RCVTIMEO/SO_SNDTIMEO. */
+                bool inet_retry=false;
+                struct elf_socket *wait_socket=sid?&elf_sockets[sid-1]:NULL;
+                if(wait_socket&&wait_socket->network&&!wait_socket->netlink&&
+                   !(wait_socket->flags&0x800)&&
+                   (fd_trace_nr==0||fd_trace_nr==1||fd_trace_nr==19||fd_trace_nr==20||
+                    fd_trace_nr==44||fd_trace_nr==45||fd_trace_nr==46||fd_trace_nr==47)&&
+                   !((fd_trace_nr==44||fd_trace_nr==45)&&((r[10]&0x40)||(r[10]&0x2000)))&&
+                   !((fd_trace_nr==46||fd_trace_nr==47)&&((r[DX]&0x40)||(r[DX]&0x2000)))&&
+                   (int64_t)r[AX]==-11){
+                    bool sending=fd_trace_nr==1||fd_trace_nr==20||fd_trace_nr==44||fd_trace_nr==46;
+                    uint64_t timeout=sending?wait_socket->endpoint.send_timeout_us:wait_socket->endpoint.recv_timeout_us;
+                    inet_retry=true;
+                    if(timeout){
+#ifdef __x86_64__
+                        uint64_t now;
+                        if(!guest_monotonic_ms(&now))inet_retry=false;
+                        else{
+                            if(!vm->cpu.inet_wait_active||vm->cpu.inet_wait_ip!=vm->instruction_start||
+                               vm->cpu.inet_wait_sid!=sid||vm->cpu.inet_wait_nr!=fd_trace_nr){
+                                uint64_t ms=timeout/1000+(timeout%1000!=0);
+                                vm->cpu.inet_wait_active=true;vm->cpu.inet_wait_ip=vm->instruction_start;
+                                vm->cpu.inet_wait_sid=sid;vm->cpu.inet_wait_nr=(unsigned)fd_trace_nr;
+                                vm->cpu.inet_wait_deadline=ms>UINT64_MAX-now?UINT64_MAX:now+ms;
+                            }
+                            if(now>=vm->cpu.inet_wait_deadline)inet_retry=false;
+                        }
+#else
+                        inet_retry=false;
+#endif
+                    }
+                }
+                if(!inet_retry)vm->cpu.inet_wait_active=false;
+                /* Local blocking socket behavior is unchanged. Both paths
+                   preserve the exact syscall and give runnable peers a
+                   quantum; nonblocking and MSG_DONTWAIT return EAGAIN. */
+                if((inet_retry||(sid&&!elf_sockets[sid-1].network&&!elf_sockets[sid-1].netlink&&
                     !(elf_sockets[sid-1].flags&0x800)&&
                     (fd_trace_nr==0||fd_trace_nr==1||fd_trace_nr==19||fd_trace_nr==20||
                      fd_trace_nr==44||fd_trace_nr==45)&&
                     ((fd_trace_nr!=44&&fd_trace_nr!=45)||!(r[10]&0x40))&&
-                    ((int64_t)r[AX]==-11||vm->cpu.ip==vm->instruction_start)&&
+                    ((int64_t)r[AX]==-11||vm->cpu.ip==vm->instruction_start)))&&
                     (!vm->elf_child_process||(vm->pid>=2&&vm->pid<2+RENDER_SLOTS&&vm==&render_slots[vm->pid-2].task))){
                     r[AX]=fd_trace_nr;vm->cpu.ip=vm->instruction_start;
                     if(vm->linux_thread_count>1)(void)elf_thread_schedule(vm);

@@ -245,7 +245,7 @@ struct inet_endpoint {
     bool udp,eof,reset,datagram_ready,receive_errors,connecting,connect_failed;
     uint8_t connect_attempts;
     unsigned connect_error;
-    uint64_t connect_due_ms;
+    uint64_t connect_due_ms,recv_timeout_us,send_timeout_us;
 };
 int inet_bind(struct inet_endpoint *,const uint8_t *);
 int inet_connect(struct inet_endpoint *,const uint8_t *);
