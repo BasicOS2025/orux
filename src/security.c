@@ -135,8 +135,8 @@ bool valid_user_name(const char *name) {
     return true;
 }
 
-/* Compare downloaded bytes with the SHA-256 from the signed package index. */
-bool package_digest_ok(const uint8_t *data,size_t length,const char *hex) {
+/* Produce the same SHA-256 used for signed catalog checks and package identity. */
+void package_digest_hex(const uint8_t *data,size_t length,char hex[65]) {
     struct sha256 state;
     sha_start(&state);
     uint64_t bits=(uint64_t)length*8;
@@ -155,7 +155,15 @@ bool package_digest_ok(const uint8_t *data,size_t length,const char *hex) {
     if (total==128) sha_block(&state,tail+64);
     for (unsigned i=0;i<64;i++) {
         unsigned nibble=(state.h[i/8]>>(28-4*(i%8)))&15;
-        if (hex[i]!="0123456789abcdef"[nibble]) return false;
+        hex[i]="0123456789abcdef"[nibble];
     }
-    return hex[64]==0;
+    hex[64]=0;
+}
+/* Compare downloaded bytes with the SHA-256 from the signed package index. */
+bool package_digest_ok(const uint8_t *data,size_t length,const char *hex) {
+    char computed[65];
+    package_digest_hex(data,length,computed);
+    for (unsigned i=0;i<65;i++)
+        if(hex[i]!=computed[i]) return false;
+    return true;
 }
