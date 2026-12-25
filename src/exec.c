@@ -1536,6 +1536,30 @@ static uint64_t elf_remap_shared_tmp(struct vm *vm,uint64_t old,uint64_t old_len
     return start;
 }
 
+/* memfd initial allocation is used by both ftruncate and fallocate.
+   A successful allocation must create actual zeroed storage and set the
+   logical size; a claim of success with zero length breaks Wayland cursors. */
+static int elf_memfd_resize(struct vm *vm,struct elf_file *file,uint64_t length){
+    if(!file->memfd||file->readonly||(int64_t)length<0)return -22;
+    if(length==file->mem_size)return 0;
+    if(file->seals&(length<file->mem_size?2:4))return -1;
+    if(file->mem_size)return -95; /* existing shared backing cannot move yet */
+    if(!vm->elf_space){
+        if(length>STATIC_MEMFD_BYTES||static_memfd_count==STATIC_MEMFD_SLOTS)return -12;
+        file->mem_data=static_memfd[static_memfd_count++];
+        memset(file->mem_data,0,(size_t)length);
+    }else{
+        uint64_t size=(length+4095)&~UINT64_C(4095);
+        if(vm->elf_map_limit<vm->elf_map_next||size>vm->elf_map_limit-vm->elf_map_next)return -12;
+        vm->elf_map_limit-=size;
+        size_t offset=(size_t)(vm->elf_map_limit-vm->base);
+        file->mem_data=elf_low_physical(vm->elf_space,offset);
+        memset(file->mem_data,0,(size_t)size);
+    }
+    file->mem_size=file->node.length=length;
+    return 0;
+}
+
 /* Ordinary guest system-disk files are opened read-only. Non-fixed
  * MAP_SHARED/PROT_READ mappings can use independent immutable physical
  * backing in high virtual memory; unlike the monotonic low arena,
@@ -12999,6 +13023,15 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     else if ((int64_t)offset<0||(int64_t)length<0||offset>UINT64_MAX-length)
                         r[AX]=(uint64_t)(int64_t)-22;
                     else if (mode&~UINT64_C(1)) r[AX]=(uint64_t)(int64_t)-95;
+                    else if (vm->linux_files[fd-3].memfd&&!vm->linux_files[fd-3].temporary) {
+                        struct elf_file *file=&vm->linux_files[fd-3];
+                        uint64_t end=offset+length;
+                        if(file->readonly)r[AX]=(uint64_t)(int64_t)-9;
+                        else if(!length||(int64_t)end<0)r[AX]=(uint64_t)(int64_t)-22;
+                        else if(end<=file->mem_size)r[AX]=0; /* actual backing allocated */
+                        else if(mode&1)r[AX]=(uint64_t)(int64_t)-95; /* no hidden reserved tail */
+                        else r[AX]=(uint64_t)(int64_t)elf_memfd_resize(vm,file,end);
+                    }
                     else if (!vm->linux_files[fd-3].temporary||vm->linux_files[fd-3].readonly)
                         r[AX]=0; /* Fixed exFAT files need no reservation and cannot grow. */
                     else {
@@ -13029,36 +13062,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             r[AX]=0;
                         }
                     }
-                    else if (!vm->linux_files[fd-3].memfd||vm->linux_files[fd-3].readonly||(int64_t)length<0)
-                        r[AX]=(uint64_t)(int64_t)-22;
-                    else if (length==vm->linux_files[fd-3].mem_size) r[AX]=0;
-                    else if (vm->linux_files[fd-3].seals&(length<vm->linux_files[fd-3].mem_size?2:4))
-                        r[AX]=(uint64_t)(int64_t)-1;
-                    else if (vm->linux_files[fd-3].mem_size) r[AX]=(uint64_t)(int64_t)-95;
-                    else if (!vm->elf_space) {
-                        if (length>STATIC_MEMFD_BYTES||static_memfd_count==STATIC_MEMFD_SLOTS)
-                            r[AX]=(uint64_t)(int64_t)-12;
-                        else {
-                            struct elf_file *file=&vm->linux_files[fd-3];
-                            file->mem_data=static_memfd[static_memfd_count++];
-                            memset(file->mem_data,0,(size_t)length);
-                            file->mem_size=file->node.length=length;
-                            r[AX]=0;
-                        }
-                    } else {
-                        uint64_t size=(length+4095)&~UINT64_C(4095);
-                        if (size>vm->elf_map_limit-vm->elf_map_next) r[AX]=(uint64_t)(int64_t)-12;
-                        else {
-                            vm->elf_map_limit-=size;
-                            size_t offset=(size_t)(vm->elf_map_limit-vm->base);
-                            uint8_t *physical=elf_low_physical(vm->elf_space,offset);
-                            memset(physical,0,(size_t)size);
-                            vm->linux_files[fd-3].mem_data=physical;
-                            vm->linux_files[fd-3].mem_size=length;
-                            vm->linux_files[fd-3].node.length=length;
-                            r[AX]=0;
-                        }
-                    }
+                    else r[AX]=(uint64_t)(int64_t)elf_memfd_resize(vm,&vm->linux_files[fd-3],length);
                 } else if (r[AX]==88||r[AX]==266) {
                     const char *target=win_string(vm,r[DI],4096);
                     const char *path=win_string(vm,r[r[AX]==88?SI:DX],4096);
