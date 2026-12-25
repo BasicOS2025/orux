@@ -11936,6 +11936,23 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     bool relative=r[AX]==257;
                     const char *path=win_string(vm,r[relative?SI:DI],4096);
                     char resolved[GUEST_PATH_MAX];
+                    /* POSIX repeated separators are one separator. The
+                       sealed-path gate above has already approved or denied
+                       the original syscall; do not broaden that allowlist.
+                       Preserve dot components and a final slash here. */
+                    if(path&&*path=='/'){
+                        bool repeated=false;
+                        for(const char *q=path;*q;q++)if(*q=='/'&&q[1]=='/'){repeated=true;break;}
+                        if(repeated){
+                            size_t used=0;
+                            for(const char *q=path;*q;q++){
+                                if(*q=='/'&&used&&resolved[used-1]=='/')continue;
+                                if(used+1>=sizeof(resolved)){path=NULL;break;}
+                                resolved[used++]=*q;
+                            }
+                            if(path){resolved[used]=0;path=resolved;}
+                        }
+                    }
                     if (path&&*path&&*path!='/') {
                         if (!elf_resolve_at_path(vm,relative?r[DI]:UINT64_MAX-99,path,resolved)) {
                             print("ELF relative open failed, dirfd "); number(relative?(uint32_t)r[DI]:(uint32_t)-100);
