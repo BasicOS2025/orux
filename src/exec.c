@@ -3634,7 +3634,8 @@ static int inet_call(struct vm *vm,struct inet_endpoint *e,uint64_t *r) {
             if (r[SI]==1) {
                 if (r[DX]==3) value=e->udp?2:1; /* SO_TYPE */
                 else if (r[DX]==4) value=inet_socket_error(e); /* SO_ERROR */
-                else if (r[DX]==7||r[DX]==8) value=65536;
+                else if(r[DX]==7)value=TCP_TX_CAP; /* actual bounded send buffer */
+                else if(r[DX]==8)value=sizeof(e->buf); /* actual bounded receive buffer */
                 else if (r[DX]==2||r[DX]==6||r[DX]==9||r[DX]==15) value=1;
                 else return -92;
             } else if(r[SI]==0&&r[DX]==11&&e->udp) value=e->receive_errors; /* IP_RECVERR */
@@ -3693,7 +3694,7 @@ static int inet_call(struct vm *vm,struct inet_endpoint *e,uint64_t *r) {
             if (!destination) return -14;
         }
         if (size>1472&&e->udp) return -90;
-        if (size>512&&!e->udp) size=512; /* UDP datagrams are atomic */
+        if (size>TCP_TX_SEGMENT&&!e->udp) size=TCP_TX_SEGMENT; /* UDP datagrams are atomic */
         const uint8_t *p=size?read_memory(vm,addr,size):NULL;
         if(size&&!p)return -14;
         int sent=destination?inet_sendto(e,destination,p,size):inet_send(e,p,size);
@@ -3732,7 +3733,8 @@ static int inet_vector(struct vm *vm,struct inet_endpoint *e,const uint64_t *r) 
         if (!v) return total?total:-14;
         uint64_t address=disk_le64(v), length=disk_le64(v+8);
         if (!length) continue;
-        size_t chunk=length>512?512:(size_t)length;
+        size_t cap=r[AX]==20?TCP_TX_SEGMENT:sizeof(e->buf);
+        size_t chunk=length>cap?cap:(size_t)length;
         int moved;
         if (r[AX]==20) {
             const uint8_t *data=read_memory(vm,address,chunk);

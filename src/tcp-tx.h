@@ -3,7 +3,26 @@
 #define BASICOS_TCP_TX_H
 #include <stdint.h>
 #include <stdbool.h>
-enum { TCP_TX_CAP=4096, TCP_TX_SEGMENT=512, TCP_TX_RETRY_MAX=6 };
+enum { TCP_TX_CAP=8192, TCP_TX_SEGMENT=1460, TCP_TX_DEFAULT_MSS=536, TCP_TX_RETRY_MAX=6 };
+/* The remote MSS is an actual SYN option, capped to Ethernet IPv4 MTU.
+   Missing or malformed options take the IPv4 default, never assume 1460. */
+static inline unsigned tcp_tx_peer_mss(const uint8_t *opts,unsigned len){
+    for(unsigned i=0;i<len;){
+        unsigned kind=opts[i++];
+        if(!kind)break;
+        if(kind==1)continue;
+        if(i>=len)return TCP_TX_DEFAULT_MSS;
+        unsigned n=opts[i++];
+        if(n<2||n-2>len-i)return TCP_TX_DEFAULT_MSS;
+        if(kind==2){
+            if(n!=4)return TCP_TX_DEFAULT_MSS;
+            unsigned mss=((unsigned)opts[i]<<8)|opts[i+1];
+            return mss?(mss<TCP_TX_SEGMENT?mss:TCP_TX_SEGMENT):TCP_TX_DEFAULT_MSS;
+        }
+        i+=n-2;
+    }
+    return TCP_TX_DEFAULT_MSS;
+}
 struct tcp_tx_state {
     uint32_t base;
     uint16_t used,window,write_epoch;

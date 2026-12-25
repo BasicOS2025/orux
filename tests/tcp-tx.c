@@ -14,6 +14,17 @@ int main(void){
     assert(tcp_tx_ack(&t,t.base,4096,&n)&&t.write_epoch==2&&tcp_tx_room(&t)==512);
     assert(tcp_tx_ack(&t,t.base+3584,4096,&n)&&n==3584&&t.used==0&&tcp_tx_room(&t)==4096);
     assert(tcp_tx_rto(0)==1000&&tcp_tx_rto(1)==2000&&tcp_tx_rto(6)==8000);
+    const uint8_t normal[]={1,2,4,5,180,0},small[]={2,4,2,0},large[]={2,4,255,255};
+    const uint8_t malformed[]={2,5,1,2},missing[]={1,0},zero[]={2,4,0,0};
+    assert(tcp_tx_peer_mss(normal,sizeof normal)==1460);
+    assert(tcp_tx_peer_mss(small,sizeof small)==512);
+    assert(tcp_tx_peer_mss(large,sizeof large)==TCP_TX_SEGMENT);
+    assert(tcp_tx_peer_mss(malformed,sizeof malformed)==TCP_TX_DEFAULT_MSS);
+    assert(tcp_tx_peer_mss(missing,sizeof missing)==TCP_TX_DEFAULT_MSS);
+    assert(tcp_tx_peer_mss(zero,sizeof zero)==TCP_TX_DEFAULT_MSS);
+    t.used=8192;t.window=16384;assert(tcp_tx_room(&t)==0);
+    assert(tcp_tx_ack(&t,t.base+1460,16384,&n)&&n==1460&&tcp_tx_room(&t)==1460);
+    puts("TCP_TX_MSS_NEGOTIATION_OK");
     puts("TCP_TX_ACK_WINDOW_WRAP_RTO_OK");
     return 0;
 }

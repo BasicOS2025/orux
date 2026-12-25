@@ -531,15 +531,15 @@ bool net_ping(const char *host) {
     return replies!=0;
 }
 static void tcp_send(struct tcp *c,uint8_t flags,const char *payload,size_t len) {
-    uint8_t p[600], *t=p+34;
+    uint8_t p[1514], *t=p+34;
     unsigned header=(flags&2)?24:20;
     if (len>sizeof(p)-34-header) return;
     ip_header(p,c->dest,6,(uint16_t)(header+len));
     memset(t,0,header);
     put16(t,c->src_port); put16(t+2,c->dst_port); put32(t+4,c->seq);
     put32(t+8,c->ack); t[12]=(uint8_t)(header<<2); t[13]=flags;
-    put16(t+14,4096);
-    if (flags&2) { t[20]=2; t[21]=4; put16(t+22,1460); }
+    put16(t+14,c->dynamic_window?c->rx_window:4096);
+    if (flags&2) { t[20]=2; t[21]=4; put16(t+22,TCP_TX_SEGMENT); }
     if (len) memcpy(t+header,payload,len);
     uint32_t pseudo=(guest>>16)+(guest&65535)+(c->dest>>16)+(c->dest&65535)+6+(uint32_t)(header+len);
     put16(t+16,checksum(t,header+len,pseudo));
@@ -565,6 +565,7 @@ static bool connect_tcp(struct tcp *c,uint16_t *window) {
             if (t[13]&4) return false;
             if ((t[13]&0x12)==0x12&&be32(t+8)==c->seq+1) {
                 c->ack=be32(t+4)+1; ++c->seq;
+                c->mss=(uint16_t)tcp_tx_peer_mss(t+20,header-20);
                 if(window)*window=be16(t+14);
                 tcp_send(c,0x10,NULL,0);
                 return true;
@@ -640,12 +641,15 @@ static const char *http_connect(const char *url,struct tcp *connection,const cha
     if (!hop||!arp(hop)) return tr("Ağ geçidine veya hedefe ulaşılamadı.","Unable to reach the destination or gateway.");
     uint16_t port_source=native_source_port(false);
     if(!port_source)return "No available TCP source port.";
-    *connection=(struct tcp){ip,0x4f525800u+(uint32_t)next_id*2048u,0,port_source,peer_port};
+    *connection=(struct tcp){.dest=ip,.seq=0x4f525800u+(uint32_t)next_id*2048u,.src_port=port_source,.dst_port=peer_port,.mss=TCP_TX_DEFAULT_MSS};
     if (!connect_tcp(connection,NULL))
         return tr("HTTP sunucusuna bağlanılamadı.","Unable to connect to the HTTP server.");
     size_t size=build_request(request,proxy?absolute:path,host,port);
-    tcp_send(connection,0x18,request,size);
-    connection->seq+=(uint32_t)size;
+    for(size_t sent=0;sent<size;){
+        size_t n=size-sent;if(n>connection->mss)n=connection->mss;
+        tcp_send(connection,0x18,request+sent,n);
+        connection->seq+=(uint32_t)n;sent+=n;
+    }
     return NULL;
 }
 
@@ -915,7 +919,9 @@ int inet_connect_mode(struct inet_endpoint *e,const uint8_t *addr,bool nonblock)
     uint32_t dst=be32(addr+4),hop=(dst&netmask)==(guest&netmask)?dst:gateway;
     if (!dst||!hop||!be16(addr+2)||!arp(hop)) return -113;
     int bound=inet_autobind(e);if(bound)return bound;
-    struct tcp c={dst,0x4f525800u+(uint32_t)next_id*2048u,0,e->c.src_port,be16(addr+2)};
+    struct tcp c={.dest=dst,.seq=0x4f525800u+(uint32_t)next_id*2048u,
+        .src_port=e->c.src_port,.dst_port=be16(addr+2),.mss=TCP_TX_DEFAULT_MSS,
+        .rx_window=(uint16_t)sizeof(e->buf),.dynamic_window=!e->udp};
     if(!e->udp&&nonblock){
         uint64_t now;if(!inet_tx_clock(&now))return -5;
         e->c=c;memcpy(e->route,peer,6);
@@ -972,7 +978,8 @@ static void inet_tx_retry(struct inet_endpoint *e){
         print("TCP transmit timeout\n");return;
     }
     struct tcp retrans=e->c;retrans.seq=e->tx.base;
-    unsigned bytes=e->tx.used>TCP_TX_SEGMENT?TCP_TX_SEGMENT:e->tx.used;
+    unsigned mss=e->c.mss?e->c.mss:TCP_TX_DEFAULT_MSS;
+    unsigned bytes=e->tx.used>mss?mss:e->tx.used;
     memcpy(peer,e->route,6);
     tcp_send(&retrans,24,(const char *)e->tx_data,bytes);
     ++e->tx.retries;e->tx.due_ms=now+tcp_tx_rto(e->tx.retries);
@@ -990,10 +997,12 @@ static void inet_connect_poll(struct inet_endpoint *e){
     }
     if(t&&(t[13]&0x12)==0x12&&be32(t+8)==e->c.seq+1){
         e->c.ack=be32(t+4)+1;++e->c.seq;
+        e->c.mss=(uint16_t)tcp_tx_peer_mss(t+20,h-20);
         e->tx=(struct tcp_tx_state){.base=e->c.seq,.window=be16(t+14),.write_epoch=1};
         memcpy(peer,e->route,6);tcp_send(&e->c,16,NULL,0);
         e->connecting=false;e->connect_due_ms=0;
-        print("TCP nonblocking connected dest=");number(e->c.dest);print(" port=");number(e->c.dst_port);print("\n");
+        print("TCP nonblocking connected dest=");number(e->c.dest);print(" port=");number(e->c.dst_port);
+        print(" mss=");number(e->c.mss);print(" rx_window=");number(e->c.rx_window);print("\n");
         return;
     }
     uint64_t now;
@@ -1037,6 +1046,7 @@ static void inet_poll(struct inet_endpoint *e) {
         if (t[13]&1) { ++c->ack; e->eof=true; }
         ++e->read_epoch;
     }
+    c->rx_window=(uint16_t)(sizeof(e->buf)-e->used);
     memcpy(peer,e->route,6);
     tcp_send(c,16,NULL,0);
     inet_tx_retry(e);
@@ -1074,10 +1084,14 @@ int inet_send(struct inet_endpoint *e,const uint8_t *data,size_t n) {
         unsigned room=tcp_tx_room(&e->tx);
         if(!room)return -11;
         if(n>room)n=room;
-        if(n>TCP_TX_SEGMENT)n=TCP_TX_SEGMENT;
+        unsigned mss=e->c.mss?e->c.mss:TCP_TX_DEFAULT_MSS;
+        if(n>mss)n=mss;
+        e->c.rx_window=(uint16_t)(sizeof(e->buf)-e->used);
         memcpy(e->tx_data+e->tx.used,data,n);
         e->tx.used+=(uint16_t)n;
         tcp_send(&e->c,24,(const char *)data,n);
+        static bool segment_reported;
+        if(n>512&&!segment_reported){segment_reported=true;print("BASICOS_TCP_LARGE_SEGMENT bytes=");number(n);print("\n");}
         e->c.seq+=(uint32_t)n;
         inet_tx_arm(e);
     }
@@ -1102,7 +1116,17 @@ int inet_recv(struct inet_endpoint *e,uint8_t *data,size_t n,bool peek) {
     if(n)memcpy(data,e->buf,n);
     if (!peek) {
         if(e->udp){e->used=0;e->datagram_ready=false;}
-        else{e->used-=n;memmove(e->buf,e->buf+n,e->used);}
+        else{
+            e->used-=n;memmove(e->buf,e->buf+n,e->used);
+            /* Re-open the actual advertised receive window when the app
+               drains it. A zero window cannot strand the peer indefinitely. */
+            unsigned window=sizeof(e->buf)-e->used,prior=e->c.rx_window;
+            unsigned mss=e->c.mss?e->c.mss:TCP_TX_DEFAULT_MSS;
+            if(n&&!e->eof&&window>prior&&(window-prior>=mss||prior<mss)){
+                e->c.rx_window=(uint16_t)window;memcpy(peer,e->route,6);
+                tcp_send(&e->c,16,NULL,0);
+            }
+        }
     }
     return n;
 }
