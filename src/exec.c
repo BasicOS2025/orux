@@ -14929,6 +14929,10 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                 if (next>=0xbe)
                     value=(uint64_t)(int64_t)(width==1?(int8_t)value:(int16_t)value);
                 r[dest]=(rex&8)?value:(uint32_t)value;
+            } else if (next==0x77) { /* EMMS: empty the architectural x87/MMX tag word. */
+                uint8_t *fx=vm->cpu.fx_legacy;
+                if((le16(fx+2)&0x3f)&~le16(fx))break;
+                fx[4]=0; /* FXSAVE abridged tag: every register is now empty. */
             } else if (next==0xa2) {
                 uint32_t eax=(uint32_t)r[AX],ebx,ecx=(uint32_t)r[CX],edx;
                 __asm__ volatile("cpuid" : "+a"(eax),"=b"(ebx),"+c"(ecx),"=d"(edx));
