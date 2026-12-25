@@ -42,3 +42,28 @@ variant of the register-compatible family. The exact VirtualBox
 Am79C973 model and physical hardware were not yet tested; neither was
 a real Chrome website or YouTube playback in this test.
 
+
+## Actual VirtualBox FAST III and external HTTPS (December 25)
+
+The exact Am79C973 VirtualBox NAT model was then tested on the owner's Windows
+computer in a separate disposable 384 MiB, single-vCPU guest. The existing
+LXQt test VM remained running, with its original configuration unchanged.
+A test-only boot image linked the same PCnet driver and V150 kernel objects
+and automatically ran the actual signed Debian curl 8.14.1 (8.14.1-2+deb13u7)
+and OpenSSL 3.5.9 from an isolated exFAT disk. The version probe exited zero.
+Both requests used the signed Debian CA bundle with explicit `--cacert`;
+neither disabled certificate verification nor used a host proxy. The serial
+log verified real DHCP `10.0.2.15`, DNS, TCP 443 and the following actual HTTPS
+responses:
+
+| URL | HTTP status | Downloaded bytes | Exit |
+|---|---:|---:|---:|
+| https://www.google.com/ | 200 | 90,652 | 0 |
+| https://example.com/ | 200 | 577 | 0 |
+
+All socket and IPv4 endpoint allocations returned to zero. The probe finished
+successfully and only the disposable network-test VM was powered off;
+its disk, ISO and serial evidence were retained. This verifies actual
+VirtualBox PCnet-FAST III external network functionality with real curl.
+It is not proof of Chrome UI, Google search, YouTube playback, or physical
+PCnet hardware. The graphical LXQt/Chrome test remains a separate step.
