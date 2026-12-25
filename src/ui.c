@@ -5,6 +5,7 @@
 #include "guest_disk.h"
 #include "ui_scale.h"
 #include "ui_window.h"
+#include "native_bytes.h"
 
 struct lxqt_panel_config { uint32_t plugins; uint16_t thickness; uint8_t edge, valid; };
 extern bool basicos_lxqt_defaults(struct lxqt_panel_config *);
@@ -2766,7 +2767,8 @@ void ui_draw(void) {
     }
 present:
     if (fb.width==WIDTH&&fb.height==HEIGHT) {
-        for (unsigned y=0;y<HEIGHT;++y) memcpy(fb.base+y*fb.pitch,canvas+y*WIDTH,WIDTH*4);
+        /* Retain byte-path stores to display apertures; calibration is for RAM. */
+        for (unsigned y=0;y<HEIGHT;++y) native_copy_bytes(fb.base+y*fb.pitch,canvas+y*WIDTH,WIDTH*4);
     } else {
         for (unsigned y=0;y<fb.height;++y)
             for (unsigned x=0;x<fb.width;++x)
@@ -2788,7 +2790,7 @@ void ui_lxqt_boot_tick(void){
     unsigned x0=(BOOT_LINE_X*fb.width+WIDTH-1)/WIDTH,x1=((BOOT_LINE_X+BOOT_LINE_W)*fb.width+WIDTH-1)/WIDTH;
     unsigned y0=(BOOT_LINE_Y*fb.height+HEIGHT-1)/HEIGHT,y1=((BOOT_LINE_Y+BOOT_LINE_H)*fb.height+HEIGHT-1)/HEIGHT;
     if(fb.width==WIDTH&&fb.height==HEIGHT){
-        for(unsigned y=y0;y<y1;y++)memcpy(fb.base+y*fb.pitch+x0,canvas+y*WIDTH+x0,(x1-x0)*4);
+        for(unsigned y=y0;y<y1;y++)native_copy_bytes(fb.base+y*fb.pitch+x0,canvas+y*WIDTH+x0,(x1-x0)*4);
     }else for(unsigned y=y0;y<y1;y++)for(unsigned x=x0;x<x1;x++)
         fb.base[y*fb.pitch+x]=canvas[(y*HEIGHT/fb.height)*WIDTH+x*WIDTH/fb.width];
 #endif

@@ -3,6 +3,9 @@
 #include "ramzip.h"
 #include "guest_disk.h"
 #include "native_bytes.h"
+#ifdef __x86_64__
+#include <cpuid.h>
+#endif
 
 #define COM1 0x3f8
 static struct file boot_files[40];
@@ -12,7 +15,57 @@ static char line[1024];
 static unsigned line_len;
 extern char kernel_start[], kernel_end[];
 
+#ifdef __x86_64__
+static bool copy_wide,fill_wide;
+/* Keep the existing byte path on CPUs where it wins (including ERMS).
+ * Calibrate at boot using bounded, pre-touched private kernel RAM.
+ * A different hypervisor may implement REP differently. */
+static uint8_t byte_probe_src[256*1024+64] __attribute__((aligned(64)));
+static uint8_t byte_probe_dst[256*1024+64] __attribute__((aligned(64)));
+static uint64_t byte_probe_ticks(void){
+    uint32_t hi,lo;
+    __asm__ volatile("lfence; rdtsc":"=a"(lo),"=d"(hi)::"memory");
+    return ((uint64_t)hi<<32)|lo;
+}
+static uint64_t byte_probe_trial(bool fill,bool wide){
+    uint64_t start=byte_probe_ticks();
+    const size_t n=sizeof(byte_probe_src)-64;
+    for(unsigned i=0;i<4;i++){
+        if(fill){
+            if(wide)native_fill_wide(byte_probe_dst+5,(int)i,n-3);
+            else native_fill_bytes(byte_probe_dst+5,(int)i,n-3);
+        }else{
+            if(wide)native_copy_wide(byte_probe_dst+5,byte_probe_src+3,n-3);
+            else native_copy_bytes(byte_probe_dst+5,byte_probe_src+3,n-3);
+        }
+    }
+    uint64_t end=byte_probe_ticks();
+    return end>start?end-start:0;
+}
+static void native_byte_calibrate(void){
+    unsigned a,b,c,d;
+    if(!__get_cpuid(1,&a,&b,&c,&d)||!(d&(1u<<4)))return;
+    native_fill_bytes(byte_probe_src,0xa5,sizeof(byte_probe_src));
+    native_fill_bytes(byte_probe_dst,0x5a,sizeof(byte_probe_dst));
+    for(unsigned mode=0;mode<2;mode++){
+        uint64_t byte_best=UINT64_MAX,wide_best=UINT64_MAX;
+        for(unsigned r=0;r<4;r++){
+            uint64_t x,y;
+            if(r&1){y=byte_probe_trial(mode,true);x=byte_probe_trial(mode,false);}
+            else{x=byte_probe_trial(mode,false);y=byte_probe_trial(mode,true);}
+            if(!x||!y)return;
+            if(x<byte_best)byte_best=x;
+            if(y<wide_best)wide_best=y;
+        }
+        if(mode)fill_wide=native_wide_faster(byte_best,wide_best);
+        else copy_wide=native_wide_faster(byte_best,wide_best);
+    }
+}
+#endif
 void *memcpy(void *dst, const void *src, size_t n) {
+#ifdef __x86_64__
+    if(copy_wide&&n>=256)return native_copy_wide(dst,src,n);
+#endif
     return native_copy_bytes(dst,src,n);
 }
 void *memmove(void *dst, const void *src, size_t n) {
@@ -23,6 +76,9 @@ void *memmove(void *dst, const void *src, size_t n) {
     return dst;
 }
 void *memset(void *dst, int c, size_t n) {
+#ifdef __x86_64__
+    if(fill_wide&&n>=256)return native_fill_wide(dst,c,n);
+#endif
     return native_fill_bytes(dst,c,n);
 }
 int memcmp(const void *a, const void *b, size_t n) {
@@ -608,6 +664,11 @@ void kernel_main(uintptr_t mb, uint32_t magic) {
     serial_init();
     if (magic!=0x36d76289) { print("Multiboot2 gerekli.\n"); return; }
     disk_boot_metrics("kernel-entry");
+#ifdef __x86_64__
+    native_byte_calibrate();
+    print("BASICOS_NATIVE_COPY_MODE ");print(copy_wide?"wide":"byte");
+    print(" FILL ");print(fill_wide?"wide":"byte");print("\n");
+#endif
     struct framebuffer display=boot_info(mb);
     usb_init();
     if (!installing) { disk_load_apps(); (void)config_load(); disk_restore_packages(); hardware_scan(); }
