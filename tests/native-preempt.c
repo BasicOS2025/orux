@@ -31,13 +31,14 @@ struct context {
     struct irq_frame frame;
     uint8_t fx[512] __attribute__((aligned(16)));
     uint64_t fs;
-    unsigned ticks;
+    unsigned ticks,syscalls,rejected;
+    bool dead;
 };
 static struct context tasks[2];
 static uint64_t orig_cr3,orig_fs;
 static unsigned ticks;
 extern _Noreturn void native_preempt_enter(struct irq_frame *);
-extern void native_preempt_irq(void);
+extern void native_preempt_irq(void),native_preempt_syscall(void),native_preempt_pf(void);
 extern const uint8_t native_preempt_user_start[],native_preempt_user_end[];
 static inline void outb(uint16_t p,uint8_t v){__asm__ volatile("outb %0,%1"::"a"(v),"Nd"(p));}
 static inline uint8_t inb(uint16_t p){uint8_t v;__asm__ volatile("inb %1,%0":"=a"(v):"Nd"(p));return v;}
@@ -62,6 +63,8 @@ static void install_tables(void){
     __asm__ volatile("lgdt %0; mov $0x28,%%ax; ltr %%ax"::"m"(gd):"rax","memory");
     uint64_t handler=(uintptr_t)native_preempt_irq;
     idt[32]=(struct idt_gate){(uint16_t)handler,8,0,0x8e,(uint16_t)(handler>>16),(uint32_t)(handler>>32),0};
+    handler=(uintptr_t)native_preempt_pf;
+    idt[14]=(struct idt_gate){(uint16_t)handler,8,0,0x8e,(uint16_t)(handler>>16),(uint32_t)(handler>>32),0};
     struct table_ptr id={sizeof(idt)-1,(uintptr_t)idt};
     __asm__ volatile("lidt %0"::"m"(id):"memory");
 }
@@ -122,6 +125,7 @@ void native_preempt_tick(struct irq_frame *f){
     bytes(&old->frame,f,sizeof(*f));fxsave(old);
     old->fs=rdmsr(0xc0000100);
     ++old->ticks;++ticks;
+    value_put(data_page[current]+32,old->ticks);
     uint64_t count=value_at(data_page[current]+8),expected=value_at(data_page[current]);
     if(value_at(data_page[current]+16))fail("register/TLS/stack canary");
     if(count&&(old->frame.r12!=expected||value_at(old->fx+160)!=expected||
@@ -130,30 +134,69 @@ void native_preempt_tick(struct irq_frame *f){
     outb(0x20,0x20);
     if(ticks==40){
         for(unsigned i=0;i<2;i++){
-            if(tasks[i].ticks!=20||!value_at(data_page[i]+8)||value_at(data_page[i]+16))fail("fairness/progress");
+#ifdef NATIVE_PREEMPT_FAULT_TEST
+            if((i==0&&(tasks[i].dead||tasks[i].ticks!=36))||(i==1&&(!tasks[i].dead||tasks[i].ticks!=4)))
+                fail("fault containment/fairness");
+#else
+            if(tasks[i].dead||tasks[i].ticks!=20)fail("fairness");
+#endif
+            if(!value_at(data_page[i]+8)||value_at(data_page[i]+16)||!tasks[i].syscalls||tasks[i].rejected!=1)fail("progress/syscall");
+
             str("NATIVE_PREEMPT_TASK ");hex(i+1);str(" TICKS ");hex(tasks[i].ticks);
-            str(" COUNT ");hex(value_at(data_page[i]+8));put('\n');
+            str(" COUNT ");hex(value_at(data_page[i]+8));str(" SYSCALLS ");hex(tasks[i].syscalls);put('\n');
         }
         if(value_at(data_page[0])==value_at(data_page[1]))fail("private memory");
         outb(0x21,0xff);
         __asm__ volatile("mov %0,%%cr3"::"r"(orig_cr3):"memory");
         wrmsr(0xc0000100,orig_fs);
-        str("NATIVE_PREEMPT_GPR_TLS_SSE_STACK_OK\nNATIVE_PREEMPT_PRIVATE_CR3_OK\nNATIVE_PREEMPT_ALL_OK\n");
+        str("NATIVE_PREEMPT_GPR_TLS_SSE_STACK_OK\nNATIVE_PREEMPT_PRIVATE_CR3_OK\nNATIVE_PREEMPT_SYSCALL_ISOLATION_OK\n");
+#ifdef NATIVE_PREEMPT_FAULT_TEST
+        str("NATIVE_PREEMPT_HEALTHY_TASK_CONTINUED_OK\n");
+#endif
+        str("NATIVE_PREEMPT_ALL_OK\n");
         stop(0x10);
     }
-    current^=1u;
+    if(!tasks[current^1u].dead)current^=1u;
     struct context *next=&tasks[current];
     switch_user_pages(current);
     wrmsr(0xc0000100,next->fs);
     fxrestore(next);
     bytes(f,&next->frame,sizeof(*f));
 }
+/* The test syscall entry masks IF. A checked fixed-buffer write and getpid
+   never schedule or dereference unchecked user pointers. */
+long native_preempt_dispatch(uint64_t nr,uint64_t a,uint64_t b,uint64_t c){
+    uint64_t flags;__asm__ volatile("pushfq;popq %0":"=r"(flags));
+    if((flags&0x200)||tasks[current].dead)fail("syscall interrupt/dead task");
+    struct context *t=&tasks[current];
+    if(nr==39){++t->syscalls;return (long)(1001+current);}
+    if(nr!=1)return -38;
+    if(a!=1)return -9;
+    if(b<USER_DATA||b>USER_DATA+4096||c>64||c>USER_DATA+4096-b){++t->rejected;return -14;}
+    ++t->syscalls;
+    for(uint64_t i=0;i<c;i++)put((char)data_page[current][b-USER_DATA+i]);
+    return (long)c;
+}
+struct pf_frame {uint64_t gprs[15],error,ip,cs,flags,sp,ss;};
+struct irq_frame *native_preempt_fault(struct pf_frame *f){
+    uint64_t addr;__asm__ volatile("mov %%cr2,%0":"=r"(addr));
+#ifdef NATIVE_PREEMPT_FAULT_TEST
+    if(current==1&&!tasks[1].dead&&tasks[1].ticks==4&&(f->cs&3)==3&&(f->error&7)==5&&addr==0x100000){
+        tasks[1].dead=true;
+        str("NATIVE_PREEMPT_FAULTY_TASK_TERMINATED\n");
+        current=0;switch_user_pages(0);
+        wrmsr(0xc0000100,tasks[0].fs);fxrestore(&tasks[0]);
+        return &tasks[0].frame;
+    }
+#endif
+    (void)f;(void)addr;fail("unexpected page fault");
+}
 void kernel_main(uintptr_t mb,uint32_t magic){
     (void)mb;
     outb(0x3f9,0);outb(0x3fb,0x80);outb(0x3f8,1);outb(0x3f9,0);outb(0x3fb,3);outb(0x3fa,0xc7);outb(0x3fc,0x0b);
     if(magic!=0x36d76289)fail("boot");
     unsigned a,b,c,d;
-    if(!__get_cpuid(0x80000001,&a,&b,&c,&d)||!(d&(1u<<20)))fail("NX unavailable");
+    if(!__get_cpuid(0x80000001,&a,&b,&c,&d)||(!(d&(1u<<20))||!(d&(1u<<11))))fail("NX/SYSCALL unavailable");
     if(!__get_cpuid(1,&a,&b,&c,&d)||!(d&(1u<<24))||!(d&(1u<<26)))fail("SSE2/FXSAVE unavailable");
     __asm__ volatile("mov %%cr3,%0":"=r"(orig_cr3));orig_fs=rdmsr(0xc0000100);
     size_t n=(size_t)(native_preempt_user_end-native_preempt_user_start);
@@ -163,12 +206,20 @@ void kernel_main(uintptr_t mb,uint32_t magic){
     for(unsigned i=0;i<2;i++){
         uint64_t canary=UINT64_C(0x12345678abcde001)+i;
         value_put(data_page[i],canary);value_put(data_page[i]+64+i*64,canary);
+        value_put(data_page[i]+24,1001+i);
+#ifdef NATIVE_PREEMPT_FAULT_TEST
+        value_put(data_page[i]+40,i==1);
+#endif
+        const char msg[]="NATIVE_PREEMPT_SYSCALL_OK\n";
+        bytes(data_page[i]+256,msg,sizeof(msg)-1);
         tasks[i].fs=USER_DATA+64+i*64;
         tasks[i].frame.ip=USER_CODE;tasks[i].frame.cs=0x23;tasks[i].frame.flags=0x202;
         tasks[i].frame.sp=USER_STACK+4096-16;tasks[i].frame.ss=0x1b;
         fxsave(&tasks[i]);
     }
-    wrmsr(0xc0000080,rdmsr(0xc0000080)|UINT64_C(0x800));
+    wrmsr(0xc0000080,rdmsr(0xc0000080)|UINT64_C(0x801));
+    wrmsr(0xc0000081,(UINT64_C(0x10)<<48)|(UINT64_C(8)<<32));
+    wrmsr(0xc0000082,(uintptr_t)native_preempt_syscall);wrmsr(0xc0000084,0x700);
     switch_user_pages(0);wrmsr(0xc0000100,tasks[0].fs);fxrestore(&tasks[0]);
     setup_timer();str("NATIVE_PREEMPT_BEGIN\n");native_preempt_enter(&tasks[0].frame);
 }
