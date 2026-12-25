@@ -229,6 +229,7 @@ struct vm {
     unsigned linux_thread_count, linux_current_thread;
     bool elf_child_process,elf_chrome_zygote,elf_execed_since_fork;
     uint64_t process_retired,elf_start_ticks;
+    uint64_t elf_peak_rss_kib,elf_children_retired,elf_children_peak_kib;
     /* Bounded I/O response credits; never alter wall-clock time. */
     unsigned net_io_credit,net_thread_credit,net_preferred_tid,ui_io_credit;
     unsigned elf_session_id,elf_process_group,elf_pending_fatal;
@@ -1667,6 +1668,41 @@ static int elf_discard_high(struct vm *vm,uint64_t start,uint64_t length) {
    backing. Sparse PROT_NONE reservations and shared mappings don't consume
    additional private data. Lowering a limit below current usage is allowed;
    subsequent growth is denied. */
+/* The native interpreter exposes one virtual nanosecond per retired
+   instruction (same clock as CLOCK_PROCESS/THREAD_CPUTIME_ID). Resident
+   accounting includes committed low image/stack and actual high backing,
+   not sparse virtual reservations. Sample before paths that can shrink. */
+static void elf_usage_sample(struct vm *vm){
+    if(!vm->elf_space||!vm->elf_dynamic||vm->elf_map_next<vm->base)return;
+    uint64_t used=vm->elf_map_next-vm->base+ELF_STACK_BYTES;
+    for(unsigned i=0;i<vm->elf_space->backing_count;i++){
+        const struct elf_backing *b=&vm->elf_space->backing[i];
+        if(b->bytes)used+=b->end-b->start;
+    }
+    uint64_t kib=(used+1023)/1024;
+    if(kib>vm->elf_peak_rss_kib)vm->elf_peak_rss_kib=kib;
+}
+static uint64_t elf_usage_sum(uint64_t a,uint64_t b){return UINT64_MAX-a<b?UINT64_MAX:a+b;}
+static uint64_t elf_usage_child_ns(const struct vm *child){
+    return elf_usage_sum(child->process_retired,child->elf_children_retired);
+}
+static uint64_t elf_usage_child_peak(const struct vm *child){
+    return child->elf_peak_rss_kib>child->elf_children_peak_kib?child->elf_peak_rss_kib:child->elf_children_peak_kib;
+}
+static void elf_usage_reap(struct vm *parent,const struct vm *child){
+    parent->elf_children_retired=elf_usage_sum(parent->elf_children_retired,elf_usage_child_ns(child));
+    uint64_t peak=elf_usage_child_peak(child);
+    if(peak>parent->elf_children_peak_kib)parent->elf_children_peak_kib=peak;
+}
+static void elf_rusage_export(uint8_t *out,uint64_t ns,uint64_t peak){
+    /* 64-bit struct rusage. There is no separately charged guest kernel
+       instruction clock. Untracked optional accounting fields are zero;
+       never copy or infer host process usage. */
+    memset(out,0,144);
+    put_pointer(out,ns/1000000000,8);
+    put_pointer(out+8,(ns%1000000000)/1000,8);
+    put_pointer(out+32,peak,8);
+}
 static bool elf_data_growth_allowed(const struct vm *vm,uint64_t extra){
     if(!extra||!vm->data_limit_set||vm->data_soft_limit==UINT64_MAX)return true;
     uint64_t used=vm->elf_map_next-vm->base;
@@ -8018,6 +8054,7 @@ static void elf_spill_trim(struct vm *vm){
 static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_slot *slot,
                             uint8_t *old_physical,size_t old_bytes,bool *consumed) {
     if(consumed)*consumed=false;
+    elf_usage_sample(forked);
     if(!elf_watch_can_copy(forked->elf_space))return false;
 #ifndef __x86_64__
     (void)old_bytes;
@@ -8252,6 +8289,10 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
 #endif
     memset(task,0,sizeof(*task));
     task->pid=forked->pid;task->elf_start_ticks=forked->elf_start_ticks;task->pid_namespace=forked->pid_namespace;
+    task->process_retired=forked->process_retired;task->cpu.retired=forked->cpu.retired;
+    task->elf_peak_rss_kib=forked->elf_peak_rss_kib;
+    task->elf_children_retired=forked->elf_children_retired;
+    task->elf_children_peak_kib=forked->elf_children_peak_kib;
     task->elf_session_id=forked->elf_session_id;task->elf_process_group=forked->elf_process_group;
     task->pid_local=forked->pid_local;task->parent_pid=forked->parent_pid;
     task->parent_visible_pid=forked->parent_visible_pid;task->cpu.tid=guest_pid(task);
@@ -8450,6 +8491,7 @@ static void renderer_step(struct render_slot *slot) {
         }
         return;
     }
+    elf_usage_sample(task);
     print("ELF child ");number(task->pid);print(" free KiB ");number((task->elf_map_limit-task->elf_map_next)>>10);print("\n");
     print("ELF renderer ended at ");print_guest_address(task->instruction_start);
     const uint8_t *op=read_memory(task,task->instruction_start,8);
@@ -8605,6 +8647,8 @@ static bool elf_pid_slot_available(unsigned index){
     return true;
 }
 static void elf_child_identity(struct vm *child,const struct vm *parent,unsigned pid,bool newpid){
+    child->process_retired=child->cpu.retired=0;child->elf_peak_rss_kib=0;
+    child->elf_children_retired=child->elf_children_peak_kib=0;
     child->pid=pid;child->elf_execed_since_fork=false;child->elf_pending_fatal=0;render_slots[pid-2].generation=++elf_process_generation;
     child->net_io_credit=child->net_thread_credit=child->net_preferred_tid=child->ui_io_credit=0;
     child->elf_start_ticks=elf_proc_start_ticks();child->parent_pid=parent->pid;child->parent_visible_pid=guest_pid(parent);
@@ -8884,13 +8928,18 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
 /* A pre-exec scratch child may exit before it ever acquired a scheduled
    address space. Retain only its actual numeric credentials until wait,
    never the abandoned scratch pointers. */
-static void elf_scratch_zombie_identity(struct render_slot *slot,const struct vm *child){
+static void elf_scratch_zombie_identity(struct render_slot *slot,struct vm *child){
     if(slot->active)return;
+    elf_usage_sample(child);
     memset(&slot->task,0,sizeof(slot->task));
     slot->task.pid=child->pid;slot->task.pid_namespace=child->pid_namespace;
     slot->task.pid_local=child->pid_local;slot->task.parent_pid=child->parent_pid;
     slot->task.parent_visible_pid=child->parent_visible_pid;slot->task.userns=child->userns;
     slot->task.elf_process_group=child->elf_process_group;slot->task.elf_session_id=child->elf_session_id;
+    slot->task.process_retired=child->process_retired;
+    slot->task.elf_children_retired=child->elf_children_retired;
+    slot->task.elf_peak_rss_kib=child->elf_peak_rss_kib;
+    slot->task.elf_children_peak_kib=child->elf_children_peak_kib;
 }
 static int elf_shared_vfork(struct vm *parent,uint64_t flags,uint64_t stack,uint64_t tls){
     static struct vm child;
@@ -11769,6 +11818,8 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     r[AX]=(uint64_t)(int64_t)-38;continue;
                 }
                 uint64_t fd_trace_nr=r[AX],fd_trace_a0=r[DI],fd_trace_a1=r[SI];
+                if(fd_trace_nr==11||fd_trace_nr==12||fd_trace_nr==25||fd_trace_nr==59||fd_trace_nr==322)
+                    elf_usage_sample(vm);
 #ifdef ORUX_TRACE_ELF
                 if(vm->elf_path&&eq(vm->elf_path,"/usr/bin/lxqt-session")){
                     static unsigned session_child_trace,session_parent_trace;
@@ -11987,12 +12038,13 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     /* waitid on a PID or a generation-checked child pidfd. */
                     uint64_t kind=r[DI],id=r[SI],options=r[10];
                     uint8_t *info=r[DX]?memory(vm,r[DX],128):NULL;
+                    uint8_t *usage=r[8]?memory(vm,r[8],144):NULL;
                     const struct elf_file *pidfile=kind==3&&id>=3&&id<ELF_FD_LIMIT&&vm->linux_files[id-3].open?
                         &vm->linux_files[id-3]:NULL;
                     if(kind==3&&(!pidfile||!pidfile->pidfd_slot))r[AX]=(uint64_t)(int64_t)-9;
                     else if((kind!=0&&kind!=1&&kind!=3)||!(options&4)||(options&~UINT64_C(0x01000005))||
                        (kind==1&&(!id||id>INT32_MAX)))r[AX]=(uint64_t)(int64_t)-22;
-                    else if((r[DX]&&!info)||r[8])r[AX]=(uint64_t)(int64_t)(r[8]?-38:-14);
+                    else if((r[DX]&&!info)||(r[8]&&!usage))r[AX]=(uint64_t)(int64_t)-14;
                     else {
                         struct render_slot *found=NULL;
                         for(unsigned k=0;k<RENDER_SLOTS;k++){
@@ -12025,7 +12077,9 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                                 put_u32(info+20,guest_uid(vm));
                                 put_u32(info+24,(found->status&127)?found->status&127:found->status>>8);
                             }
+                            if(usage)elf_rusage_export(usage,elf_usage_child_ns(&found->task),elf_usage_child_peak(&found->task));
                             if(!(options&UINT64_C(0x01000000))){
+                                elf_usage_reap(vm,&found->task);
                                 arena_retire(found->arena_storage,found->arena_bytes);
                                 found->arena_storage=NULL;found->arena_bytes=0;
                                 found->pid=0;found->parent_pid=0;found->pid_for_parent=0;found->wait_group=0;
@@ -12046,8 +12100,9 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                        currently has no stopped/continued state to report. */
                     int32_t pid=(int32_t)r[DI];
                     uint8_t *result=r[SI]?memory(vm,r[SI],4):NULL;
+                    uint8_t *usage=r[10]?memory(vm,r[10],144):NULL;
                     unsigned group=pid==0?vm->elf_process_group:pid<-1?(unsigned)-(int64_t)pid:0;
-                    if (r[DX]&~UINT64_C(11)||r[10]) r[AX]=(uint64_t)(int64_t)-38;
+                    if (r[DX]&~UINT64_C(11)) r[AX]=(uint64_t)(int64_t)-38;
                     else {
                         struct render_slot *found=NULL;
                         for (unsigned k=0;k<RENDER_SLOTS;k++) {
@@ -12072,9 +12127,11 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                                 }
                                 continue;
                             }
-                        } else if (r[SI]&&!result) r[AX]=(uint64_t)(int64_t)-14;
+                        } else if ((r[SI]&&!result)||(r[10]&&!usage)) r[AX]=(uint64_t)(int64_t)-14;
                         else {
                             if (result) put_u32(result,found->status);
+                            if(usage)elf_rusage_export(usage,elf_usage_child_ns(&found->task),elf_usage_child_peak(&found->task));
+                            elf_usage_reap(vm,&found->task);
                             r[AX]=found->pid_for_parent;
                             arena_retire(found->arena_storage,found->arena_bytes);
                             found->arena_storage=NULL;found->arena_bytes=0;
@@ -13383,6 +13440,19 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         }
                         if (zone) memset(zone,0,8);
                         r[AX]=0;
+                    }
+                } else if(r[AX]==98&&vm->elf_dynamic) { /* getrusage */
+                    int who=(int32_t)r[DI];
+                    if(who!=-1&&who!=0&&who!=1)r[AX]=(int64_t)-22;
+                    else {
+                        uint8_t *out=memory(vm,r[SI],144);
+                        if(!out)r[AX]=(int64_t)-14;
+                        else {
+                            elf_usage_sample(vm);
+                            uint64_t ns=who==-1?vm->elf_children_retired:who==1?vm->cpu.retired:vm->process_retired;
+                            uint64_t peak=who==-1?vm->elf_children_peak_kib:vm->elf_peak_rss_kib;
+                            elf_rusage_export(out,ns,peak);r[AX]=0;
+                        }
                     }
                 } else if (r[AX]==228&&(r[DI]==2||r[DI]==3)) {
                     /* Virtual CPU time at one nanosecond per interpreted instruction. */
