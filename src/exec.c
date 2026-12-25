@@ -862,18 +862,20 @@ static void elf_wayland_frame(void *context,const uint8_t *pixels,unsigned width
     if(layer){
         struct orux_wl *w=&wayland_connections[sock->wayland-1].state;
         if(!pixels){ui_guest_wayland_drop_surface((unsigned)(sock-elf_sockets)+1,w->frame_surface);return;}
-        ui_guest_wayland_layer(pixels,width,height,stride,x,y,logical_width,logical_height,opaque,
+        bool accepted=ui_guest_wayland_layer(pixels,width,height,stride,x,y,logical_width,logical_height,opaque,
                               (unsigned)(sock-elf_sockets)+1,w->frame_surface,w->frame_layer,orux_wl_toplevel_root(w,w->frame_surface),w->frame_cropped?&w->frame_viewport:NULL);
+        orux_wl_report_frame_result(w,accepted);if(!accepted){print("Wayland layer backing rejected\n");return;}
     }
     else {
         unsigned id=(unsigned)(sock-elf_sockets)+1;
         struct orux_wl *w=&wayland_connections[sock->wayland-1].state;
         if(!pixels){ui_guest_wayland_drop_window(id,w->frame_surface);wayland_guest_sync_toplevel();return;}
         unsigned state=orux_wl_toplevel_state(w,w->frame_surface);
-        if(!ui_guest_wayland_frame(pixels,width,height,stride,opaque,id,w->frame_surface,
+        bool accepted=ui_guest_wayland_frame(pixels,width,height,stride,opaque,id,w->frame_surface,
                                   w->frame_decoration==ORUX_WL_SSD,
                                   (state&ORUX_WL_MAXIMIZED)!=0,(state&ORUX_WL_MINIMIZED)!=0,
-                                  w->frame_title[0]?w->frame_title:sock->client_title,w->frame_cropped?&w->frame_viewport:NULL))return;
+                                  w->frame_title[0]?w->frame_title:sock->client_title,w->frame_cropped?&w->frame_viewport:NULL);
+        orux_wl_report_frame_result(w,accepted);if(!accepted){print("Wayland window backing rejected\n");return;}
         wayland_guest_sync_toplevel();
     }
     orux_wl_set_frame_time(&wayland_connections[sock->wayland-1].state,wayland_time());
@@ -5010,6 +5012,7 @@ static int elf_unix_socket(struct vm *vm,uint64_t *r) {
                 wayland_connections[index].trace_count=0;
                 orux_wl_init(&wayland_connections[index].state);
                 orux_wl_viewport_enable(&wayland_connections[index].state,elf_viewport_snapshot_allocate,elf_viewport_snapshot_release);
+                orux_wl_require_frame_result(&wayland_connections[index].state,true);
                 orux_wl_external_focus(&wayland_connections[index].state,true);
                 orux_wl_window_actions(&wayland_connections[index].state,elf_wayland_window_action);
                 orux_wl_clipboard_enable(&wayland_connections[index].state,elf_wayland_clip_set,elf_wayland_clip_receive,

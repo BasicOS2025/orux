@@ -6,7 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 static struct orux_wl w;
-static uint8_t pixels[64],events[8192];static unsigned used,frames,bytes_live;static bool deny_alloc;
+static uint8_t pixels[64],events[8192];static unsigned used,frames,bytes_live;static bool deny_alloc,deny_frame;
 static uint32_t rendered[4];static struct ui_scale_axis map[2];
 static void put(uint8_t *p,uint32_t v){for(unsigned i=0;i<4;i++)p[i]=(uint8_t)(v>>(i*8));}
 static void *alloc_snapshot(size_t n){if(deny_alloc)return NULL;void *p=malloc(n);if(p)bytes_live+=(unsigned)n;return p;}
@@ -16,6 +16,8 @@ static bool emit(void *c,const uint8_t *p,size_t n){(void)c;if(n>sizeof(events)-
 static void frame(void *c,const uint8_t *p,unsigned width,unsigned height,unsigned stride,unsigned x,unsigned y,unsigned dw,unsigned dh,bool layer,bool opaque){
     (void)c;(void)x;(void)y;(void)dw;(void)dh;(void)layer;
     if(!p)return;
+    orux_wl_report_frame_result(&w,!deny_frame);
+    if(deny_frame)return;
     ++frames;
     if(w.frame_cropped){const struct orux_vp_geometry *g=&w.frame_viewport;ui_scale_bgra_rect_cache(p,width,height,stride,opaque,g->x,g->y,g->width,g->height,rendered,2,2,map);}
     else ui_scale_bgra_cache(p,width,height,stride,opaque,rendered,2,2,map);
@@ -33,7 +35,7 @@ static uint32_t get(const uint8_t *p){return (uint32_t)p[0]|(uint32_t)p[1]<<8|(u
 static bool error_seen(unsigned object,unsigned code){for(unsigned i=0;i+8<=used;){unsigned n=get(events+i+4)>>16;if(n<8||i+n>used)return false;if(get(events+i)==1&&(get(events+i+4)&65535)==0&&n>=20&&get(events+i+8)==object&&get(events+i+12)==code)return true;i+=n;}return false;}
 static bool pointer_motion(unsigned object,unsigned x,unsigned y){for(unsigned i=0;i+8<=used;){unsigned n=get(events+i+4)>>16;if(n<8||i+n>used)return false;if(get(events+i)==object&&(get(events+i+4)&65535)==2&&n==20&&get(events+i+12)==x&&get(events+i+16)==y)return true;i+=n;}return false;}
 static void setup(void){
-    deny_alloc=false;orux_wl_init(&w);orux_wl_viewport_enable(&w,alloc_snapshot,free_snapshot);used=frames=0;
+    deny_alloc=false;deny_frame=false;orux_wl_init(&w);orux_wl_viewport_enable(&w,alloc_snapshot,free_snapshot);used=frames=0;
     assert(req(1,1,(uint32_t[]){2},1,0,0));bind(1,"wl_compositor",3);bind(2,"wl_shm",4);bind(3,"xdg_wm_base",5);bind(11,"wp_viewporter",12);
     assert(req(3,0,(uint32_t[]){6},1,0,0));assert(req(5,2,(uint32_t[]){7,6},2,0,0));assert(req(7,1,(uint32_t[]){8},1,0,0));
     assert(req(6,6,0,0,0,0));assert(req(7,4,(uint32_t[]){w.serial},1,0,0));
@@ -96,4 +98,12 @@ int main(void){
     assert(orux_wl_pointer_surface(&w,6,400,300,true,0,123,emit,NULL)&&pointer_motion(31,256,256));
     orux_wl_release_surfaces(&w);assert(!bytes_live);
     puts("WAYLAND_VIEWPORT_POINTER_SCALE_OK");
+    setup();orux_wl_require_frame_result(&w,true);deny_frame=true;
+    assert(req(6,1,(uint32_t[]){10,0,0},3,0,0));assert(!req(6,6,0,0,0,0)&&error_seen(1,2)&&frames==0);
+    bool mapped=false;for(unsigned i=0;i<ORUX_WL_OBJECTS;i++)if(w.objects[i].id==6)mapped=w.objects[i].mapped;
+    assert(!mapped);orux_wl_release_surfaces(&w);assert(!bytes_live);
+    setup();orux_wl_require_frame_result(&w,true);
+    assert(req(6,1,(uint32_t[]){10,0,0},3,0,0));assert(req(6,6,0,0,0,0)&&frames==1);
+    orux_wl_release_surfaces(&w);assert(!bytes_live);
+    puts("WAYLAND_ACTUAL_BACKING_RESULT_OK");
 }

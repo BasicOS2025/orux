@@ -47,3 +47,20 @@ Require `Wayland SHM frame ready (toplevel)` and `BASICOS_VIEWPORT_GUEST_OK`,
 exit code zero and matching window-backing release lines. Sample screenshot
 pixels within each body/child, not just guest markers. These are real guest
 compositor tests; they are not a Chromium launch or a web playback claim.
+
+## Actual backing rejection
+
+The production callback explicitly reports whether the real UI backing accepted
+an update. A failed cache insertion no longer marks a new window mapped or
+reports a successful SHM frame. On resource exhaustion the compositor sends a
+fatal no-memory error and returns the existing EPROTO result; closing the
+connection releases both visible and retained content.
+
+Compile `tests/wayland-backing-guest.c` statically, install it on a disposable
+BasicOS test disk as `/usr/bin/backing-test`, and run it in the native recovery
+shell. It fills the eight demand-backed window slots, shows a magenta eighth
+window, and deliberately attempts a ninth. Expect `Wayland window backing
+rejected`, `BASICOS_BACKING_NINTH_REJECTED`, `BASICOS_BACKING_GUEST_OK` and exit
+zero. Capture the actual eighth-window screen and verify equal allocation and
+release totals. The test validates bounded failure, not an unlimited number of
+windows and not a Chrome launch.

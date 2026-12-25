@@ -224,7 +224,7 @@ void wayland_guest_toggle_maximize(void);
 bool wayland_guest_scan(uint8_t,bool);
 void wayland_guest_pointer(int,int,bool,unsigned);
 void wayland_guest_layer_pointer(unsigned,unsigned,int,int,unsigned);
-void ui_guest_wayland_layer(const uint8_t *,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,bool,unsigned,unsigned,unsigned,unsigned,const struct orux_vp_geometry *);
+bool ui_guest_wayland_layer(const uint8_t *,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,bool,unsigned,unsigned,unsigned,unsigned,const struct orux_vp_geometry *);
 void ui_guest_wayland_drop(unsigned);
 void ui_guest_wayland_drop_surface(unsigned,unsigned);
 void ui_guest_title(const char *);

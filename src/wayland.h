@@ -85,7 +85,7 @@ struct orux_wl {
     void (*snapshot_release)(void *,size_t);
     size_t snapshot_bytes;
     struct orux_vp_geometry frame_viewport;
-    bool frame_cropped;
+    bool frame_cropped,frame_result_required,frame_result;
 };
 typedef bool (*orux_wl_emit)(void *,const uint8_t *,size_t);
 typedef void (*orux_wl_frame)(void *,const uint8_t *,unsigned,unsigned,unsigned,
@@ -93,6 +93,8 @@ typedef void (*orux_wl_frame)(void *,const uint8_t *,unsigned,unsigned,unsigned,
 void orux_wl_init(struct orux_wl *);
 void orux_wl_viewport_enable(struct orux_wl *,void *(*)(size_t),void (*)(void *,size_t));
 void orux_wl_release_surfaces(struct orux_wl *);
+void orux_wl_require_frame_result(struct orux_wl *,bool);
+void orux_wl_report_frame_result(struct orux_wl *,bool);
 void orux_wl_external_focus(struct orux_wl *,bool);
 void orux_wl_window_actions(struct orux_wl *,orux_wl_window_action);
 void orux_wl_clipboard_enable(struct orux_wl *,orux_wl_clip_set,orux_wl_clip_receive,orux_wl_clip_sync,orux_wl_pipe_hold,orux_wl_pipe_release);

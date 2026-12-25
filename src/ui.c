@@ -774,18 +774,18 @@ void ui_guest_wayland_drop_surface(unsigned client,unsigned surface){
     if(layer_grab_client==client&&layer_grab_surface==surface)layer_grab_client=layer_grab_surface=0;
     ui_draw();
 }
-void ui_guest_wayland_layer(const uint8_t *pixels,unsigned w,unsigned h,unsigned stride,
+bool ui_guest_wayland_layer(const uint8_t *pixels,unsigned w,unsigned h,unsigned stride,
                             unsigned x,unsigned y,unsigned dw,unsigned dh,bool opaque,
                             unsigned client,unsigned surface,unsigned order,unsigned root,const struct orux_vp_geometry *crop) {
     if(!pixels||!w||!h||w>4096||h>4096||stride<w*4u||!dw||!dh||
-       x>800||y>600||dw>800-x||dh>600-y||!client||!surface||order>5)return;
+       x>800||y>600||dw>800-x||dh>600-y||!client||!surface||order>5)return false;
     unsigned slot=GUEST_LAYERS,free_slot=GUEST_LAYERS;
     for(unsigned i=0;i<GUEST_LAYERS;i++){
         if(guest_layers[i].client==client&&guest_layers[i].surface==surface){slot=i;break;}
         if(!guest_layers[i].client&&free_slot==GUEST_LAYERS)free_slot=i;
     }
     if(slot==GUEST_LAYERS)slot=free_slot;
-    if(slot==GUEST_LAYERS)return;
+    if(slot==GUEST_LAYERS)return false;
     struct guest_layer_state *entry=&guest_layers[slot];
     /* Orders 4/5 are client-local subsurfaces of an 800x600 body,
        not desktop layers; keep their coordinate space unchanged. */
@@ -795,17 +795,17 @@ void ui_guest_wayland_layer(const uint8_t *pixels,unsigned w,unsigned h,unsigned
         pw=ui_scaled_edge(x+dw,WIDTH,800)-px;
         ph=ui_scaled_edge(y+dh,HEIGHT,600)-py;
     }
-    if(!pw||!ph||pw>WIDTH||ph>HEIGHT)return;
+    if(!pw||!ph||pw>WIDTH||ph>HEIGHT)return false;
     unsigned count=pw*ph;
     bool changed=!entry->client||entry->x!=x||entry->y!=y||entry->w!=dw||entry->h!=dh||entry->order!=order||entry->root!=root||
         entry->px!=px||entry->py!=py||entry->pw!=pw||entry->ph!=ph;
     if(entry->client&&(entry->pw!=pw||entry->ph!=ph)){
         unsigned old_count=entry->pw*entry->ph;
-        if(count>GUEST_LAYER_PIXELS-guest_layer_used+old_count)return;
+        if(count>GUEST_LAYER_PIXELS-guest_layer_used+old_count)return false;
         guest_layer_remove(slot);
     }
     if(!entry->client){
-        if(count>GUEST_LAYER_PIXELS-guest_layer_used)return;
+        if(count>GUEST_LAYER_PIXELS-guest_layer_used)return false;
         entry->offset=guest_layer_used;guest_layer_used+=count;
     }
     entry->client=client;entry->surface=surface;entry->order=order;entry->root=root;
@@ -816,6 +816,7 @@ void ui_guest_wayland_layer(const uint8_t *pixels,unsigned w,unsigned h,unsigned
                                     guest_layer_pool+entry->offset,pw,ph,guest_scale_x))changed=true;
     }else if(ui_scale_bgra_cache(pixels,w,h,stride,opaque,guest_layer_pool+entry->offset,pw,ph,guest_scale_x))changed=true;
     if(changed){dirty=true;ui_draw();}
+    return true;
 }
 static bool guest_desktop_visible(void){
     for(unsigned i=0;i<GUEST_LAYERS;i++){

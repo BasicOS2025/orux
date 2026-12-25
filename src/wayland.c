@@ -96,6 +96,11 @@ static bool viewport_resolve(const struct orux_vp_state *state,unsigned width,un
 static bool surface_viewport(struct orux_wl_object *s,const struct orux_wl_object *b,orux_wl_emit emit,void *ctx){
     return !b||!b->pixels||viewport_resolve(&s->vp_current,b->width,b->height,s->scale,&s->vp_geometry,emit,ctx,s->viewport_id);
 }
+/* Standalone wire consumers may use a void callback; the production UI
+   explicitly reports whether the actual backing cache accepted a frame. */
+void orux_wl_require_frame_result(struct orux_wl *w,bool required){w->frame_result_required=required;}
+void orux_wl_report_frame_result(struct orux_wl *w,bool accepted){w->frame_result=accepted;}
+static void frame_begin(struct orux_wl *w){w->frame_result=!w->frame_result_required;}
 static void frame_crop(struct orux_wl *w,const struct orux_wl_object *s){
     w->frame_cropped=s->vp_current.source_set||s->vp_current.dest_set;
     if(w->frame_cropped)w->frame_viewport=s->vp_geometry;
@@ -629,7 +634,7 @@ static bool subsurface_synced(struct orux_wl *w,struct orux_wl_object *role){
     }
     return false;
 }
-static bool subsurface_draw(struct orux_wl *w,struct orux_wl_object *role,orux_wl_frame frame,void *ctx){
+static bool subsurface_draw(struct orux_wl *w,struct orux_wl_object *role,orux_wl_emit emit,orux_wl_frame frame,void *ctx){
     int64_t x,y;
     struct orux_wl_object *child=find(w,role->attached);
     if(!child||!role->pixels||!subsurface_origin(w,role,&x,&y)){subsurface_hide(w,role,frame,ctx);return true;}
@@ -644,10 +649,12 @@ static bool subsurface_draw(struct orux_wl *w,struct orux_wl_object *role,orux_w
     w->frame_surface=child->id;w->frame_layer=role->sub_below?4:5;
     frame_crop(w,child);viewport_display(child,dw,dh,(unsigned)(vx-x),(unsigned)(vy-y));
     if(frame){
+        frame_begin(w);
         if(viewport){frame_clip(w,(unsigned)(vx-x),(unsigned)(vy-y),(unsigned)(ex-x),(unsigned)(ey-y),dw,dh);
             frame(ctx,role->pixels,role->width,role->height,role->stride,vx,vy,ex-vx,ey-vy,true,role->format==1);}
         else frame(ctx,role->pixels+(size_t)sy*role->stride+sx*4,(ex-vx)*scale,(ey-vy)*scale,
                    role->stride,vx,vy,ex-vx,ey-vy,true,role->format==1);
+        if(!w->frame_result){w->frame_cropped=false;return viewport_error(emit,ctx,1,2,"surface backing rejected");}
     }
     w->frame_cropped=false;
     role->mapped=true;return true;
@@ -695,7 +702,7 @@ static bool subsurface_apply(struct orux_wl *w,struct orux_wl_object *role,orux_
         child->sub_cached_buffer=0;child->sub_cached_attach=false;
     }
     if(role->sub_cached&&role->pixels&&!surface_viewport(child,role,emit,ctx))return false;
-    if(!subsurface_draw(w,role,frame,ctx))return false;
+    if(!subsurface_draw(w,role,emit,frame,ctx))return false;
     if(role->sub_cached&&!frame_callbacks(w,child,true,emit,ctx))return false;
     role->sub_cached=false;return true;
 }
@@ -1049,6 +1056,7 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
                     }
                 }
                 if(frame&&!o->cursor_surface) {
+                    bool was_mapped=o->mapped,called=false;
                     unsigned width=layer?bound(role->width,800):800,height=layer?bound(role->height,600):600;
                     unsigned x=0,y=0;
                     if(layer)layer_geometry(role,&x,&y,&width,&height);
@@ -1088,12 +1096,13 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
                             unsigned sx1=((unsigned)(ex-px)*b->width/width),sy1=((unsigned)(ey-py)*b->height/height);
                             if(w->frame_cropped){
                                 frame_clip(w,(unsigned)(vx-px),(unsigned)(vy-py),(unsigned)(ex-px),(unsigned)(ey-py),width,height);
-                                frame(ctx,b->pixels,b->width,b->height,b->stride,vx,vy,ex-vx,ey-vy,true,b->format==1);
-                            }else if(sx1>sx&&sy1>sy)frame(ctx,b->pixels+(size_t)sy*b->stride+sx*4,sx1-sx,sy1-sy,b->stride,
-                                                   vx,vy,ex-vx,ey-vy,true,b->format==1);
+                                frame_begin(w);called=true;frame(ctx,b->pixels,b->width,b->height,b->stride,vx,vy,ex-vx,ey-vy,true,b->format==1);
+                            }else if(sx1>sx&&sy1>sy){frame_begin(w);called=true;frame(ctx,b->pixels+(size_t)sy*b->stride+sx*4,sx1-sx,sy1-sy,b->stride,
+                                                   vx,vy,ex-vx,ey-vy,true,b->format==1);}
                         }
-                    }else frame(ctx,b->pixels,b->width,b->height,b->stride,x,y,width,height,layer,b->format==1);
+                    }else{frame_begin(w);called=true;frame(ctx,b->pixels,b->width,b->height,b->stride,x,y,width,height,layer,b->format==1);}
                     w->frame_cropped=false;
+                    if(called&&!w->frame_result){o->mapped=was_mapped;return viewport_error(emit,ctx,1,2,"surface backing rejected");}
                 }
                 if(o->attached&&!event(emit,ctx,b->id,0,0,0)) return false;
                 o->attached=0;
