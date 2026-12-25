@@ -46,6 +46,27 @@ static inline bool tcp_tx_ack(struct tcp_tx_state *t,uint32_t ack,uint16_t windo
     *consumed=(unsigned)delta;
     return true;
 }
+enum { TCP_KEEP_IDLE_DEFAULT=7200, TCP_KEEP_INTERVAL_DEFAULT=75, TCP_KEEP_COUNT_DEFAULT=9 };
+struct tcp_keep_state {
+    uint64_t due_ms;
+    uint16_t idle,interval;
+    uint8_t count,probes;
+    bool enabled,timed_out,error_pending;
+};
+static inline unsigned tcp_keep_idle(const struct tcp_keep_state *k){return k->idle?k->idle:TCP_KEEP_IDLE_DEFAULT;}
+static inline unsigned tcp_keep_interval(const struct tcp_keep_state *k){return k->interval?k->interval:TCP_KEEP_INTERVAL_DEFAULT;}
+static inline unsigned tcp_keep_count(const struct tcp_keep_state *k){return k->count?k->count:TCP_KEEP_COUNT_DEFAULT;}
+static inline void tcp_keep_activity(struct tcp_keep_state *k,uint64_t now){
+    k->probes=0;k->due_ms=k->enabled?now+(uint64_t)tcp_keep_idle(k)*1000u:0;
+}
+enum tcp_keep_action { TCP_KEEP_NONE, TCP_KEEP_PROBE, TCP_KEEP_TIMEOUT };
+static inline enum tcp_keep_action tcp_keep_tick(struct tcp_keep_state *k,uint64_t now){
+    if(!k->enabled||k->timed_out)return TCP_KEEP_NONE;
+    if(!k->due_ms){tcp_keep_activity(k,now);return TCP_KEEP_NONE;}
+    if(now<k->due_ms)return TCP_KEEP_NONE;
+    if(k->probes>=tcp_keep_count(k)){k->timed_out=k->error_pending=true;return TCP_KEEP_TIMEOUT;}
+    ++k->probes;k->due_ms=now+(uint64_t)tcp_keep_interval(k)*1000u;return TCP_KEEP_PROBE;
+}
 static inline uint64_t tcp_tx_rto(unsigned retries){
     return UINT64_C(1000)<<(retries>3?3:retries);
 }

@@ -3689,8 +3689,11 @@ static int inet_call(struct vm *vm,struct inet_endpoint *e,uint64_t *r) {
                 else if (r[DX]==4) value=inet_socket_error(e); /* SO_ERROR */
                 else if(r[DX]==7)value=TCP_TX_CAP; /* actual bounded send buffer */
                 else if(r[DX]==8)value=sizeof(e->buf); /* actual bounded receive buffer */
-                else if (r[DX]==2||r[DX]==6||r[DX]==9||r[DX]==15) value=1;
+                else if(r[DX]==9){int rc=inet_keep_option(e,1,9,&value,false);if(rc)return rc;}
+                else if (r[DX]==2||r[DX]==6||r[DX]==15) value=1;
                 else return -92;
+            } else if(r[SI]==6&&(r[DX]==4||r[DX]==5||r[DX]==6)){
+                int rc=inet_keep_option(e,6,(unsigned)r[DX],&value,false);if(rc)return rc;
             } else if(r[SI]==0&&r[DX]==11&&e->udp) value=e->receive_errors; /* IP_RECVERR */
             else if (r[SI]==0&&(r[DX]==1||r[DX]==2||r[DX]==3||r[DX]==4||
                 r[DX]==5||r[DX]==8||r[DX]==9||r[DX]==10||r[DX]==12||r[DX]==15||r[DX]==16)) {
@@ -3708,6 +3711,11 @@ static int inet_call(struct vm *vm,struct inet_endpoint *e,uint64_t *r) {
         return 0;
     }
     if (op==54) {
+        if((r[SI]==1&&r[DX]==9)||(r[SI]==6&&(r[DX]==4||r[DX]==5||r[DX]==6))){
+            if(r[8]<4)return -22;
+            const uint8_t *in=read_memory(vm,r[10],4);if(!in)return -14;
+            uint32_t val=le32(in);return inet_keep_option(e,(unsigned)r[SI],(unsigned)r[DX],&val,true);
+        }
         if(r[SI]==0&&r[DX]==11&&e->udp){ /* IP_RECVERR option state */
             if(r[8]<4)return -22;
             const uint8_t *value=read_memory(vm,r[10],4);
@@ -7943,6 +7951,20 @@ static void elf_ui_input_progress(struct elf_socket *sock){
 static bool elf_schedule_peers(struct vm *root){
     if(root->elf_child_process)return true;
     if(guest_cancel_requested()){root->process_exit=true;return false;}
+#ifdef __x86_64__
+    /* Poll only enabled TCP keep-alive endpoints on a bounded clock cadence,
+       even while an application is not issuing a read or poll itself. */
+    static uint64_t keep_deadline;
+    uint64_t keep_now;
+    if(inet_keep_active()&&guest_monotonic_ms(&keep_now)&&keep_now>=keep_deadline){
+        keep_deadline=keep_now+250;
+        for(unsigned i=0;i<ELF_FD_SLOTS;i++)
+            if(elf_sockets[i].references&&elf_sockets[i].network&&elf_sockets[i].endpoint.keep.enabled)
+                inet_keep_service(&elf_sockets[i].endpoint);
+    }
+    else if(!inet_keep_active())keep_deadline=0;
+#endif
+
     /* The real session manager still creates and supervises every module.
      * Notification and runner need no CPU before the two genuine desktop
      * surfaces are ready, but a 45 s watchdog releases them even if the

@@ -219,6 +219,7 @@ struct tcp { uint32_t dest, seq, ack; uint16_t src_port,dst_port,mss,rx_window; 
 struct inet_endpoint {
     struct tcp c;
     struct tcp_tx_state tx;
+    struct tcp_keep_state keep;
     uint8_t tx_data[TCP_TX_CAP];
     uint8_t route[6],buf[16384];
     unsigned used;
@@ -234,6 +235,10 @@ int inet_bind(struct inet_endpoint *,const uint8_t *);
 int inet_connect(struct inet_endpoint *,const uint8_t *);
 int inet_connect_mode(struct inet_endpoint *,const uint8_t *,bool);
 unsigned inet_socket_error(struct inet_endpoint *);
+int inet_keep_option(struct inet_endpoint *,unsigned,unsigned,uint32_t *,bool);
+bool inet_keep_active(void);
+void inet_keep_service(struct inet_endpoint *);
+
 bool inet_peer_connected(const struct inet_endpoint *);
 int inet_sendto(struct inet_endpoint *,const uint8_t *,const uint8_t *,size_t);
 void inet_received_name(struct inet_endpoint *,uint8_t *);
