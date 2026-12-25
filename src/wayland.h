@@ -58,6 +58,7 @@ bool orux_wl_key(struct orux_wl *,unsigned,bool,uint32_t,orux_wl_emit,void *);
 bool orux_wl_pointer(struct orux_wl *,int,int,bool,unsigned,uint32_t,orux_wl_emit,void *);
 bool orux_wl_pointer_surface(struct orux_wl *,uint32_t,int,int,bool,unsigned,uint32_t,orux_wl_emit,void *);
 bool orux_wl_layer_keyboard(struct orux_wl *,uint32_t);
+uint32_t orux_wl_toplevel_root(struct orux_wl *,uint32_t);
 bool orux_wl_toplevel_close(struct orux_wl *,uint32_t,orux_wl_emit,void *);
 bool orux_wl_feed_fds(struct orux_wl *,const uint8_t *,size_t,
                        const struct orux_wl_fd *,unsigned,orux_wl_emit,orux_wl_frame,void *);

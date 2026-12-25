@@ -255,6 +255,22 @@ bool orux_wl_layer_keyboard(struct orux_wl *w,uint32_t surface){
     struct orux_wl_object *s=find(w,surface),*role=s&&s->parent?find(w,s->parent):NULL;
     return role&&role->type==LAYER_SURFACE&&role->keyboard_interactivity!=0;
 }
+/* Resolve a subsurface or popup to its actual containing toplevel.
+   Layer-shell popups deliberately have no ordinary toplevel root. */
+uint32_t orux_wl_toplevel_root(struct orux_wl *w,uint32_t surface){
+    for(unsigned i=0;i<ORUX_WL_OBJECTS&&surface;i++){
+        struct orux_wl_object *s=find(w,surface),*role=s&&s->type==SURFACE?find(w,s->parent):NULL;
+        if(!role)return 0;
+        if(role->type==SUBSURFACE){surface=role->parent;continue;}
+        if(role->type!=XDG_SURFACE)return 0;
+        struct orux_wl_object *child=find(w,role->parent);
+        if(!child)return 0;
+        if(child->type==TOPLEVEL)return surface;
+        if(child->type==XDG_POPUP){surface=child->popup_parent;continue;}
+        return 0;
+    }
+    return 0;
+}
 bool orux_wl_toplevel_close(struct orux_wl *w,uint32_t surface,orux_wl_emit emit,void *ctx){
     struct orux_wl_object *s=find(w,surface),*role=s&&s->parent?find(w,s->parent):NULL;
     struct orux_wl_object *top=role&&role->type==XDG_SURFACE?find(w,role->parent):NULL;
@@ -481,6 +497,11 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
     } else if(o->type==BUFFER&&op==0&&!argc) return destroy(o,emit,ctx);
     else if(o->type==SURFACE) {
         if(op==0&&!argc){
+            /* Client destroyed its surface proxy before this request.
+               Clear focus before the hide callback can restore another
+               window, so no event references the removed proxy. */
+            if(w->pointer_focus==o->id){w->pointer_focus=0;w->buttons=0;}
+            if(w->focused==o->id)w->focused=0;
             struct orux_wl_object *role=find(w,o->parent);
             if(role&&role->type==SUBSURFACE){subsurface_hide(w,role,frame,ctx);if(!subsurface_release(w,role,emit,ctx))return false;role->attached=0;}
             else toplevel_hide(w,o,frame,ctx);

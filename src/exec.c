@@ -611,6 +611,15 @@ static void wayland_guest_focus(unsigned client,unsigned surface){
     if(client){struct elf_socket *sock=&elf_sockets[client-1];
         (void)orux_wl_focus(&wayland_connections[sock->wayland-1].state,surface,elf_wayland_emit,sock);}
 }
+static void wayland_guest_sync_toplevel(void){
+    unsigned client=0,surface=0;
+    if(!ui_guest_wayland_selected(&client,&surface)||!client||client>ELF_FD_SLOTS||!elf_sockets[client-1].wayland)
+        client=surface=0;
+    if(client==active_toplevel_socket&&surface==active_toplevel_surface)return;
+    bool had_focus=active_wayland_socket==active_toplevel_socket;
+    active_toplevel_socket=client;active_toplevel_surface=surface;
+    if(client||had_focus)wayland_guest_focus(client,surface);
+}
 bool wayland_guest_scan(uint8_t scan,bool extended){
     if(!wayland_guest_active())return false;
     unsigned key=scan&127u;
@@ -670,23 +679,16 @@ static void elf_wayland_frame(void *context,const uint8_t *pixels,unsigned width
         struct orux_wl *w=&wayland_connections[sock->wayland-1].state;
         if(!pixels){ui_guest_wayland_drop_surface((unsigned)(sock-elf_sockets)+1,w->frame_surface);return;}
         ui_guest_wayland_layer(pixels,width,height,stride,x,y,logical_width,logical_height,opaque,
-                              (unsigned)(sock-elf_sockets)+1,w->frame_surface,w->frame_layer);
+                              (unsigned)(sock-elf_sockets)+1,w->frame_surface,w->frame_layer,orux_wl_toplevel_root(w,w->frame_surface));
     }
     else {
         unsigned id=(unsigned)(sock-elf_sockets)+1;
         struct orux_wl *w=&wayland_connections[sock->wayland-1].state;
-        if(!pixels){
-            if(active_toplevel_socket==id&&active_toplevel_surface==w->frame_surface){
-                active_toplevel_socket=active_toplevel_surface=0;ui_guest_wayland_hide();
-            }
-            return;
-        }
-        if(active_toplevel_socket!=id||active_toplevel_surface!=w->frame_surface){
-            active_toplevel_socket=id;active_toplevel_surface=w->frame_surface;
-            wayland_guest_focus(id,w->frame_surface);
-        }
-        ui_guest_title(w->frame_title[0]?w->frame_title:sock->client_title);
-        ui_guest_wayland_frame(pixels,width,height,stride,opaque,id,w->frame_decoration==ORUX_WL_SSD);
+        if(!pixels){ui_guest_wayland_drop_window(id,w->frame_surface);wayland_guest_sync_toplevel();return;}
+        if(!ui_guest_wayland_frame(pixels,width,height,stride,opaque,id,w->frame_surface,
+                                  w->frame_decoration==ORUX_WL_SSD,
+                                  w->frame_title[0]?w->frame_title:sock->client_title))return;
+        wayland_guest_sync_toplevel();
     }
     orux_wl_set_frame_time(&wayland_connections[sock->wayland-1].state,wayland_time());
     /* Log an actual first layer/toplevel, not every identical repaint. */
@@ -1281,10 +1283,10 @@ static void elf_socket_close(unsigned id) {
     }
     if (socket->wayland) {
         if(active_wayland_socket==id)active_wayland_socket=0;
-        if(active_toplevel_socket==id){active_toplevel_socket=active_toplevel_surface=0;ui_guest_wayland_hide();}
         if(active_layer_pointer_socket==id)active_layer_pointer_socket=0;
         ui_guest_wayland_drop(id);
         wayland_connections[socket->wayland-1].used=false;
+        wayland_guest_sync_toplevel();
         if (socket->peer) memset(&elf_sockets[socket->peer-1],0,sizeof(elf_sockets[0]));
     } else if (socket->peer) elf_sockets[socket->peer-1].peer=0;
     for(unsigned i=0;i<socket->pending_count;i++)elf_socket_close(socket->pending_connections[i]);

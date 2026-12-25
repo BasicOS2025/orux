@@ -136,6 +136,7 @@ int main(void){
     assert(request(15,5,parent_popup,1,0,0));assert(request(26,6,0,0,0,0));
     uint32_t popup_ack[]={w.serial};assert(request(27,4,popup_ack,1,0,0));
     assert(request(26,1,attach_layer,3,0,0));assert(request(26,6,0,0,0,0)&&popup_frames==1);
+    assert(orux_wl_toplevel_root(&w,26)==0);
     assert(orux_wl_pointer_surface(&w,26,10,5,true,1,107,emit,0)&&w.pointer_focus==26&&w.buttons==1);
     assert(request(28,0,0,0,0,0)&&popup_drops==1);
     assert(request(27,0,0,0,0,0));
@@ -165,7 +166,7 @@ int main(void){
     /* Real synchronized and desynchronized child content, not a fake global. */
     bind(7,"wl_subcompositor",30);
     uint32_t sub_child[]={31},sub_role[]={32,31,6},sub_pos[]={12,20},sub_pos2[]={24,30},below[]={6};
-    assert(request(3,0,sub_child,1,0,0));assert(request(30,1,sub_role,3,0,0));
+    assert(request(3,0,sub_child,1,0,0));assert(request(30,1,sub_role,3,0,0));assert(orux_wl_toplevel_root(&w,31)==6);
     assert(request(32,1,sub_pos,2,0,0));assert(request(31,1,attach,3,0,0));
     uint32_t child_cb[]={61};assert(request(31,3,child_cb,1,0,0));
     callback_start=event_len;orux_wl_set_frame_time(&w,1000);
@@ -183,7 +184,7 @@ int main(void){
     puts("WAYLAND_FRAME_PENDING_COMMIT_ISOLATION_OK");
     assert(request(32,0,0,0,0,0)&&sub_drops==1);
     puts("WAYLAND_SUBSURFACE_SHM_OK");
-    size_t before=event_len;assert(orux_wl_toplevel_close(&w,6,emit,0));
+    size_t before=event_len;assert(orux_wl_toplevel_root(&w,6)==6);assert(orux_wl_toplevel_close(&w,6,emit,0));
     assert(event_len==before+8&&events[before]==8&&events[before+4]==1&&events[before+6]==8);
     assert(request(8,0,0,0,0,0)&&toplevel_drops==1);
     puts("WAYLAND_TOPLEVEL_FOCUS_CLOSE_OK");
