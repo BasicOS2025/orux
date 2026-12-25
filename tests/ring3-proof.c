@@ -9,9 +9,13 @@
 #define MASK UINT64_C(0x000ffffffffff000)
 #define NX (UINT64_C(1)<<63)
 static uint8_t code_page[4096] __attribute__((aligned(4096)));
-static uint8_t stack_page[4096] __attribute__((aligned(4096)));
-static uint8_t data_page[4096] __attribute__((aligned(4096)));
-static uint64_t user_pt[512] __attribute__((aligned(4096)));
+static uint8_t stack_page[2][4096] __attribute__((aligned(4096)));
+static uint8_t data_page[2][4096] __attribute__((aligned(4096)));
+static uint64_t user_pt[2][512] __attribute__((aligned(4096)));
+static uint64_t user_pd[2][512] __attribute__((aligned(4096)));
+static uint64_t user_pdpt[2][512] __attribute__((aligned(4096)));
+static uint64_t user_pml4[2][512] __attribute__((aligned(4096)));
+static unsigned current;
 static uint64_t gdt[7] __attribute__((aligned(16)));
 static uint8_t exception_stack[16384] __attribute__((aligned(16)));
 struct __attribute__((packed)) tss64 { uint32_t reserved0;uint64_t rsp[3];uint64_t reserved1,ist[7],reserved2;uint16_t reserved3,iomap; };
@@ -21,7 +25,7 @@ struct __attribute__((packed)) idt_gate {uint16_t low,selector;uint8_t ist,type;
 static struct idt_gate idt[256] __attribute__((aligned(16)));
 struct fault_frame {uint64_t error,ip,cs,flags,sp,ss;};
 extern void ring3_enter(uint64_t,uint64_t),ring3_syscall(void),ring3_page_fault(void);
-extern const uint8_t ring3_user_start[],ring3_user_end[],ring3_after_read[],ring3_after_supervisor_write[],ring3_after_write[],ring3_after_execute[];
+extern const uint8_t ring3_user_start[],ring3_user_end[],ring3_after_read[],ring3_after_supervisor_write[],ring3_after_alias_read[],ring3_after_write[],ring3_after_execute[];
 static unsigned faults;
 static inline void outb(uint16_t p,uint8_t v){__asm__ volatile("outb %0,%1"::"a"(v),"Nd"(p));}
 static inline uint8_t inb(uint16_t p){uint8_t v;__asm__ volatile("inb %1,%0":"=a"(v):"Nd"(p));return v;}
@@ -50,18 +54,27 @@ static void install_tables(void){
     struct table_ptr id={sizeof(idt)-1,(uintptr_t)idt};
     __asm__ volatile("lidt %0"::"m"(id):"memory");
 }
+static void switch_user_pages(unsigned p){
+    uint64_t value=(uintptr_t)user_pml4[p];
+    __asm__ volatile("mov %0,%%cr3"::"r"(value):"memory");
+}
 static void install_user_pages(void){
     uint64_t cr3;__asm__ volatile("mov %%cr3,%0":"=r"(cr3));
     uint64_t *pml4=(void *)(uintptr_t)(cr3&MASK);
     uint64_t *pdpt=(void *)(uintptr_t)(pml4[0]&MASK);
     uint64_t *pd=(void *)(uintptr_t)(pdpt[1]&MASK);
-    /* The identity alias and every other huge page remain supervisor-only.
-       Only three explicit leaf entries are user-accessible. */
-    pml4[0]|=4;pdpt[1]|=4;pd[0]=(uintptr_t)user_pt|7;
-    user_pt[0]=(uintptr_t)code_page|5;
-    user_pt[1]=(uintptr_t)stack_page|7|NX;
-    user_pt[2]=(uintptr_t)data_page|7|NX;
-    __asm__ volatile("mov %0,%%cr3"::"r"(cr3):"memory");
+    for(unsigned p=0;p<2;p++){
+        for(unsigned i=0;i<512;i++){
+            user_pml4[p][i]=pml4[i];user_pdpt[p][i]=pdpt[i];user_pd[p][i]=pd[i];
+        }
+        user_pml4[p][0]=(uintptr_t)user_pdpt[p]|7;
+        user_pdpt[p][1]=(uintptr_t)user_pd[p]|7;
+        user_pd[p][0]=(uintptr_t)user_pt[p]|7;
+        user_pt[p][0]=(uintptr_t)code_page|5;
+        user_pt[p][1]=(uintptr_t)stack_page[p]|7|NX;
+        user_pt[p][2]=(uintptr_t)data_page[p]|7|NX;
+    }
+    switch_user_pages(0);
 }
 long ring3_dispatch(uint64_t nr,uint64_t arg,uint64_t len,uint64_t unused){
     (void)unused;
@@ -70,14 +83,28 @@ long ring3_dispatch(uint64_t nr,uint64_t arg,uint64_t len,uint64_t unused){
         str("NATIVE_RING3_LOOP_TICKS ");hex(arg);str(" HASH ");hex(len);put('\n');
         return 0;
     }
+    if(nr==4097){
+        if(arg!=(current?0x22u:0x11u))return -22;
+        str("NATIVE_RING3_PRIVATE_VA_OK pid ");hex(current+1);put('\n');
+        return 0;
+    }
     if(nr==1){
         if(arg<USER_DATA||arg>USER_DATA+4096||len>USER_DATA+4096-arg)return -14;
-        for(uint64_t i=0;i<len;i++)put((char)data_page[arg-USER_DATA+i]);
+        for(uint64_t i=0;i<len;i++)put((char)data_page[current][arg-USER_DATA+i]);
         return (long)len;
     }
     if(nr==60){
-        if(arg||faults!=4)fail("exit");
-        str("NATIVE_RING3_ISOLATION_OK\n");stop(0x10);
+        if(arg||faults!=5||data_page[current][64]!=0xa7)fail("exit");
+        if(!current){
+            if(data_page[1][64]!=0x22)fail("cross-process write");
+            current=1;faults=0;
+            switch_user_pages(current);
+            str("NATIVE_RING3_SWITCH_PRIVATE_CR3\n");
+            ring3_enter(USER_CODE,USER_STACK+4096-16);
+            fail("returned from second user");
+        }
+        if(data_page[0][64]!=0xa7||data_page[1][64]!=0xa7)fail("private data");
+        str("NATIVE_RING3_TWO_ADDRESS_SPACES_OK\n");stop(0x10);
     }
     return -38;
 }
@@ -90,10 +117,13 @@ void ring3_fault(struct fault_frame *f){
     }else if(faults==1&&addr==0x100000&&(f->error&7)==7){
         str("NATIVE_RING3_SUPERVISOR_WRITE_DENIED\n");
         f->ip=user_label(ring3_after_supervisor_write);
-    }else if(faults==2&&addr==USER_CODE&&(f->error&7)==7){
+    }else if(faults==2&&addr==(uintptr_t)data_page[1-current]&&(f->error&7)==5){
+        str("NATIVE_RING3_OTHER_PROCESS_ALIAS_DENIED\n");
+        f->ip=user_label(ring3_after_alias_read);
+    }else if(faults==3&&addr==USER_CODE&&(f->error&7)==7){
         str("NATIVE_RING3_RX_WRITE_DENIED\n");
         f->ip=user_label(ring3_after_write);
-    }else if(faults==3&&addr==USER_DATA+128&&(f->error&0x15)==0x15&&f->sp>=USER_STACK&&f->sp+8<=USER_STACK+4096){
+    }else if(faults==4&&addr==USER_DATA+128&&(f->error&0x15)==0x15&&f->sp>=USER_STACK&&f->sp+8<=USER_STACK+4096){
         str("NATIVE_RING3_NX_EXEC_DENIED\n");
         f->ip=user_label(ring3_after_execute);f->sp+=8;
     }else {str("Fault ");hex(addr);put(' ');hex(f->error);put('\n');fail("unexpected fault");}
@@ -108,8 +138,13 @@ void kernel_main(uintptr_t mb,uint32_t magic){
     size_t n=(size_t)(ring3_user_end-ring3_user_start);if(n>sizeof(code_page))fail("code size");
     for(size_t i=0;i<n;i++)code_page[i]=ring3_user_start[i];
     const char msg[]="NATIVE_RING3_SYSCALL_OK\n";
-    for(size_t i=0;i<sizeof(msg)-1;i++)data_page[i]=(uint8_t)msg[i];
-    data_page[128]=0xc3;
+    for(unsigned p=0;p<2;p++){
+        for(size_t i=0;i<sizeof(msg)-1;i++)data_page[p][i]=(uint8_t)msg[i];
+        data_page[p][64]=p?0x22:0x11;
+        uint64_t alias=(uintptr_t)data_page[1-p];
+        for(unsigned b=0;b<8;b++)data_page[p][72+b]=(uint8_t)(alias>>(8*b));
+        data_page[p][128]=0xc3;
+    }
     wrmsr(0xc0000080,rdmsr(0xc0000080)|UINT64_C(0x801));
     install_tables();install_user_pages();
     wrmsr(0xc0000081,(UINT64_C(0x10)<<48)|(UINT64_C(8)<<32));

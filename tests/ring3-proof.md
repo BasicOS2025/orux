@@ -6,8 +6,9 @@ It demonstrates a future possibility for faster ELF execution while
 retaining hardware privilege separation. Current BasicOS still runs
 Linux ELF through the permission-aware interpreter.
 
-The proof uses three explicit user PTEs: read/execute code, read/write
-NX stack, read/write NX data. The kernel's existing identity mappings
+The proof uses two distinct CR3 roots, each with three explicit user PTEs: shared
+read/execute code, private read/write NX stack and private read/write NX
+data at identical virtual addresses. The kernel's identity mappings
 remain supervisor-only. The test installs a dedicated GDT/TSS, page
 fault handler and single-core SYSCALL entry. It validates its fixed
 syscall buffer range and demonstrates:
@@ -16,12 +17,15 @@ syscall buffer range and demonstrates:
 * rejection of a syscall pointer to supervisor-only memory and one
   that crosses the end of the user data page;
 * hardware page faults on user reads/writes to supervisor memory, on
-  user writes to RX code and on execution from an NX data page;
+  user writes to RX code, on execution from an NX data page, and on
+  direct access to the other context's supervisor-only physical alias;
+* two sequential ring-3 contexts with independent CR3 roots, distinct
+  private data at exactly the same VA, and no cross-context data writes;
 * identical deterministic checksum 8702b3ce from a 500,000-iteration
   integer loop in ring 3 and in the existing BasicOS ELF interpreter.
 
-It does **not** implement arbitrary ELF execution, process isolation
-between multiple user address spaces, a production syscall ABI,
+It does **not** implement arbitrary ELF execution, a full process
+manager, interprocess permissions, a production syscall ABI,
 interrupts, signal handling, scheduler, seccomp, namespace policy,
 fault containment for arbitrary programs, or Chrome. Do not use this
 test kernel to run arbitrary binaries. Do not expose the test syscall
@@ -40,7 +44,8 @@ From the repo root on x86-64 Linux with GCC, binutils, GRUB and QEMU:
     grub-mkrescue -o build/ring3-proof.iso build/ring3-proof
     qemu-system-x86_64 -machine pc,accel=tcg -cpu max -m 256 -display none -serial stdio -monitor none -nic none -device isa-debug-exit,iobase=0xf4,iosize=0x04 -cdrom build/ring3-proof.iso
 
-Expect NATIVE_RING3_ISOLATION_OK, all four fault-denial markers, and
+Expect NATIVE_RING3_TWO_ADDRESS_SPACES_OK, both private-VA markers,
+all five fault-denial markers for each context, and
 QEMU exit status 33. Native and interpreted loops share
 ring3-loop.inc, so the arithmetic instruction sequence is identical.
 

@@ -48,7 +48,7 @@ ring3_page_fault:
     add $8,%rsp
     iretq
 .section .rodata
-.global ring3_user_start,ring3_user_end,ring3_after_read,ring3_after_supervisor_write,ring3_after_write,ring3_after_execute
+.global ring3_user_start,ring3_user_end,ring3_after_read,ring3_after_supervisor_write,ring3_after_alias_read,ring3_after_write,ring3_after_execute
 ring3_user_start:
     ring3_loop
     mov %rax,%rdi
@@ -57,6 +57,14 @@ ring3_user_start:
     syscall
     test %rax,%rax
     jne user_fail
+    mov $0x40002040,%eax
+    movzbl (%rax),%edi
+    mov $4097,%eax
+    syscall
+    test %rax,%rax
+    jne user_fail
+    mov $0x40002040,%eax
+    movb $0xa7,(%rax)
     mov $1,%eax
     mov $0x40002000,%edi
     mov $24,%esi
@@ -81,6 +89,10 @@ ring3_after_read:
     mov $0x100000,%eax
     movb $0,(%rax)
 ring3_after_supervisor_write:
+    mov $0x40002048,%eax
+    mov (%rax),%rax
+    movb (%rax),%al
+ring3_after_alias_read:
     mov $0x40000000,%eax
     movb $0,(%rax)
 ring3_after_write:
