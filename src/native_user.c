@@ -319,6 +319,11 @@ long native_user_fixture_run(uint64_t *root,uint64_t ip,uint64_t stack,native_fi
     if(!watchdog_prepare(5000)){print("Native ELF probe: watchdog unavailable.\n");return -1;}
     fixture_dispatch=dispatch;fixture_syscalls=0;
     long status=enter_native(root,ip,stack);
+    if(status){
+        print("NATIVE_FIXTURE_ABORT status ");if(status<0)print("-");number((uint32_t)(status<0?-status:status));
+        print(" vector ");number(last_fault_vector);print(" error ");number((uint32_t)last_fault_error);
+        print(" address hi/lo ");number((uint32_t)(last_fault_address>>32));print("/");number((uint32_t)last_fault_address);print("\n");
+    }
     return watch_restored?status:-1;
 }
 long native_user_fixture_run_pair(const struct native_fixture_task tasks[2],native_fixture_dispatch_fn dispatch,struct native_fixture_report *report){

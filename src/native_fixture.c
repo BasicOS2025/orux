@@ -39,9 +39,12 @@ struct fixture_state {
 static struct fixture_state states[2];
 static unsigned selected;
 static bool parallel;
+enum fixture_tool { TOOL_ECHO,TOOL_WC,TOOL_OD };
+static enum fixture_tool tool;
+static uint64_t fixture_stack_min(void){return tool==TOOL_ECHO?STACK_MIN:STACK_MAX-UINT64_C(0x80000);}
 static size_t fixture_pool_bytes;
 struct fixture_file {const uint8_t *data;size_t n;};
-static struct fixture_file modules[3];
+static struct fixture_file modules[4];
 #define pool (states[selected].m_pool)
 #define pages (states[selected].m_pages)
 #define tables (states[selected].m_tables)
@@ -75,7 +78,7 @@ static uint32_t fixture_le32(const uint8_t*p){return (uint32_t)fixture_le16(p)|(
 static uint64_t fixture_le64(const uint8_t*p){return (uint64_t)fixture_le32(p)|(uint64_t)fixture_le32(p+4)<<32;}
 static void put64(uint8_t*p,uint64_t n){for(unsigned i=0;i<8;i++)p[i]=(uint8_t)(n>>(8*i));}
 static void zero(void*p,size_t n){uint8_t*b=p;while(n--)*b++=0;}
-static bool allowed(uint64_t va){return (va>=ELF_MIN&&va<HEAP_MAX)||(va>=INTERP_MIN&&va<INTERP_MAX)||(va>=MMAP_MIN&&va<MMAP_MAX)||(va>=STACK_MIN&&va<STACK_MAX);}
+static bool allowed(uint64_t va){return (va>=ELF_MIN&&va<HEAP_MAX)||(va>=INTERP_MIN&&va<INTERP_MAX)||(va>=MMAP_MIN&&va<MMAP_MAX)||(va>=fixture_stack_min()&&va<STACK_MAX);}
 static uint64_t *pte(uint64_t va,bool create){
     if(!allowed(va))return NULL;
     unsigned a=(unsigned)((va-NATIVE_BASE)>>30),b=(unsigned)(va>>21)&511,c=(unsigned)(va>>12)&511;
@@ -207,6 +210,34 @@ static bool load_disk_modules(void){
     print("NATIVE_FIXTURE_VERIFIED_INSTALLED_DEBIAN_FILES\n");
     return true;
 }
+static const char *fixture_program(void){return tool==TOOL_WC?"/usr/bin/wc":tool==TOOL_OD?"/usr/bin/od":"/usr/bin/echo";}
+static bool load_tool_modules(void){
+    const char* paths[]={fixture_program(),"/lib64/ld-linux-x86-64.so.2","/lib/x86_64-linux-gnu/libc.so.6","/usr/bin/echo"};
+    const char* alt[]={NULL,"/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2","/usr/lib/x86_64-linux-gnu/libc.so.6",NULL};
+    size_t sizes[]={tool==TOOL_WC?68048u:84424u,module_sizes[1],module_sizes[2],module_sizes[0]};
+    const char* hashes[]={tool==TOOL_WC?"e8fe45a85ebdb0dade6dabf96f21dfd686c6414ff2a4a8980727076a5981d2af":
+                                        "ca16d7371fff2f206e104955a5cc1e5765cf9301707f438e6b00ff82f2979861",
+                          module_hashes[1],module_hashes[2],module_hashes[0]};
+    struct exfat_node nodes[4];size_t total=0;
+    for(unsigned i=0;i<4;i++){
+        if(!disk_system_file(paths[i],&nodes[i])&&(!alt[i]||!disk_system_file(alt[i],&nodes[i])))return false;
+        if(nodes[i].length!=sizes[i])return false;
+        total+=sizes[i];
+    }
+    module_memory_bytes=(total+4095)&~(size_t)4095;
+    module_memory=native_fixture_allocate(module_memory_bytes);
+    if(!module_memory){module_memory_bytes=0;return false;}
+    size_t at=0;
+    for(unsigned i=0;i<4;i++){
+        uint8_t *data=module_memory+at;char digest[65];
+        if(!exfat_read(&nodes[i],0,data,sizes[i])){release_modules();return false;}
+        package_digest_hex(data,sizes[i],digest);
+        if(!eq(digest,hashes[i])){release_modules();return false;}
+        modules[i]=(struct fixture_file){data,sizes[i]};at+=sizes[i];
+    }
+    print("NATIVE_FIXTURE_VERIFIED_READONLY_TOOL ");print(fixture_program());print("\n");
+    return true;
+}
 static uint64_t load_elf(const uint8_t *e,size_t n,uint64_t bias,uint64_t limit,bool main){
     if(n<64||fixture_le32(e)!=0x464c457f||e[4]!=2||e[5]!=1||e[6]!=1||fixture_le16(e+16)!=3||fixture_le16(e+18)!=62||fixture_le32(e+20)!=1||fixture_le16(e+52)!=64||fixture_le16(e+54)!=56)return 0;
     uint64_t off=fixture_le64(e+32);unsigned count=fixture_le16(e+56);uint64_t ep=fixture_le64(e+24);
@@ -243,16 +274,30 @@ static bool random64(uint64_t *v){
     for(unsigned i=0;i<16;i++){uint8_t ok;__asm__ volatile("rdrand %0; setc %1":"=r"(*v),"=qm"(ok)::"cc");if(ok)return true;}return false;
 }
 static uint64_t stack_string(uint64_t *sp,const char*s){size_t n=1;while(s[n-1])n++;*sp-=n;if(!copyout(*sp,s,n))return 0;return *sp;}
-static const char *fixture_expected(void){return parallel?(selected?"BASICOS_NATIVE_DYNAMIC_TASK_2_OK":"BASICOS_NATIVE_DYNAMIC_TASK_1_OK"):"BASICOS_NATIVE_DYNAMIC_OK";}
+static const char *fixture_expected(void){
+    if(tool==TOOL_WC)return "43432 /usr/bin/echo";
+    if(tool==TOOL_OD)return " 7f 45 4c 46";
+    return parallel?(selected?"BASICOS_NATIVE_DYNAMIC_TASK_2_OK":"BASICOS_NATIVE_DYNAMIC_TASK_1_OK"):"BASICOS_NATIVE_DYNAMIC_OK";
+}
 static uint64_t init_stack(void){
-    for(uint64_t va=STACK_MIN;va<STACK_MAX;va+=P)if(!map_page(va,3))return 0;
-    uint64_t sp=STACK_MAX;
-    uint64_t arg2=stack_string(&sp,fixture_expected()),arg1=stack_string(&sp,"/usr/bin/echo"),env=stack_string(&sp,"PATH=/usr/bin"),locale=stack_string(&sp,"LANG=C");
-    if(!arg1||!arg2||!env||!locale)return 0;
+    for(uint64_t va=fixture_stack_min();va<STACK_MAX;va+=P)if(!map_page(va,3))return 0;
+    uint64_t sp=STACK_MAX,args[5]={0};unsigned argc=0;
+    args[argc++]=stack_string(&sp,fixture_program());
+    if(tool==TOOL_WC){args[argc++]=stack_string(&sp,"-c");args[argc++]=stack_string(&sp,"/usr/bin/echo");}
+    else if(tool==TOOL_OD){args[argc++]=stack_string(&sp,"-An");args[argc++]=stack_string(&sp,"-tx1");args[argc++]=stack_string(&sp,"-N4");args[argc++]=stack_string(&sp,"/usr/bin/echo");}
+    else args[argc++]=stack_string(&sp,fixture_expected());
+    uint64_t env=stack_string(&sp,"PATH=/usr/bin"),locale=stack_string(&sp,"LANG=C");
+    for(unsigned i=0;i<argc;i++)if(!args[i])return 0;
+    if(!env||!locale)return 0;
     uint64_t rand[2];if(!random64(&rand[0])||!random64(&rand[1]))return 0;
     sp=(sp-16)&~UINT64_C(15);if(!copyout(sp,rand,16))return 0;uint64_t at_random=sp;
-    uint64_t v[]={2,arg1,arg2,0,env,locale,0,3,phdr,4,56,5,phnum,6,P,7,interp_base,9,entry,11,1000,12,1000,13,1000,14,1000,23,0,25,at_random,31,arg1,0,0};
-    sp=(sp-sizeof(v))&~UINT64_C(15);if(!copyout(sp,v,sizeof(v)))return 0;return sp;
+    const uint64_t aux[]={3,phdr,4,56,5,phnum,6,P,7,interp_base,9,entry,11,1000,12,1000,13,1000,14,1000,23,0,25,at_random,31,args[0],0,0};
+    uint64_t v[40];unsigned count=0;v[count++]=argc;
+    for(unsigned i=0;i<argc;i++)v[count++]=args[i];
+    v[count++]=0;v[count++]=env;v[count++]=locale;v[count++]=0;
+    for(unsigned i=0;i<sizeof(aux)/sizeof(aux[0]);i++)v[count++]=aux[i];
+    size_t bytes=count*sizeof(uint64_t);
+    sp=(sp-bytes)&~UINT64_C(15);if(!copyout(sp,v,bytes))return 0;return sp;
 }
 static long console_write(uint64_t fd,uint64_t p,uint64_t n){
     if((fd!=1&&fd!=2)||!stdio_open[fd])return -9;
@@ -268,7 +313,8 @@ static bool user_eq(uint64_t p,const char*s){if(p>UINT64_MAX-128)return false;fo
 static int file_for_path(uint64_t p){
     if(user_eq(p,"/lib/x86_64-linux-gnu/libc.so.6")||user_eq(p,"/usr/lib/x86_64-linux-gnu/libc.so.6")||user_eq(p,"/lib64/libc.so.6")||user_eq(p,"/lib/libc.so.6"))return 2;
     if(user_eq(p,"/lib64/ld-linux-x86-64.so.2")||user_eq(p,"/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"))return 1;
-    if(user_eq(p,"/usr/bin/echo"))return 0;
+    if(user_eq(p,fixture_program()))return 0;
+    if(tool!=TOOL_ECHO&&user_eq(p,"/usr/bin/echo"))return 3;
     return -1;
 }
 static int fd_file(uint64_t fd){return fd>=3&&fd<19&&fdtable[fd-3].used?(int)fdtable[fd-3].file:-1;}
@@ -376,11 +422,12 @@ static long fixture_dispatch(uint64_t nr,uint64_t a,uint64_t b,uint64_t c,uint64
         if(c&~3u||b>4096||!mapped_range(a,(size_t)b,true))return -22;
         for(uint64_t i=0;i<b;){uint64_t v;if(!random64(&v))return i?(long)i:-5;for(unsigned j=0;j<8&&i<b;j++,i++)*user_ptr(a+i,true)=(uint8_t)(v>>(8*j));}
         return (long)b;}
-    case 89:case 267:{uint64_t path=nr==89?a:b,dst=nr==89?b:c,n=nr==89?c:d;const char s[]="/usr/bin/echo";size_t count=sizeof s-1;if(!user_eq(path,"/proc/self/exe"))return -2;if(n<count)count=(size_t)n;return copyout(dst,s,count)?(long)count:-14;}
-    case 302:{if(a>1||c||!d)return -22;uint64_t limit[2]={UINT64_MAX,UINT64_MAX};if(b==3)limit[0]=limit[1]=STACK_MAX-STACK_MIN;else if(b==7)limit[0]=limit[1]=3;else if(b==4)limit[0]=limit[1]=0;else return -22;return copyout(d,limit,16)?0:-14;}
+    case 89:case 267:{uint64_t path=nr==89?a:b,dst=nr==89?b:c,n=nr==89?c:d;const char *s=fixture_program();size_t count=strlen(s);if(!user_eq(path,"/proc/self/exe"))return -2;if(n<count)count=(size_t)n;return copyout(dst,s,count)?(long)count:-14;}
+    case 302:{if(a>1||c||!d)return -22;uint64_t limit[2]={UINT64_MAX,UINT64_MAX};if(b==3)limit[0]=limit[1]=STACK_MAX-fixture_stack_min();else if(b==7)limit[0]=limit[1]=3;else if(b==4)limit[0]=limit[1]=0;else return -22;return copyout(d,limit,16)?0:-14;}
     case 5:return guest_stat(a,b);
     case 262:{if(d==0x1000&&user_eq(b,""))return guest_stat(a,c);int file=file_for_path(b);return file>=0?stat_file(file,c):-2;}
     case 16:return -25;
+    case 221:return fd_file(a)<0?-9:d>5?-22:0;
     case 39:case 186:return (long)(1001+selected);
     case 102:case 104:case 107:case 108:return 1000;
     case 105:case 106:return a==1000?0:-1;
@@ -396,7 +443,7 @@ static void reset_context(void){
     zero(fdtable,sizeof fdtable);zero(descriptor_flags,sizeof descriptor_flags);zero(file_flags,sizeof file_flags);
     for(unsigned i=0;i<3;i++)stdio_open[i]=true;
     file_flags[1]=file_flags[2]=1;
-    const char name[]="echo";zero(process_name,sizeof process_name);for(unsigned i=0;i<sizeof name;i++)process_name[i]=(uint8_t)name[i];
+    const char *name=fixture_program()+9;zero(process_name,sizeof process_name);for(unsigned i=0;i<sizeof(process_name)-1&&name[i];i++)process_name[i]=(uint8_t)name[i];
 }
 static bool prepare_fixture(struct native_fixture_task *task){
     pool=native_fixture_allocate(fixture_pool_bytes);
@@ -425,7 +472,7 @@ static void release_fixture(void){
 }
 static bool probe_mode(bool pair){
     if(states[0].m_pool||states[1].m_pool||module_memory)return false;
-    parallel=pair;selected=0;fixture_pool_bytes=pair?POOL_BYTES/2:POOL_BYTES;
+    tool=TOOL_ECHO;parallel=pair;selected=0;fixture_pool_bytes=pair?POOL_BYTES/2:POOL_BYTES;
     int boot=load_boot_modules();
     if(boot<0||(boot==0&&!load_disk_modules())){
         release_modules();print("Native ELF probe requires the three exact verified Debian files.\n");return false;
@@ -493,7 +540,7 @@ static long rust_dispatch(uint64_t nr,uint64_t a,uint64_t b,uint64_t c,uint64_t 
 }
 bool native_rust_probe(void){
     if(states[0].m_pool||states[1].m_pool||module_memory)return false;
-    selected=0;parallel=false;fixture_pool_bytes=64u*1024u;
+    selected=0;parallel=false;tool=TOOL_ECHO;fixture_pool_bytes=64u*1024u;
     if(!load_rust_module()){print("Native Rust probe requires the exact installed test ELF.\n");return false;}
     pool=native_fixture_allocate(fixture_pool_bytes);
     if(!pool){release_modules();return false;}
@@ -511,9 +558,26 @@ bool native_rust_probe(void){
     if(ok)print("NATIVE_REAL_KERNEL_RUST_ELF_OK\n");
     return ok;
 }
+bool native_tools_probe(void){
+    if(states[0].m_pool||states[1].m_pool||module_memory)return false;
+    parallel=false;selected=0;fixture_pool_bytes=POOL_BYTES/2;
+    bool all=true;
+    for(tool=TOOL_WC;tool<=TOOL_OD;tool++){
+        struct native_fixture_task t={0};bool ok=false;
+        if(load_tool_modules()&&prepare_fixture(&t)){
+            long status=native_user_fixture_run(root,t.ip,t.stack,fixture_dispatch);
+            ok=status==0&&check_output();
+        }
+        release_fixture();release_modules();
+        print(ok?"NATIVE_REAL_KERNEL_READONLY_TOOL_OK ":"NATIVE_REAL_KERNEL_READONLY_TOOL_FAIL ");print(fixture_program());print("\n");
+        if(!ok){all=false;break;}
+    }
+    tool=TOOL_ECHO;return all;
+}
 bool native_elf_probe(void){return probe_mode(false);}
 bool native_elf_parallel_probe(void){return probe_mode(true);}
 #else
+bool native_tools_probe(void){print("Native tools probe requires x86-64.\n");return false;}
 bool native_rust_probe(void){print("Native Rust probe requires x86-64.\n");return false;}
 bool native_elf_parallel_probe(void){print("Native ELF probe requires x86-64.\n");return false;}
 bool native_elf_probe(void){print("Native ELF probe requires x86-64.\n");return false;}

@@ -134,3 +134,18 @@ must refuse safely and leave the recovery shell functioning.
 The parallel mode is limited to the exact signed diagnostic fixture.
 It is not the production application scheduler, arbitrary ELF,
 signals, process isolation policy or general syscall integration.
+
+## Real-kernel read-only coreutils fixture
+
+`nativeelfprobe tools` runs the exact digest-pinned Debian `wc` and
+`od` installed by the coreutils package, using the same verified glibc
+and ELF interpreter as the echo fixture. Each process has an independent
+6 MiB temporary arena and a bounded 512 KiB user stack; the only extra
+readable file is the verified installed `/usr/bin/echo`. The fixed argv
+is `wc -c /usr/bin/echo` and `od -An -tx1 -N4 /usr/bin/echo`. Expected
+stdout is `43432 /usr/bin/echo` and ` 7f 45 4c 46`, respectively.
+Tests repeat the pair three times, verify both success and temporary RAM
+release, then exercise echo, parallel echo, Rust, watchdog and RAMZIP.
+On a disposable copy with a same-sized corrupted input/executable, the
+probe must fail verification and release staging memory. This diagnostic
+is not yet arbitrary native command execution or general Linux VFS access.
