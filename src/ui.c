@@ -2689,7 +2689,7 @@ static void lxqt_boot_splash(void){
 void ui_draw(void) {
     if (!fb.base) return;
     if(lxqt_default_mode&&!lxqt_boot_finished&&!locked&&!in_installer()){
-        if(guest_panel_visible()||guest_visible){lxqt_boot_finished=true;dirty=true;disk_boot_metrics("first-graphical-frame");}
+        if(guest_desktop_visible()||guest_panel_visible()||guest_visible){lxqt_boot_finished=true;dirty=true;disk_boot_metrics("first-graphical-frame");}
         else{
             dirty=false;
             if(lxqt_boot_drawn)return;
@@ -2776,7 +2776,7 @@ present:
 void ui_lxqt_boot_tick(void){
 #ifdef __x86_64__
     if(!fb.base||!lxqt_default_mode||lxqt_boot_finished||locked||in_installer())return;
-    if(guest_panel_visible()||guest_visible){dirty=true;ui_draw();return;}
+    if(guest_desktop_visible()||guest_panel_visible()||guest_visible){dirty=true;ui_draw();return;}
     if(!lxqt_boot_drawn){dirty=true;ui_draw();}
     uint64_t now;
     if(!guest_monotonic_ms(&now))return;
