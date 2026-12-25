@@ -15863,6 +15863,10 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
 static void execute_source(const struct executable *source) {
     const struct file *file=source->file;
     if (!file) { print(tr("Program bulunamadi.\n","Program not found.\n")); return; }
+    /* The shell runs one root invocation at a time. Its VM is too large
+       for the 256 KiB bootstrap stack (the old frame alone was 250 KiB),
+       and nested interpreters would overwrite the preceding page tables. */
+    if(elf_process_root){print("Root execution already active\n");return;}
     elf_watch_reset();
     elf_tmp_root_transition();
     ui_guest_reset();
@@ -15945,7 +15949,9 @@ static void execute_source(const struct executable *source) {
         memcpy(canonical+strlen(prefix),path,strlen(path)+1);
         path=canonical;
     }
-    struct vm vm={.pid=1,.elf_path=path,.cpu={.tid=1},.installer=same_library(file->name,"setup.exe")};
+    static struct vm vm;
+    memset(&vm,0,sizeof(vm));
+    vm.pid=1;vm.elf_path=path;vm.cpu.tid=1;vm.installer=same_library(file->name,"setup.exe");
     elf_process_root=&vm;vm.elf_start_ticks=elf_proc_start_ticks();
     vm.elf_session_id=vm.pid;vm.elf_process_group=vm.pid;
     if (source->arguments) strcopy(vm.elf_arguments,source->arguments,sizeof(vm.elf_arguments));
@@ -16067,6 +16073,8 @@ static void execute_source(const struct executable *source) {
         print(" LIVE ");number(render_space_live);print("\n");
     }
     elf_inet_peak=elf_inet_dynamic_peak=0;
+    elf_process_root=NULL;running_elf=NULL;
+    vm.elf_path=NULL;
 }
 void execute_args(const struct file *file,const char *args) {
     execute_source(&(struct executable){.file=file,.arguments=args});

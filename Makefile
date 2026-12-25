@@ -39,6 +39,8 @@ build/res/keymaps.h build/res/wayland-keymap-data.h &: tools/keymaps.py | build/
 
 build/32/locale.o build/64/locale.o: build/res/keymaps.h
 build/32/exec.o build/64/exec.o: build/res/wayland-keymap-data.h src/wayland_keymap.h
+# The shared 256 KiB bootstrap stack must retain room for nested interpreter calls.
+build/32/exec.o build/64/exec.o: CFLAGS += -Wframe-larger-than=32768
 
 .PHONY: force-ahci-bulk
 force-ahci-bulk:
