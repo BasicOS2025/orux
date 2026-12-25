@@ -7854,7 +7854,13 @@ static void arena_reclaim_root_tail(const struct vm *extra){
 #define SCRATCH_ALIAS_MAX (UINT64_C(3)<<30)
 extern uint64_t pml4[];
 static uint64_t scratch_alias_pd[3][512] __attribute__((aligned(4096)));
-static uint64_t scratch_alias_pt[1536][512] __attribute__((aligned(4096)));
+/* Reserve only the hardware page tables required by the current scratch
+   view. The 3 GiB maximum no longer consumes 6 MiB permanently. Keep a
+   bounded 512 MiB recovery view when the shared pool cannot allocate. */
+enum { SCRATCH_PT_FALLBACK_ROWS=256 };
+static uint64_t scratch_alias_pt_fallback[SCRATCH_PT_FALLBACK_ROWS][512] __attribute__((aligned(4096)));
+static uint64_t (*scratch_alias_pt)[512];
+static unsigned scratch_alias_pt_rows;
 static struct retired_arena_range scratch_alias_parts[2];
 static size_t scratch_alias_size;
 /* A short-lived synchronous fork can borrow the parent's read-only
@@ -7875,6 +7881,15 @@ static void scratch_alias_reset(void){
     uint64_t *pdpt=scratch_alias_pdpt();
     for(unsigned i=0;i<(scratch_alias_size+((1u<<30)-1))/(1u<<30);i++)pdpt[256+i]=0;
     scratch_alias_flush();
+    if(scratch_alias_pt){
+        size_t bytes=(size_t)scratch_alias_pt_rows*4096u;
+        memset(scratch_alias_pt,0,bytes);
+        if(scratch_alias_pt!=scratch_alias_pt_fallback){
+            tmp_global_release((uint8_t *)scratch_alias_pt,bytes);
+            print("BASICOS_SCRATCH_PT_RELEASE_KIB ");number((uint32_t)(bytes>>10));print("\n");
+        }
+        scratch_alias_pt=NULL;scratch_alias_pt_rows=0;
+    }
     scratch_alias_size=0;
     scratch_cow_origin=scratch_cow_pool=NULL;
     scratch_cow_bytes=scratch_cow_capacity=scratch_cow_used=0;
@@ -7910,8 +7925,21 @@ static uint8_t *scratch_alias_map_prefix(uint8_t *prefix,size_t shared,
     uint64_t *pdpt=scratch_alias_pdpt();
     unsigned dirs=(unsigned)((total+((1u<<30)-1))/(1u<<30));
     for(unsigned i=0;i<dirs;i++)if(pdpt[256+i])return NULL;
+    unsigned tables=(unsigned)((total+((1u<<21)-1))/(1u<<21));
+    if(!tables||tables>1536u)return NULL;
+    size_t bytes=(size_t)tables*4096u;
+    uint8_t *storage=tmp_global_allocate(bytes);
+    if(storage&&((uintptr_t)storage&4095u)){
+        tmp_global_release(storage,bytes);storage=NULL;
+    }
+    if(storage){
+        scratch_alias_pt=(void *)storage;
+        print("BASICOS_SCRATCH_PT_ALLOC_KIB ");number((uint32_t)(bytes>>10));print("\n");
+    }else if(tables<=SCRATCH_PT_FALLBACK_ROWS)scratch_alias_pt=scratch_alias_pt_fallback;
+    else return NULL;
+    scratch_alias_pt_rows=tables;
     memset(scratch_alias_pd,0,sizeof(scratch_alias_pd));
-    memset(scratch_alias_pt,0,sizeof(scratch_alias_pt));
+    memset(scratch_alias_pt,0,bytes);
     for(size_t offset=0;offset<total;offset+=4096){
         unsigned table=(unsigned)(offset>>21),page=(unsigned)((offset>>12)&511);
         uintptr_t physical;
@@ -9275,9 +9303,11 @@ static int elf_fork(struct vm *parent,uint64_t flags,uint64_t child_tid_address,
             }else if(room>(16u<<20)&&capacity<=room-(16u<<20))
                 physical=space->storage+(parent->elf_map_limit-parent->base)-capacity;
             if(physical){
+                /* Remove the entire physical reservation, including its COW
+                   copy pool, before the page-table allocator can take RAM. */
+                if(retired<0){if(upper)high_remaining-=capacity;else parent->elf_map_limit-=capacity;}
                 scratch_storage=scratch_alias_map_prefix(space->storage,used,physical,mapped,NULL,0);
                 if(scratch_storage){
-                    if(retired<0){if(upper)high_remaining-=capacity;else parent->elf_map_limit-=capacity;}
                     scratch_alias_parts[0].size=capacity;
                     scratch_cow_origin=space->storage;scratch_cow_pool=physical+mapped;
                     scratch_cow_bytes=used;scratch_cow_capacity=cow_pool;scratch_cow_used=0;
@@ -9285,6 +9315,8 @@ static int elf_fork(struct vm *parent,uint64_t flags,uint64_t child_tid_address,
                     print("ELF root fork COW borrowed MiB ");number(used>>20);
                     print(" private pool MiB ");number(capacity>>20);print("\n");
                 }else if(retired>=0)arena_retire(physical,capacity);
+                else if(upper)high_remaining+=capacity;
+                else parent->elf_map_limit+=capacity;
             }
         }
     }
@@ -9315,12 +9347,11 @@ static int elf_fork(struct vm *parent,uint64_t flags,uint64_t child_tid_address,
             size_t lo=capacity-hi;
             uint8_t *upper=hi?high_arena+high_remaining-hi:NULL;
             uint8_t *lower=lo?space->storage+(parent->elf_map_limit-parent->base)-lo:NULL;
+            parent->elf_map_limit-=lo;high_remaining-=hi;
             scratch_storage=hi?scratch_alias_map_prefix(space->storage,shared,upper,hi,lower,lo):
                                scratch_alias_map_prefix(space->storage,shared,lower,lo,NULL,0);
-            if(scratch_storage){
-                parent->elf_map_limit-=lo;high_remaining-=hi;
-                scratch_room=shared+capacity;
-            }
+            if(scratch_storage)scratch_room=shared+capacity;
+            else {parent->elf_map_limit+=lo;high_remaining+=hi;}
         }
         if(scratch_storage){
             scratch_is_alias=true;scratch_shared=shared;space->frozen_prefix=shared;
@@ -9359,13 +9390,13 @@ static int elf_fork(struct vm *parent,uint64_t flags,uint64_t child_tid_address,
             if(lowpart<=room){
                 uint8_t *low=space->storage+(parent->elf_map_limit-parent->base)-lowpart;
                 uint8_t *high=high_arena+high_remaining-highpart;
+                parent->elf_map_limit-=lowpart;high_remaining-=highpart;
                 scratch_storage=scratch_alias_map(high,highpart,low,lowpart);
                 if(scratch_storage){
                     scratch_is_alias=true;scratch_room=minimum;
-                    parent->elf_map_limit-=lowpart;high_remaining-=highpart;
                     print("ELF root fork alias high MiB ");number(highpart>>20);
                     print(" low MiB ");number(lowpart>>20);print("\n");
-                }
+                }else {parent->elf_map_limit+=lowpart;high_remaining+=highpart;}
             }
             if(!scratch_storage)return -12;
         }else{
