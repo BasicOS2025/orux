@@ -1079,6 +1079,26 @@ enum guest_disk_result disk_system_mkdir(const char *path) {
     disk_refresh();
     return GUEST_DISK_OK;
 }
+/* Remove only the empty, identity-checked temporary directory requested by
+   the native guest filesystem. The caller must also check RAM-only children
+   and live directory handles that aren't represented on disk. */
+enum guest_disk_result disk_system_rmdir(const char *path,uint32_t expected_cluster) {
+    if(!path||!starts(path,"/tmp/")||!expected_cluster)return GUEST_DISK_DENIED;
+    struct exfat_node parent,node;
+    char name[64];
+    enum guest_disk_result result=system_parent(path,&parent,name);
+    if(result!=GUEST_DISK_OK)return result;
+    if(!exfat_find(&parent,name,&node))return GUEST_DISK_MISSING;
+    if(!node.directory)return GUEST_DISK_NOT_DIRECTORY;
+    if(node.cluster!=expected_cluster)return GUEST_DISK_DENIED;
+    for(unsigned i=0;i<=depth;i++)if(node.cluster==exfat_folders[i].cluster)return GUEST_DISK_BUSY;
+    if(!exfat_empty(&node))return GUEST_DISK_NOT_EMPTY;
+    if(!exfat_unlink(&parent,&node)||!flush_disk()){disk_refresh();return GUEST_DISK_IO;}
+    if(has_clipboard&&exfat_clipboard_dir.cluster==parent.cluster&&exfat_clipboard.entry==node.entry)has_clipboard=false;
+    exfat_release(&node);
+    bool flushed=flush_disk();disk_refresh();
+    return flushed?GUEST_DISK_OK:GUEST_DISK_IO;
+}
 bool disk_install_opt(const struct file *file) {
     const char *path=file->name;
     if (!exfat||(!starts(path,"opt/")&&!starts(path,"usr/")&&!starts(path,"etc/")&&

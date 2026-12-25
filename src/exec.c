@@ -9243,6 +9243,8 @@ static int64_t elf_disk_error(enum guest_disk_result result) {
         case GUEST_DISK_IO: return -5;
         case GUEST_DISK_DENIED: return -13;
         case GUEST_DISK_NOT_DIRECTORY: return -20;
+        case GUEST_DISK_NOT_EMPTY: return -39;
+        case GUEST_DISK_BUSY: return -16;
         default: return -5;
     }
 }
@@ -9370,6 +9372,49 @@ static const char *elf_tmp_child_name(const char *path,const char *dir){
     const char *name=path+n+1;
     for(const char *p=name;*p;p++)if(*p=='/')return NULL;
     return name;
+}
+static bool elf_dir_live(const struct vm *vm,const char *path,uint32_t cluster){
+    if(!vm)return false;
+    const char *cwd=guest_cwd_const(vm);size_t n=strlen(path);
+    if(eq(cwd,path)||(strlen(cwd)>n&&!memcmp(cwd,path,n)&&cwd[n]=='/'))return true;
+    for(unsigned i=0;i<ELF_FD_SLOTS;i++){
+        const struct elf_file *f=&vm->linux_files[i];
+        if(f->open&&f->node.directory&&f->node.cluster==cluster)return true;
+    }
+    return false;
+}
+static int64_t elf_tmp_rmdir(struct vm *vm,const char *path){
+    if(!starts(path,"/tmp/")||!path[5])return -30;
+    if(guest_uid(vm)==65534u)return -13;
+    /* Keep the kernel's designated D-Bus activation directory intact. */
+    if(eq(path,"/tmp/orux-runtime")||eq(path,"/tmp/orux-runtime/dbus-1")||
+       eq(path,"/tmp/orux-runtime/dbus-1/services"))return -13;
+    struct exfat_node node;
+    if(elf_tmp_find(path,false)||elf_path_socket(path))return -20;
+    if(!disk_system_stat(path,&node))return -2;
+    if(!node.directory)return -20;
+    if(!elf_guest_owned_dir(node.cluster,path))return -13;
+    for(unsigned i=0;i<ELF_TMP_FILES;i++)
+        if(elf_tmp_files[i].used&&elf_tmp_child_name(elf_tmp_files[i].path,path))return -39;
+    for(unsigned i=0;i<ELF_TMP_ALIASES;i++)
+        if(elf_tmp_aliases[i].slot&&elf_tmp_child_name(elf_tmp_aliases[i].path,path))return -39;
+    size_t n=strlen(path);
+    for(unsigned i=0;i<ELF_FD_SLOTS;i++){
+        const struct elf_socket *sock=&elf_sockets[i];
+        if(sock->references&&sock->bound&&sock->name_len>n+1&&
+           !memcmp(sock->name,path,n)&&sock->name[n]=='/')return -39;
+    }
+    if(elf_dir_live(vm,path,node.cluster)||elf_dir_live(elf_process_root,path,node.cluster))return -16;
+    for(unsigned i=0;i<RENDER_SLOTS;i++)
+        if(render_slots[i].active&&elf_dir_live(&render_slots[i].task,path,node.cluster))return -16;
+    enum guest_disk_result result=disk_system_rmdir(path,node.cluster);
+    if(result==GUEST_DISK_OK){
+        for(unsigned i=0;i<ELF_TMP_FILES;i++)
+            if(elf_dir_modes[i].cluster==node.cluster&&eq(elf_dir_modes[i].path,path))
+                memset(&elf_dir_modes[i],0,sizeof(elf_dir_modes[i]));
+        elf_notify(path,0x200);
+    }
+    return elf_disk_error(result);
 }
 static __attribute__((unused)) int64_t elf_tmp_dirents(struct vm *vm,unsigned fd,uint64_t buffer,uint64_t capacity){
     const uint64_t virt=UINT64_C(1)<<62;
@@ -13016,18 +13061,23 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     else if(!*path||!*dest)r[AX]=(uint64_t)(int64_t)-2;
                     else if(!elf_resolve_at_path(vm,r[DI],path,source_path)||!elf_resolve_at_path(vm,r[DX],dest,dest_path))r[AX]=(uint64_t)(int64_t)-2;
                     else r[AX]=(uint64_t)(int64_t)elf_tmp_move(source_path,dest_path);
-                } else if (r[AX]==82||r[AX]==87||r[AX]==263) {
-                    bool at=r[AX]==263;
+                } else if (r[AX]==82||r[AX]==84||r[AX]==87||r[AX]==263) {
+                    bool at=r[AX]==263,remove_dir=r[AX]==84||(at&&r[DX]==0x200);
                     const char *path=win_string(vm,at?r[SI]:r[DI],4096);
                     const char *dest=r[AX]==82?win_string(vm,r[SI],4096):NULL;
                     char source_path[GUEST_PATH_MAX],dest_path[GUEST_PATH_MAX];
                     if (!path||(r[AX]==82&&!dest)) r[AX]=(uint64_t)(int64_t)-14;
-                    else if (at&&r[DX]) r[AX]=(uint64_t)(int64_t)-22;
+                    else if (at&&r[DX]&&r[DX]!=0x200) r[AX]=(uint64_t)(int64_t)-22;
                     else if (!*path||(dest&&!*dest)) r[AX]=(uint64_t)(int64_t)-2;
                     else if (!elf_resolve_at_path(vm,at?r[DI]:UINT64_MAX-99,path,source_path)||
                         (dest&&!elf_resolve_at_path(vm,UINT64_MAX-99,dest,dest_path)))
                         r[AX]=(uint64_t)(int64_t)-2;
-                    else r[AX]=(uint64_t)(int64_t)elf_tmp_move(source_path,dest?dest_path:NULL);
+                    else if(remove_dir)r[AX]=(uint64_t)elf_tmp_rmdir(vm,source_path);
+                    else if(!dest){
+                        struct exfat_node node;
+                        if(disk_system_stat(source_path,&node)&&node.directory)r[AX]=(int64_t)-21;
+                        else r[AX]=(uint64_t)(int64_t)elf_tmp_move(source_path,NULL);
+                    }else r[AX]=(uint64_t)(int64_t)elf_tmp_move(source_path,dest_path);
                 } else if ((r[AX]==137||r[AX]==138)&&vm->elf_dynamic) {
                     struct exfat_node node;
                     bool temporary=false,found=false;
