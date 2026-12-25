@@ -1946,6 +1946,52 @@ static bool elf_fd_valid(const struct vm *vm,uint64_t fd){
     return fd<3?(elf_stdio(vm,fd)!=0||vm->elf_stdio_socket[fd]!=0):
         fd<ELF_FD_LIMIT&&vm->linux_files[fd-3].open;
 }
+/* close(2) and close_range(2) share the same reference, lock and watch teardown. */
+static int elf_close_fd(struct vm *vm,unsigned fd){
+    if(!elf_fd_valid(vm,fd))return -9;
+    if(fd<3){
+        if(vm->elf_stdio_socket[fd]){
+            elf_socket_close(vm->elf_stdio_socket[fd]);vm->elf_stdio_socket[fd]=0;
+        }
+        if(vm->elf_space)elf_watch_forget_fd(vm->elf_space,fd);
+        vm->null_stdio&=~(1u<<fd);vm->elf_closed_stdio|=1u<<fd;
+        vm->elf_stdio_cloexec&=~(1u<<fd);
+        return 0;
+    }
+    struct elf_file *f=&vm->linux_files[fd-3];
+    if(f->socket)elf_socket_close(f->socket);
+    if(f->temporary){
+        unsigned slot=f->temp_slot;
+        if(!f->readonly&&elf_ozone_frame(vm,&elf_tmp_files[slot-1]))print("Ozone frame ready\n");
+        tmp_close_lock(vm,f);
+        elf_tmp_release(slot);
+    }
+    f->open=false;
+    if(vm->elf_space)elf_watch_forget_fd(vm->elf_space,fd);
+    return 0;
+}
+static int elf_close_range(struct vm *vm,unsigned first,unsigned last,unsigned flags){
+    enum { RANGE_UNSHARE=2,RANGE_CLOEXEC=4 };
+    if(first>last||(flags&~(RANGE_UNSHARE|RANGE_CLOEXEC)))return -22;
+    /* Processes already have separate descriptor tables. Threads in one VM
+       share its table, so reject a request to unshare a live threaded table
+       instead of pretending isolation or closing another thread's files. */
+    if((flags&RANGE_UNSHARE)&&vm->elf_space){
+        unsigned live=0;
+        for(unsigned i=0;i<vm->linux_thread_count;i++)live+=vm->elf_space->threads[i].active;
+        if(live>1)return -38;
+    }
+    if(first>=ELF_FD_LIMIT)return 0;
+    if(last>=ELF_FD_LIMIT)last=ELF_FD_LIMIT-1;
+    for(unsigned fd=first;fd<=last;fd++){
+        if(!elf_fd_valid(vm,fd))continue;
+        if(flags&RANGE_CLOEXEC){
+            if(fd<3)vm->elf_stdio_cloexec|=1u<<fd;
+            else vm->linux_files[fd-3].descriptor_flags|=1;
+        }else (void)elf_close_fd(vm,fd);
+    }
+    return 0;
+}
 static int elf_dup(struct vm *vm,uint64_t fd,uint64_t minimum,bool cloexec) {
     fd=(uint32_t)fd;
     unsigned stream=elf_stdio(vm,fd);
@@ -12530,36 +12576,9 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         r[AX]=used;
                     }
                 } else if (r[AX]==3) {
-                    uint64_t fd=r[DI];
-                    if (fd<3&&elf_fd_valid(vm,fd)) {
-                        if(vm->elf_stdio_socket[fd]){
-                            elf_socket_close(vm->elf_stdio_socket[fd]);vm->elf_stdio_socket[fd]=0;
-                        }
-                        if(vm->elf_space)elf_watch_forget_fd(vm->elf_space,(unsigned)fd);
-                        vm->null_stdio&=~(1u<<fd);
-                        vm->elf_closed_stdio|=1u<<fd;
-                        vm->elf_stdio_cloexec&=~(1u<<fd);
-                        r[AX]=0;
-                    } else if (fd<3||fd>=ELF_FD_LIMIT||!vm->linux_files[fd-3].open) {
-                        /* Match Linux close(2): invalid descriptors return EBADF.
-                           Reporting success here trips Chromium's descriptor
-                           ownership checks in forked renderer processes. */
-                        r[AX]=(uint64_t)(int64_t)-9;
-                    }
-                    else {
-                        if (vm->linux_files[fd-3].socket) elf_socket_close(vm->linux_files[fd-3].socket);
-                        if (vm->linux_files[fd-3].temporary) {
-                            unsigned slot=vm->linux_files[fd-3].temp_slot;
-                            struct elf_tmp_file *tmp=&elf_tmp_files[slot-1];
-                            if (!vm->linux_files[fd-3].readonly&&elf_ozone_frame(vm,tmp))
-                                print("Ozone frame ready\n");
-                            tmp_close_lock(vm,&vm->linux_files[fd-3]);
-                            elf_tmp_release(slot);
-                        }
-                        vm->linux_files[fd-3].open=false;
-                        if(vm->elf_space)elf_watch_forget_fd(vm->elf_space,(unsigned)fd);
-                        r[AX]=0;
-                    }
+                    r[AX]=(uint64_t)(int64_t)(r[DI]>=ELF_FD_LIMIT?-9:elf_close_fd(vm,(unsigned)r[DI]));
+                } else if (r[AX]==436) { /* close_range */
+                    r[AX]=(uint64_t)(int64_t)elf_close_range(vm,(unsigned)r[DI],(unsigned)r[SI],(unsigned)r[DX]);
                 } else if (r[AX]==0||r[AX]==17||(r[AX]==45&&!r[8]&&!(r[10]&2))) {
                     uint64_t fd=r[DI],requested=r[DX],offset=r[AX]==17?r[10]:0;
                     unsigned stream=elf_stdio(vm,fd);
