@@ -592,10 +592,10 @@ enum { GUEST_X=112,GUEST_Y=89,GUEST_W=800,GUEST_H=600 };
 static unsigned guest_frame_client,guest_frame_surface;
 static int guest_frame_slot=-1;
 static struct ui_window_registry guest_windows;
-/* Four resident fallback frames fit low-memory guests. Additional cached
-   windows reserve physical backing only while mapped, from the shared
-   bounded high-memory pool. No unbacked window is advertised to taskbars. */
-enum { GUEST_BASE_WINDOWS=4 };
+/* One resident recovery frame. Other cached windows reserve real physical
+   backing only while mapped, and return it when closed. No unbacked window
+   is advertised to taskbars. */
+enum { GUEST_BASE_WINDOWS=1 };
 static uint32_t guest_base_frames[GUEST_BASE_WINDOWS][800*600];
 static struct guest_window_frame {
     uint32_t *pixels;
@@ -605,13 +605,36 @@ static struct guest_window_frame {
 /* Store global layer pixels at canvas resolution once per SHM frame.
    Keep logical rectangular geometry intact for Wayland pointer routing. */
 enum { GUEST_LAYERS=24, GUEST_LAYER_PIXELS=WIDTH*HEIGHT*3 };
-static uint32_t guest_layer_pool[GUEST_LAYER_PIXELS];
+/* Layers no longer reserve three full screens before a compositor exists.
+   Each mapped layer owns a bounded physical allocation sized to its decoded
+   canvas rectangle. A small recovery strip remains available without the
+   shared allocation pool. */
+enum { GUEST_LAYER_FALLBACK_PIXELS=16384 };
+static uint32_t guest_layer_fallback[GUEST_LAYER_FALLBACK_PIXELS];
+static bool guest_layer_fallback_used;
 static struct ui_scale_axis guest_scale_x[WIDTH];
 static struct guest_layer_state {
-    unsigned client,surface,root,order,x,y,w,h,offset;
-    unsigned px,py,pw,ph;
+    unsigned client,surface,root,order,x,y,w,h;
+    unsigned px,py,pw,ph,capacity;
+    uint32_t *pixels;
 } guest_layers[GUEST_LAYERS];
 static unsigned guest_layer_used,layer_grab_client,layer_grab_surface;
+static void guest_layer_remove(unsigned slot);
+static uint32_t *guest_layer_allocate(unsigned count,unsigned *capacity){
+    size_t bytes=(size_t)count*sizeof(uint32_t);
+    uint32_t *pixels=ui_window_backing_allocate(bytes);
+    unsigned cap=count;
+    if(!pixels&&count<=GUEST_LAYER_FALLBACK_PIXELS&&!guest_layer_fallback_used){
+        guest_layer_fallback_used=true;pixels=guest_layer_fallback;cap=GUEST_LAYER_FALLBACK_PIXELS;
+    }
+    if(pixels){memset(pixels,0,bytes);*capacity=cap;}
+    return pixels;
+}
+static void guest_layer_release_pixels(uint32_t *pixels,unsigned capacity){
+    if(!pixels)return;
+    if(pixels==guest_layer_fallback){guest_layer_fallback_used=false;return;}
+    ui_window_backing_release(pixels,(size_t)capacity*sizeof(uint32_t));
+}
 static bool lxqt_default_mode,lxqt_boot_finished,lxqt_boot_drawn,lxqt_boot_ready_reported;
 static unsigned lxqt_boot_phase;
 #ifdef __x86_64__
@@ -704,7 +727,8 @@ void ui_guest_reset(void){
     guest_visible=guest_window_grab=guest_maximized=false;guest_frame_client=guest_frame_surface=0;guest_frame_slot=-1;
     for(unsigned i=0;i<UI_WINDOW_SLOTS;i++)guest_frame_release(i);
     memset(&guest_windows,0,sizeof(guest_windows));
-    guest_layer_used=layer_grab_client=layer_grab_surface=0;memset(guest_layers,0,sizeof(guest_layers));dirty=true;
+    for(unsigned i=0;i<GUEST_LAYERS;i++)guest_layer_remove(i);
+    guest_layer_used=layer_grab_client=layer_grab_surface=0;dirty=true;
 }
 
 void ui_guest_frame(const uint8_t *pixels,unsigned w,unsigned h,unsigned channels,unsigned stride) {
@@ -752,10 +776,8 @@ bool ui_guest_wayland_frame(const uint8_t *pixels,unsigned w,unsigned h,unsigned
 static void guest_layer_remove(unsigned slot){
     struct guest_layer_state *old=&guest_layers[slot];
     if(!old->client)return;
-    unsigned count=old->pw*old->ph,end=old->offset+count;
-    memmove(guest_layer_pool+old->offset,guest_layer_pool+end,(guest_layer_used-end)*sizeof(uint32_t));
-    for(unsigned i=0;i<GUEST_LAYERS;i++)
-        if(guest_layers[i].client&&guest_layers[i].offset>=end)guest_layers[i].offset-=count;
+    unsigned count=old->pw*old->ph;
+    guest_layer_release_pixels(old->pixels,old->capacity);
     guest_layer_used-=count;memset(old,0,sizeof(*old));dirty=true;
 }
 void ui_guest_wayland_drop(unsigned client){
@@ -799,22 +821,23 @@ bool ui_guest_wayland_layer(const uint8_t *pixels,unsigned w,unsigned h,unsigned
     unsigned count=pw*ph;
     bool changed=!entry->client||entry->x!=x||entry->y!=y||entry->w!=dw||entry->h!=dh||entry->order!=order||entry->root!=root||
         entry->px!=px||entry->py!=py||entry->pw!=pw||entry->ph!=ph;
-    if(entry->client&&(entry->pw!=pw||entry->ph!=ph)){
-        unsigned old_count=entry->pw*entry->ph;
-        if(count>GUEST_LAYER_PIXELS-guest_layer_used+old_count)return false;
-        guest_layer_remove(slot);
+    unsigned old_count=entry->client?entry->pw*entry->ph:0;
+    if(count>GUEST_LAYER_PIXELS-guest_layer_used+old_count)return false;
+    if(!entry->pixels||count>entry->capacity||(count!=old_count&&count<entry->capacity/2)){
+        unsigned cap=0;uint32_t *next=guest_layer_allocate(count,&cap);
+        if(next){
+            guest_layer_release_pixels(entry->pixels,entry->capacity);
+            entry->pixels=next;entry->capacity=cap;changed=true;
+        }else if(!entry->pixels||count>entry->capacity)return false;
     }
-    if(!entry->client){
-        if(count>GUEST_LAYER_PIXELS-guest_layer_used)return false;
-        entry->offset=guest_layer_used;guest_layer_used+=count;
-    }
+    guest_layer_used=guest_layer_used-old_count+count;
     entry->client=client;entry->surface=surface;entry->order=order;entry->root=root;
     entry->x=x;entry->y=y;entry->w=dw;entry->h=dh;
     entry->px=px;entry->py=py;entry->pw=pw;entry->ph=ph;
     if(crop){
         if(ui_scale_bgra_rect_cache(pixels,w,h,stride,opaque,crop->x,crop->y,crop->width,crop->height,
-                                    guest_layer_pool+entry->offset,pw,ph,guest_scale_x))changed=true;
-    }else if(ui_scale_bgra_cache(pixels,w,h,stride,opaque,guest_layer_pool+entry->offset,pw,ph,guest_scale_x))changed=true;
+                                    entry->pixels,pw,ph,guest_scale_x))changed=true;
+    }else if(ui_scale_bgra_cache(pixels,w,h,stride,opaque,entry->pixels,pw,ph,guest_scale_x))changed=true;
     if(changed){dirty=true;ui_draw();}
     return true;
 }
@@ -842,7 +865,7 @@ static void draw_guest_layers(unsigned min_order,unsigned max_order){
             if(!l->client||l->order!=order||
                (l->root&&(!guest_visible||l->client!=guest_frame_client||l->root!=guest_frame_surface)))continue;
             for(unsigned row=0;row<l->ph;row++)for(unsigned col=0;col<l->pw;col++){
-                uint32_t p=guest_layer_pool[l->offset+row*l->pw+col];
+                uint32_t p=l->pixels[row*l->pw+col];
                 unsigned a=p>>24;if(!a)continue;
                 uint32_t *dst=canvas+(l->py+row)*WIDTH+l->px+col;
                 if(a==255){*dst=p&0xffffff;continue;}
@@ -894,7 +917,7 @@ static void draw_guest_subsurfaces(unsigned order){
         if(!guest_maximized){
             for(unsigned y=0;y<l->h;y++)for(unsigned x=0;x<l->w;x++){
                 uint32_t *dst=canvas+(89+l->y+y)*WIDTH+112+l->x+x;
-                *dst=guest_over(guest_layer_pool[l->offset+y*l->w+x],*dst);
+                *dst=guest_over(l->pixels[y*l->w+x],*dst);
             }
             continue;
         }
@@ -903,7 +926,7 @@ static void draw_guest_subsurfaces(unsigned order){
         unsigned dw=(l->x+l->w)*(unsigned)body.w/800-px,dh=(l->y+l->h)*(unsigned)body.h/600-py;
         for(unsigned y=0;y<dh;y++)for(unsigned x=0;x<dw;x++){
             uint32_t *dst=canvas+(body.y+py+y)*WIDTH+body.x+px+x;
-            *dst=guest_over(guest_layer_pool[l->offset+(y*l->h/dh)*l->w+x*l->w/dw],*dst);
+            *dst=guest_over(l->pixels[(y*l->h/dh)*l->w+x*l->w/dw],*dst);
         }
     }
 }
