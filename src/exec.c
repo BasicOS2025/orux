@@ -216,7 +216,7 @@ struct vm {
     bool elf_child_process,elf_chrome_zygote,elf_execed_since_fork;
     uint64_t process_retired,elf_start_ticks;
     /* Bounded I/O response credits; never alter wall-clock time. */
-    unsigned net_io_credit,net_thread_credit,net_preferred_tid;
+    unsigned net_io_credit,net_thread_credit,net_preferred_tid,ui_io_credit;
     unsigned elf_session_id,elf_process_group;
     bool data_limit_set;
     uint64_t data_soft_limit,data_hard_limit;
@@ -516,6 +516,7 @@ static struct elf_socket {
     uint32_t pipe_inode;bool pipe;
     uint16_t read_epoch,write_epoch;
     bool pointer_event_pending;
+    unsigned ui_pending_bytes;uint32_t ui_input_ms;
     unsigned sender_pid,sender_pidns,sender_local_pid;
     bool sender_valid;
     struct inet_endpoint endpoint;
@@ -548,6 +549,7 @@ static struct elf_pty {
 enum { ORUX_WL_CONNECTIONS=20 };
 static struct { bool used,layer_seen,toplevel_seen; unsigned trace_count; struct orux_wl state; } wayland_connections[ORUX_WL_CONNECTIONS];
 static unsigned active_wayland_socket,active_toplevel_socket,active_toplevel_surface,wayland_keymap_size,active_layer_pointer_socket;
+static void elf_ui_input_progress(struct elf_socket *sock);
 static void elf_socket_creator(struct elf_socket *s,const struct vm *vm){
     s->creator_pid=vm->pid;s->creator_pidns=vm->pid_namespace;s->creator_local_pid=guest_pid(vm);
 }
@@ -617,19 +619,26 @@ bool wayland_guest_scan(uint8_t scan,bool extended){
         case 0x4f:key=107;break;case 0x50:key=108;break;case 0x51:key=109;break;case 0x52:key=110;break;case 0x53:key=111;break;
         case 0x5b:key=125;break;case 0x5c:key=126;break;case 0x5d:key=127;break;default:return false;}}
     struct elf_socket *sock=&elf_sockets[active_wayland_socket-1];
-    return orux_wl_key(&wayland_connections[sock->wayland-1].state,key,(scan&128u)==0,wayland_time(),elf_wayland_emit,sock);
+    unsigned before=sock->length;
+    bool accepted=orux_wl_key(&wayland_connections[sock->wayland-1].state,key,(scan&128u)==0,wayland_time(),elf_wayland_emit,sock);
+    if(accepted&&sock->length>before)elf_ui_input_progress(sock);
+    return accepted;
 }
 void wayland_guest_pointer(int x,int y,bool inside,unsigned buttons){
     if(!wayland_guest_window_active())return;
     struct elf_socket *sock=&elf_sockets[active_toplevel_socket-1];
     struct orux_wl *w=&wayland_connections[sock->wayland-1].state;
     if(inside&&buttons&&!w->buttons)wayland_guest_focus(active_toplevel_socket,active_toplevel_surface);
-    (void)orux_wl_pointer_surface(w,active_toplevel_surface,x,y,inside,buttons,wayland_time(),elf_wayland_emit,sock);
+    unsigned before=sock->length,prior=w->buttons;
+    bool accepted=orux_wl_pointer_surface(w,active_toplevel_surface,x,y,inside,buttons,wayland_time(),elf_wayland_emit,sock);
+    if(accepted&&prior!=buttons&&sock->length>before)elf_ui_input_progress(sock);
 }
 void wayland_guest_close(void){
     if(!wayland_guest_window_active())return;
     struct elf_socket *sock=&elf_sockets[active_toplevel_socket-1];
+    unsigned before=sock->length;
     (void)orux_wl_toplevel_close(&wayland_connections[sock->wayland-1].state,active_toplevel_surface,elf_wayland_emit,sock);
+    if(sock->length>before)elf_ui_input_progress(sock);
 }
 void wayland_guest_layer_pointer(unsigned client,unsigned surface,int x,int y,unsigned buttons){
     if(active_layer_pointer_socket&&active_layer_pointer_socket!=client){
@@ -651,7 +660,7 @@ void wayland_guest_layer_pointer(unsigned client,unsigned surface,int x,int y,un
         print("Wayland layer button client ");number(sock->wayland);print(" surface ");number(surface);
         print(" x ");number((uint32_t)x);print(" y ");number((uint32_t)y);print(" buttons ");number(buttons);
         print(" accepted ");number(accepted);print(" queue ");number(before);print(" -> ");number(sock->length);print("\n");
-        if(accepted&&sock->length>before)sock->pointer_event_pending=true;
+        if(accepted&&sock->length>before){sock->pointer_event_pending=true;elf_ui_input_progress(sock);}
     }
 }
 static void elf_wayland_frame(void *context,const uint8_t *pixels,unsigned width,unsigned height,unsigned stride,
@@ -679,6 +688,7 @@ static void elf_wayland_frame(void *context,const uint8_t *pixels,unsigned width
         ui_guest_title(w->frame_title[0]?w->frame_title:sock->client_title);
         ui_guest_wayland_frame(pixels,width,height,stride,opaque,id,w->frame_decoration==ORUX_WL_SSD);
     }
+    orux_wl_set_frame_time(&wayland_connections[sock->wayland-1].state,wayland_time());
     /* Log an actual first layer/toplevel, not every identical repaint. */
     bool *seen=layer?&wayland_connections[sock->wayland-1].layer_seen:&wayland_connections[sock->wayland-1].toplevel_seen;
     if(!*seen){*seen=true;print(layer?"Wayland SHM frame ready (layer)\n":"Wayland SHM frame ready (toplevel) ");
@@ -707,6 +717,7 @@ static int elf_wayland_send_fds(struct elf_socket *socket,const uint8_t *data,si
         }
     }
 #endif
+    orux_wl_set_frame_time(&wayland_connections[socket->wayland-1].state,wayland_time());
     if (!orux_wl_feed_fds(&wayland_connections[socket->wayland-1].state,data,size,
                       fds,count,elf_wayland_emit,elf_wayland_frame,socket)) {
         struct orux_wl *state=&wayland_connections[socket->wayland-1].state;
@@ -3419,6 +3430,14 @@ static void elf_record_sender(struct elf_socket *peer,const struct vm *vm){
    A stream may fill, drain and refill entirely while its edge watcher is
    executing its callback; sampling only the last poll loses that edge. */
 static void elf_socket_consumed(struct elf_socket *s,unsigned before){
+    if(s->wayland&&s->ui_pending_bytes&&before>s->length){
+        unsigned consumed=before-s->length;
+        if(consumed>=s->ui_pending_bytes){
+            print("BASICOS_UI_INPUT drained_ms=");number(wayland_time()-s->ui_input_ms);
+            print(" pid=");number(s->creator_pid);print("\n");
+            s->ui_pending_bytes=0;
+        }else s->ui_pending_bytes-=consumed;
+    }
     if(s->wayland&&s->pointer_event_pending&&before>s->length){
         print("Wayland button queue consumed client ");number(s->wayland);print(" ");number(before);print(" -> ");number(s->length);print("\n");
         if(!s->length)s->pointer_event_pending=false;
@@ -7771,6 +7790,22 @@ static void renderer_step(struct render_slot *slot) {
     arena_reclaim_root_tail(NULL);
 }
 
+/* Only boost an actual foreground Wayland input queue's live owner with
+   a matching open socket. Reused PIDs or idle mouse motion get no credit.
+   A bounded credit never removes the regular quantum of another guest. */
+static void elf_ui_input_progress(struct elf_socket *sock){
+    unsigned pid=sock->creator_pid,id=(unsigned)(sock-elf_sockets)+1;
+    if(pid<2||pid>=2+RENDER_SLOTS)return;
+    struct render_slot *slot=&render_slots[pid-2];
+    struct vm *task=&slot->task;
+    if(!slot->active||slot->pid!=pid||task->pid!=pid||task->pid_namespace!=sock->creator_pidns)return;
+    bool owns=false;
+    for(unsigned i=0;i<ELF_FD_SLOTS;i++)
+        if(task->linux_files[i].open&&task->linux_files[i].socket==id){owns=true;break;}
+    if(!owns)return;
+    task->ui_io_credit=6;
+    if(!sock->ui_pending_bytes){sock->ui_pending_bytes=sock->length;sock->ui_input_ms=wayland_time();}
+}
 /* Root process owns event collection. Poll before and during each peer
    round, not only after many full rounds of busy guest work. */
 static bool elf_schedule_peers(struct vm *root){
@@ -7827,6 +7862,10 @@ static bool elf_schedule_peers(struct vm *root){
             if(slot->task.net_thread_credit)quanta=8;
             --slot->task.net_io_credit;
         }
+        if(slot->task.ui_io_credit){
+            if(quanta<8)quanta=8;
+            --slot->task.ui_io_credit;
+        }
         for(unsigned q=0;q<quanta&&slot->active;q++){
             renderer_step(slot);
             if(++since_input==4){
@@ -7855,7 +7894,7 @@ static bool elf_pid_slot_available(unsigned index){
 }
 static void elf_child_identity(struct vm *child,const struct vm *parent,unsigned pid,bool newpid){
     child->pid=pid;child->elf_execed_since_fork=false;render_slots[pid-2].generation=++elf_process_generation;
-    child->net_io_credit=child->net_thread_credit=child->net_preferred_tid=0;
+    child->net_io_credit=child->net_thread_credit=child->net_preferred_tid=child->ui_io_credit=0;
     child->elf_start_ticks=elf_proc_start_ticks();child->parent_pid=parent->pid;child->parent_visible_pid=guest_pid(parent);
     if(newpid){
         child->pid_namespace=++next_namespace_id;child->pid_local=1;child->parent_visible_pid=0;

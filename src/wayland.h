@@ -10,7 +10,7 @@ enum { ORUX_WL_CSD=1, ORUX_WL_SSD=2 };
 typedef bool (*orux_wl_emit_fd)(void *);
 struct orux_wl_position { int32_t ax,ay,aw,ah,ox,oy; uint32_t anchor,gravity,constraint; };
 struct orux_wl_object {
-    uint32_t id, parent, attached, callback, offset, width, height, stride;
+    uint32_t id, parent, attached, callback, frame_committed, offset, width, height, stride;
     uint32_t anchor, scale, layer, format;
     int32_t exclusive_zone;
     int32_t margins[4];
@@ -33,6 +33,7 @@ struct orux_wl {
     struct orux_wl_object objects[ORUX_WL_OBJECTS];
     uint8_t pending[ORUX_WL_WIRE];
     unsigned length,serial;
+    uint32_t frame_time_ms;
     uint32_t focused,pointer_focus,buttons,locked_mods;
     uint8_t keys[256];
     unsigned keymap_size;
@@ -49,6 +50,7 @@ typedef bool (*orux_wl_emit)(void *,const uint8_t *,size_t);
 typedef void (*orux_wl_frame)(void *,const uint8_t *,unsigned,unsigned,unsigned,
                               unsigned,unsigned,unsigned,unsigned,bool,bool);
 void orux_wl_init(struct orux_wl *);
+void orux_wl_set_frame_time(struct orux_wl *,uint32_t);
 void orux_wl_seat_enable(struct orux_wl *,unsigned,orux_wl_emit_fd);
 bool orux_wl_focus(struct orux_wl *,uint32_t,orux_wl_emit,void *);
 bool orux_wl_key(struct orux_wl *,unsigned,bool,uint32_t,orux_wl_emit,void *);

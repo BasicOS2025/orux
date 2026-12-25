@@ -30,6 +30,16 @@ static void frame(void *ctx,const uint8_t *p,unsigned width,unsigned height,unsi
     else {assert(w.frame_surface==6);assert(x==0&&y==0&&dw==800&&dh==600);}
     ++frames;
 }
+static uint32_t get32(const uint8_t *p){return (uint32_t)p[0]|(uint32_t)p[1]<<8|(uint32_t)p[2]<<16|(uint32_t)p[3]<<24;}
+static size_t callback_at(size_t start,uint32_t id,uint32_t time){
+    for(size_t i=start;i+8<=event_len;){
+        uint32_t header=get32(events+i+4);unsigned n=header>>16;
+        assert(n>=8&&i+n<=event_len);
+        if(get32(events+i)==id&&(header&65535u)==0&&n==12&&get32(events+i+8)==time)return i;
+        i+=n;
+    }
+    return event_len;
+}
 static bool request(uint32_t obj,unsigned op,const uint32_t *args,unsigned words,const uint8_t *fd,size_t size) {
     uint8_t p[128];unsigned n=8+words*4;put(p,obj);put(p+4,n<<16|op);
     for(unsigned i=0;i<words;i++)put(p+8+4*i,args[i]);
@@ -59,8 +69,19 @@ int main(void){
     assert(request(4,0,pool,2,pixels,sizeof pixels));
     uint32_t buffer[]={10,0,4,4,16,1};assert(request(9,0,buffer,6,0,0));
     uint32_t attach[]={10,0,0};assert(request(6,1,attach,3,0,0));
-    uint32_t callback[]={11};assert(request(6,3,callback,1,0,0));
+    uint32_t callback[]={11},callback2[]={60};assert(request(6,3,callback,1,0,0));
+    assert(request(6,3,callback2,1,0,0));
+    size_t callback_start=event_len;
+    orux_wl_set_frame_time(&w,0x12345678u);
     assert(request(6,6,0,0,0,0)&&frames==1&&w.frame_decoration==ORUX_WL_CSD);
+    assert(callback_at(callback_start,11,0x12345678u)<callback_at(callback_start,60,0x12345678u));
+    assert(callback_at(callback_start,60,0x12345678u)<event_len);
+    assert(w.serial<0x12345678u);
+    /* 32-bit wrap is a valid millisecond clock value. */
+    callback_start=event_len;assert(request(6,3,callback,1,0,0));
+    orux_wl_set_frame_time(&w,0);
+    assert(request(6,6,0,0,0,0)&&frames==1&&callback_at(callback_start,11,0)<event_len);
+    puts("WAYLAND_FRAME_MONOTONIC_MULTI_CALLBACK_OK");
     assert(w.focused==6);assert(orux_wl_key(&w,30,true,100,emit,0));assert(w.keys[30]);
     assert(orux_wl_key(&w,30,false,101,emit,0)&&!w.keys[30]);
     assert(orux_wl_pointer(&w,20,30,true,1,102,emit,0)&&w.buttons==1);
@@ -131,6 +152,10 @@ int main(void){
     live_enter=event_len;assert(request(55,0,0,0,0,0)&&w.focused==0);
     assert(event_len==live_enter+12&&events[live_enter]==1&&events[live_enter+4]==1&&events[live_enter+8]==55);
     assert(orux_wl_focus(&w,14,emit,0)&&w.focused==14);
+    uint32_t orphan_surface[]={62},orphan_cb[]={63};
+    assert(request(3,0,orphan_surface,1,0,0));assert(request(62,3,orphan_cb,1,0,0));
+    callback_start=event_len;assert(request(62,0,0,0,0,0));
+    assert(event_len==callback_start+24&&get32(events+callback_start+8)==63&&get32(events+callback_start+20)==62);
     puts("WAYLAND_SURFACE_DESTROY_FOCUS_OK");
     puts("WAYLAND_LAYER_POPUP_OK");
     /* Repainting an existing toplevel must not steal panel keyboard focus.
@@ -142,12 +167,20 @@ int main(void){
     uint32_t sub_child[]={31},sub_role[]={32,31,6},sub_pos[]={12,20},sub_pos2[]={24,30},below[]={6};
     assert(request(3,0,sub_child,1,0,0));assert(request(30,1,sub_role,3,0,0));
     assert(request(32,1,sub_pos,2,0,0));assert(request(31,1,attach,3,0,0));
-    assert(request(31,6,0,0,0,0)&&sub_frames==0);
-    assert(request(6,6,0,0,0,0)&&sub_frames==1);
+    uint32_t child_cb[]={61};assert(request(31,3,child_cb,1,0,0));
+    callback_start=event_len;orux_wl_set_frame_time(&w,1000);
+    assert(request(31,6,0,0,0,0)&&sub_frames==0&&event_len==callback_start);
+    uint32_t child_pending[]={64};assert(request(31,3,child_pending,1,0,0));
+    orux_wl_set_frame_time(&w,1230);
+    assert(request(6,6,0,0,0,0)&&sub_frames==1&&callback_at(callback_start,61,1230)<event_len);
+    assert(callback_at(callback_start,64,1230)==event_len);
     assert(request(32,1,sub_pos2,2,0,0));assert(request(32,3,below,1,0,0));
     assert(request(6,6,0,0,0,0)&&sub_frames==2);
+    assert(callback_at(callback_start,64,1230)==event_len);
     assert(request(32,5,0,0,0,0));assert(request(31,1,attach,3,0,0));
-    assert(request(31,6,0,0,0,0)&&sub_frames==3);
+    orux_wl_set_frame_time(&w,1300);
+    assert(request(31,6,0,0,0,0)&&sub_frames==3&&callback_at(callback_start,64,1300)<event_len);
+    puts("WAYLAND_FRAME_PENDING_COMMIT_ISOLATION_OK");
     assert(request(32,0,0,0,0,0)&&sub_drops==1);
     puts("WAYLAND_SUBSURFACE_SHM_OK");
     size_t before=event_len;assert(orux_wl_toplevel_close(&w,6,emit,0));

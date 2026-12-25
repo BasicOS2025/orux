@@ -20,6 +20,7 @@ static struct orux_wl_object *create(struct orux_wl *w,uint32_t id,unsigned type
 void orux_wl_init(struct orux_wl *w) {
     clear(w,sizeof(*w)); w->objects[0].id=1; w->objects[0].type=DISPLAY;
 }
+void orux_wl_set_frame_time(struct orux_wl *w,uint32_t monotonic_ms){w->frame_time_ms=monotonic_ms;}
 static bool event(orux_wl_emit emit,void *ctx,uint32_t id,unsigned op,const uint8_t *args,unsigned size) {
     uint8_t out[128];
     if(size>sizeof(out)-8||size%4) return false;
@@ -31,6 +32,51 @@ static bool value(orux_wl_emit emit,void *ctx,uint32_t id,unsigned op,uint32_t v
 }
 static bool destroy(struct orux_wl_object *obj,orux_wl_emit emit,void *ctx) {
     uint32_t id=obj->id; clear(obj,sizeof(*obj)); return value(emit,ctx,1,1,id);
+}
+/* wl_callback.done for frame requests carries milliseconds, not a
+   protocol serial. Callback objects form an ordered, bounded list on
+   their surface; all committed callbacks complete at the presentation. */
+static bool frame_callback_list(struct orux_wl *w,struct orux_wl_object *surface,uint32_t *head,
+                                bool presented,orux_wl_emit emit,void *ctx){
+    while(*head){
+        struct orux_wl_object *cb=find(w,*head);
+        if(!cb||cb->type!=CALLBACK||cb->parent!=surface->id)return false;
+        *head=cb->attached;
+        if(presented&&!value(emit,ctx,cb->id,0,w->frame_time_ms))return false;
+        if(!destroy(cb,emit,ctx))return false;
+    }
+    return true;
+}
+static bool frame_callbacks(struct orux_wl *w,struct orux_wl_object *surface,bool presented,
+                            orux_wl_emit emit,void *ctx){
+    if(!frame_callback_list(w,surface,&surface->frame_committed,presented,emit,ctx))return false;
+    return presented||frame_callback_list(w,surface,&surface->callback,false,emit,ctx);
+}
+/* Synchronized subsurfaces can have one committed batch and a second
+   uncommitted batch. Parent commit must not complete the latter early. */
+static bool frame_commit_callbacks(struct orux_wl *w,struct orux_wl_object *surface){
+    if(!surface->callback)return true;
+    uint32_t *tail=&surface->frame_committed;
+    while(*tail){
+        struct orux_wl_object *prior=find(w,*tail);
+        if(!prior||prior->type!=CALLBACK||prior->parent!=surface->id)return false;
+        tail=&prior->attached;
+    }
+    *tail=surface->callback;surface->callback=0;
+    return true;
+}
+static bool frame_request(struct orux_wl *w,struct orux_wl_object *surface,uint32_t id){
+    struct orux_wl_object *cb=create(w,id,CALLBACK);
+    if(!cb)return false;
+    cb->parent=surface->id;
+    uint32_t *tail=&surface->callback;
+    while(*tail){
+        struct orux_wl_object *prior=find(w,*tail);
+        if(!prior||prior->type!=CALLBACK||prior->parent!=surface->id)return false;
+        tail=&prior->attached;
+    }
+    *tail=id;
+    return true;
 }
 /* Core Wayland XML and wlr-layer-shell-unstable-v1.xml, versioned to implemented requests. */
 static const char *const globals[]={"wl_compositor","wl_shm","xdg_wm_base","wl_output","zwlr_layer_shell_v1","wl_seat","wl_subcompositor","zxdg_decoration_manager_v1"};
@@ -267,10 +313,7 @@ static bool subsurface_apply(struct orux_wl *w,struct orux_wl_object *role,orux_
         child->attached=0;child->pending_attach=false;
     }
     if(!subsurface_draw(w,role,frame,ctx))return false;
-    if(role->sub_cached&&child->callback){
-        struct orux_wl_object *cb=find(w,child->callback);child->callback=0;
-        if(!cb||!value(emit,ctx,cb->id,0,++w->serial)||!destroy(cb,emit,ctx))return false;
-    }
+    if(role->sub_cached&&!frame_callbacks(w,child,true,emit,ctx))return false;
     role->sub_cached=false;return true;
 }
 static bool subsurface_children(struct orux_wl *w,uint32_t parent,orux_wl_emit emit,orux_wl_frame frame,void *ctx,unsigned depth){
@@ -438,13 +481,14 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
                dead surface after the corresponding delete_id. */
             if(w->pointer_focus==o->id){w->pointer_focus=0;w->buttons=0;}
             if(w->focused==o->id)w->focused=0;
-            return destroy(o,emit,ctx);
+            return frame_callbacks(w,o,false,emit,ctx)&&destroy(o,emit,ctx);
         }
         if(op==1&&argc==12) {struct orux_wl_object *b=find(w,id); if(id&&(!b||b->type!=BUFFER)) return false;o->attached=id;o->pending_attach=true;return true;}
         if(op==2&&argc==16) return true;
-        if(op==3&&argc==4) {if(o->callback||!create(w,id,CALLBACK)) return false;o->callback=id;return true;}
+        if(op==3&&argc==4)return frame_request(w,o,id);
         if((op==4||op==5)&&argc==4) {struct orux_wl_object *r=find(w,id);return !id||(r&&r->type==REGION);}
         if(op==6&&!argc) {
+            if(!frame_commit_callbacks(w,o))return false;
             struct orux_wl_object *role=o->parent?find(w,o->parent):0;
             if(role&&role->type==SUBSURFACE){
                 role->sub_cached=true;
@@ -526,10 +570,7 @@ static bool message(struct orux_wl *w,const uint8_t *p,unsigned n,orux_wl_emit e
                 o->attached=0;
             }
             o->pending_attach=false;
-            if(o->callback) {
-                struct orux_wl_object *c=find(w,o->callback);o->callback=0;
-                if(!c||!value(emit,ctx,c->id,0,++w->serial)||!destroy(c,emit,ctx)) return false;
-            }
+            if(!frame_callbacks(w,o,true,emit,ctx))return false;
             return subsurface_children(w,o->id,emit,frame,ctx,0);
         }
         if(op==7&&argc==4&&o->version>=2)return id==0; /* normal transform */
