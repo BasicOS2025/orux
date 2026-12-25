@@ -141,7 +141,8 @@ static bool ata_start(uint32_t lba,uint8_t operation,unsigned count) {
 }
 static bool ata_read_many(unsigned unit,uint64_t lba,void *destination,unsigned count) {
     (void)unit;
-    if(!count||count>32||lba>=0x10000000u||count>0x10000000u-lba)return false;
+    if(!count||count>256||lba>=0x10000000u||count>0x10000000u-lba)return false;
+    /* The ATA 28-bit sector-count register encodes 256 as zero. */
     if (!ata_start((uint32_t)lba,0x20,count)) return false;
     ++ide_commands;
     uint8_t *out=destination;
@@ -176,7 +177,7 @@ static bool ata_transfer(unsigned unit,uint64_t lba,void *sector,bool write) {
     return write?ata_write((uint32_t)lba,sector):ata_read((uint32_t)lba,sector);
 }
 static bool ata_probe(struct block_device *disk) {
-    *disk=(struct block_device){.bus="IDE",.transfer=ata_transfer,.flush=ata_flush,.bulk_limit=32,.read_many=ata_read_many,.read_commands=ata_commands};
+    *disk=(struct block_device){.bus="IDE",.transfer=ata_transfer,.flush=ata_flush,.bulk_limit=256,.read_many=ata_read_many,.read_commands=ata_commands};
     return ata_identify(disk);
 }
 static bool installed_sector(const uint8_t *sector) {
