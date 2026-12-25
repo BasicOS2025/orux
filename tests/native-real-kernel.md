@@ -19,8 +19,9 @@ IDT, syscall MSRs and x87/SSE state are restored. The prior fixed
 This is **not** a general native app launcher, a native production
 scheduler, a filesystem, an arbitrary ELF execution interface, Chrome,
 Wine or a full Linux ABI. It requires the idle recovery shell and
-the exact trusted fixtures. It does not have asynchronous preemption
-or a CPU-loop watchdog yet. Never add arbitrary binaries or use this
+the exact trusted fixtures. It borrows an idle, already-enabled xAPIC timer as a five-second
+user-mode watchdog, refusing the fixture if the watchdog is unavailable.
+This is not general asynchronous process scheduling. Never add arbitrary binaries or use this
 diagnostic as the default application execution path.
 
 ## Reproduce
@@ -37,6 +38,7 @@ Use the fixed checksums in native-dynamic.md and include native-abi.elf
 as an additional test module. Boot with `desktop=native` (idle recovery
 shell, not LXQt autostart), 1536 MiB RAM, single x86-64 guest CPU. Run:
 
+    nativeprobe watchdog
     nativeprobe
     nativeelfprobe
     nativeelfprobe
@@ -57,3 +59,15 @@ With one missing or modified fixture, the diagnostic must report
 `NATIVE_ELF_PROBE_FAIL` before allocation, and the fixed native probe
 and RAMZIP must still work. In an i386 recovery ISO the command reports
 that x86-64 is required, and RAMZIP continues to work.
+
+The real kernel watchdog test executes a fixed infinite user loop and
+expects an actual timeout. It also lets the timer expire during an
+interrupt-masked, fixed diagnostic syscall to test draining the pending
+IRQ before restoring the original APIC timer, local interrupt masks
+and PIC masks. Expect `NATIVE_USER_WATCHDOG_TIMEOUT_OK`,
+`NATIVE_USER_WATCHDOG_PENDING_IRQ_OK`,
+`NATIVE_USER_WATCHDOG_RESTORE_OK` and `NATIVE_WATCHDOG_PROBE_OK`.
+Run the original probe and real ELF diagnostic again afterwards. A
+QEMU `-cpu max,-apic` guest must fail closed for the watchdog and ELF
+diagnostic, return its temporary memory, and still pass the original
+non-interrupting native probe and RAMZIP test.

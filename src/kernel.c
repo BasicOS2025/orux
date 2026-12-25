@@ -385,6 +385,7 @@ void shell_run(char *cmd) {
     else if (eq(cmd,"diskstats")) disk_boot_metrics("shell");
     else if (eq(cmd,"nativeprobe")) {
         if(wayland_guest_active())print("Native probe needs the idle recovery shell.\n");
+        else if(eq(arg,"watchdog"))print(native_user_watchdog_probe()?"NATIVE_WATCHDOG_PROBE_OK\n":"NATIVE_WATCHDOG_PROBE_FAIL\n");
         else print(native_user_probe()?"NATIVE_PROBE_OK\n":"NATIVE_PROBE_FAIL\n");
     }
     else if (eq(cmd,"nativeelfprobe")) {

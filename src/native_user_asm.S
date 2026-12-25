@@ -3,6 +3,7 @@
 .section .text
 .global native_probe_enter,native_probe_return,native_probe_syscall_entry
 .global native_probe_pf_entry,native_probe_gp_entry,native_probe_ud_entry
+.global native_watch_irq_entry,native_watch_spurious_entry,native_watch_drain_pending
 native_probe_enter:
     push %rbp
     push %rbx
@@ -13,7 +14,7 @@ native_probe_enter:
     mov %rsp,saved_kernel_rsp(%rip)
     pushq $0x1b
     push %rsi
-    pushq $2
+    push %rdx
     pushq $0x23
     push %rdi
     xor %eax,%eax
@@ -78,6 +79,26 @@ native_probe_syscall_entry:
     pushq $0x23
     push %rcx
     iretq
+native_watch_irq_entry:
+    testb $3,8(%rsp)
+    jz watchdog_kernel_irq
+    pushq $0
+    mov $0xf0,%esi
+    jmp fault
+watchdog_kernel_irq:
+    /* Only a pending timer drained during supervisor cleanup. */
+    push %rax
+    mov native_watch_apic(%rip),%rax
+    movl $0,0xb0(%rax)
+    pop %rax
+    iretq
+native_watch_spurious_entry:
+    iretq
+native_watch_drain_pending:
+    sti
+    nop
+    cli
+    ret
 native_probe_pf_entry:
     mov $14,%esi
     jmp fault
@@ -144,6 +165,16 @@ native_probe_io_start:
     syscall
     ud2
 native_probe_io_end:
+.global native_watch_loop_start,native_watch_loop_end
+native_watch_loop_start:
+    jmp native_watch_loop_start
+native_watch_loop_end:
+.global native_watch_pending_start,native_watch_pending_end
+native_watch_pending_start:
+    mov $4096,%eax
+    syscall
+    ud2
+native_watch_pending_end:
 .section .bss
 .balign 16
 saved_kernel_rsp:.skip 8
