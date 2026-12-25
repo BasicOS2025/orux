@@ -19,7 +19,7 @@ static uint16_t native_source_port(bool udp){
     return 0;
 }
 static unsigned tx_pos;
-enum ethernet_driver { NET_NONE, NET_RTL8139, NET_E1000 };
+enum ethernet_driver { NET_NONE, NET_RTL8139, NET_E1000, NET_PCNET };
 static enum ethernet_driver adapter;
 static uint16_t be16(const uint8_t *p) { return (uint16_t)(p[0]<<8|p[1]); }
 static uint32_t be32(const uint8_t *p) { return (uint32_t)be16(p)<<16|be16(p+2); }
@@ -77,24 +77,29 @@ static size_t rtl_receive(void) {
 bool net_init(void) {
     if (rtl_init()) adapter=NET_RTL8139;
     else if (e1000_init(mac)) adapter=NET_E1000;
+    else if (pcnet_init(mac)) adapter=NET_PCNET;
     qemu_fallback=pci_find(0x1234,0x1111)!=UINT32_MAX;
     return adapter!=NET_NONE;
 }
 const char *net_name(void) {
     if (adapter==NET_RTL8139) return "Realtek RTL8139";
     if (adapter==NET_E1000) return "Intel 82540EM (E1000)";
+    if (adapter==NET_PCNET) return "AMD PCnet-PCI / FAST III";
     return tr("Ethernet aygıtı bulunamadı","No Ethernet adapter found");
 }
 static void transmit(const uint8_t *data,size_t length) {
     if (adapter==NET_E1000) e1000_send(data,length);
     else if (adapter==NET_RTL8139) rtl_transmit(data,length);
+    else if (adapter==NET_PCNET) pcnet_send(data,length);
 }
 /* A readiness probe must not sleep for every idle descriptor. The
    synchronous DHCP/DNS/connect loops still use their timed receive. */
 static size_t receive_mode(bool wait_idle) {
     static bool scheduled;
     if (!scheduled) { scheduled=true; outb(0x21,(uint8_t)(inb(0x21)&~(1u<<0))); }
-    size_t length=adapter==NET_E1000?e1000_receive(frame,sizeof(frame)):rtl_receive();
+    size_t length=adapter==NET_E1000?e1000_receive(frame,sizeof(frame)):
+        adapter==NET_PCNET?pcnet_receive(frame,sizeof(frame)):
+        adapter==NET_RTL8139?rtl_receive():0;
     if (!length&&wait_idle) hardware_delay(1);
     return length;
 }

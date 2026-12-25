@@ -20,7 +20,7 @@ endif
 CFLAGS := -std=gnu11 -ffreestanding -fno-pie -fno-pic -fno-stack-protector -fno-asynchronous-unwind-tables -mno-sse -mno-mmx -msoft-float -O2 -Wall -Wextra -Werror -Isrc -Isrc/compat -Ibuild/res
 ARCH32 := -m32 -march=i386
 ARCH64 := -m64 -mno-red-zone
-SRC := kernel native_user native_fixture ramzip wayland media/view png/puff png/frame disk drives exfat ntfs ahci nvme open locale ui hardware usb e1000 security package exec compat/wine_string compat/win_security compat/win_token compat/win_service compat/win_sync compat/win_version compat/win_nls compat/win_codepage compat/win_calendar compat/win_pipe compat/win_file compat/win_map compat/win_iocp compat/win_job compat/win_attr rng virtio-rng-linux net xz/xz_crc32 xz/xz_crc64 xz/xz_dec_lzma2 xz/xz_dec_stream
+SRC := kernel native_user native_fixture ramzip wayland media/view png/puff png/frame disk drives exfat ntfs ahci nvme open locale ui hardware usb e1000 pcnet security package exec compat/wine_string compat/win_security compat/win_token compat/win_service compat/win_sync compat/win_version compat/win_nls compat/win_codepage compat/win_calendar compat/win_pipe compat/win_file compat/win_map compat/win_iocp compat/win_job compat/win_attr rng virtio-rng-linux net xz/xz_crc32 xz/xz_crc64 xz/xz_dec_lzma2 xz/xz_dec_stream
 OBJ32 := $(addprefix build/32/,$(addsuffix .o,$(SRC))) build/32/boot.o
 OBJ64 := $(addprefix build/64/,$(addsuffix .o,$(SRC))) build/64/lxqt_panel.o build/64/native_user_asm.o build/64/boot.o
 RESOURCES := small.glyph bold.glyph mono.glyph title.glyph glyphs.map coast.rgb wordmark.alpha wine-sort.nls.xz
@@ -207,6 +207,8 @@ verify-native: build/res/wayland-keymap-data.h
 	build/check/tcp-tx-test
 	$(CC) -O2 -std=c11 -Wall -Wextra -Werror tests/e1000-ring-host.c -o build/check/e1000-ring-host-test
 	build/check/e1000-ring-host-test
+	$(CC) -O2 -std=c11 -Wall -Wextra -Werror -no-pie tests/pcnet-ring-host.c -o build/check/pcnet-ring-host-test
+	build/check/pcnet-ring-host-test
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/cow-budget.c -o build/check/cow-budget-test
 	build/check/cow-budget-test
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/apt-plan.c -o build/check/apt-plan-test
