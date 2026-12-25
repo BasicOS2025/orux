@@ -610,7 +610,7 @@ static void input_poll(void) {
         packet[pos++]=key;
         if (pos==3) {
             pos=0;
-            if (!(packet[0]&0xc0))
+            if (!vbox_mouse_packet(packet[0]&3)&&!(packet[0]&0xc0))
                 ui_mouse((int)packet[1]-((packet[0]&16)?256:0),
                          (int)packet[2]-((packet[0]&32)?256:0),packet[0]&3);
         }
@@ -639,7 +639,7 @@ bool guest_cancel_requested(void) {
     /* A PS/2 mouse packet is three bytes. Drain a bounded pending burst
        while an ELF session is running instead of one byte per scheduler poll. */
     for(unsigned i=0;i<16&&(inb(0x64)&1);i++)input_poll();
-    usb_poll();
+    usb_poll();vbox_mouse_poll();
     ui_lxqt_boot_tick();
     reading_console=false;
     /* Ordinary keyboard Escape/Ctrl+C must not close the default graphical session.
@@ -653,7 +653,7 @@ char console_read_key(void) {
     while (!console_key) {
         uint8_t status=inb(COM1+5);
         if (status!=0xff&&(status&1)) console_key=inb(COM1);
-        else { input_poll(); usb_poll(); }
+        else { input_poll(); usb_poll(); vbox_mouse_poll(); }
         relax();
     }
     reading_console=false;
@@ -696,6 +696,7 @@ void kernel_main(uintptr_t mb, uint32_t magic) {
     display=gpu_init(display);
     ps2_init();
     ui_init(display);
+    if(ps2_mouse&&display.base)vbox_mouse_init();
     disk_boot_metrics("devices-ready");
     if (!installing&&security_required(false)) ui_lock();
     bool lxqt_pending=!installing&&display.base&&default_lxqt_profile();
@@ -737,7 +738,7 @@ void kernel_main(uintptr_t mb, uint32_t magic) {
             last_cr=c=='\r';
         }
         input_poll();
-        usb_poll();
+        usb_poll();vbox_mouse_poll();
         ui_lxqt_boot_tick();
         ui_draw();
         relax();

@@ -1,9 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "storage.h"
+#include "hid-absolute.h"
 
 enum { SETUP=0x2d, IN=0x69, OUT=0xe1, TERMINATE=1, TD_ACTIVE=1u<<23, TD_NAK=1u<<19,
        TD_ERROR=0x00760000u, MAX_USB_DATA=256 };
-enum usb_role { USB_UNKNOWN, USB_KEYBOARD, USB_MOUSE, USB_STORAGE, USB_BLUETOOTH };
+enum usb_role { USB_UNKNOWN, USB_KEYBOARD, USB_MOUSE, USB_ABSOLUTE, USB_STORAGE, USB_BLUETOOTH };
 struct td { uint32_t link, status, token, buffer; };
 struct queue_head { uint32_t next, element; };
 struct usb_device {
@@ -11,7 +12,8 @@ struct usb_device {
     uint8_t bulk_ep[2],bulk_size[2],bulk_toggle[2];
     bool slow;
     enum usb_role role;
-    uint8_t previous[8];
+    uint8_t previous[8], report_packet;
+    struct hid_absolute_layout absolute;
 };
 static volatile struct td descriptors[36] __attribute__((aligned(16)));
 static volatile struct queue_head queue __attribute__((aligned(16)));
@@ -116,6 +118,7 @@ static enum usb_role interface_role(const uint8_t *desc) {
         if (desc[7]==1) return USB_KEYBOARD;
         if (desc[7]==2) return USB_MOUSE;
     }
+    if(desc[5]==3)return USB_ABSOLUTE; /* validate the report before binding */
     if (desc[5]==0xe0&&desc[6]==1&&desc[7]==1) return USB_BLUETOOTH;
     return USB_UNKNOWN;
 }
@@ -143,15 +146,19 @@ static bool enumerate(unsigned port,struct usb_device *dev) {
     unsigned size=le16(config+2);
     if (size<9||size>sizeof(config)||!get_descriptor(dev,2,config,size)) return false;
     enum usb_role role=USB_UNKNOWN;
-    uint8_t iface=0;
+    uint8_t iface=0;unsigned report_length=0,absolute_report_length=0;
+    uint8_t absolute_iface=0,absolute_ep=0,absolute_interval=0,absolute_packet=0;
     for (unsigned offset=0;offset+2<=size;) {
         const uint8_t *d=config+offset;
         unsigned len=d[0];
         if (len<2||len>size-offset) break;
         if (d[1]==4&&len>=9) {
             role=d[3]?USB_UNKNOWN:interface_role(d);
-            iface=d[2];
+            iface=d[2];report_length=0;
             memset(dev->bulk_ep,0,sizeof(dev->bulk_ep));
+        } else if(d[1]==0x21&&role==USB_ABSOLUTE&&len>=9){
+            for(unsigned k=0;k<d[5]&&6+3*k+3<=len;k++)
+                if(d[6+3*k]==0x22)report_length=le16(d+7+3*k);
         } else if (d[1]==5&&len>=7&&role==USB_STORAGE&&!dev->slow&&
                    (d[3]&3)==2&&le16(d+4)==64) {
             unsigned dir=d[2]>>7;
@@ -164,15 +171,36 @@ static bool enumerate(unsigned port,struct usb_device *dev) {
             }
         } else if (d[1]==5&&len>=7&&role!=USB_UNKNOWN&&role!=USB_STORAGE&&
                    (d[2]&0x80)&&(d[3]&3)==3&&le16(d+4)>0&&le16(d+4)<=64) {
-            dev->role=role;
-            dev->iface=iface; dev->endpoint=d[2]&15; dev->interval=d[6]?d[6]:8;
-            break;
+            if(role==USB_ABSOLUTE){
+                /* Prefer the same known boot/storage interface as before.
+                   Only bind a report-mode candidate when none was found. */
+                if(!absolute_ep&&report_length&&report_length<=MAX_USB_DATA){
+                    absolute_iface=iface;absolute_ep=d[2]&15;absolute_interval=d[6]?d[6]:8;
+                    absolute_packet=(uint8_t)le16(d+4);absolute_report_length=report_length;
+                }
+            }else{
+                dev->role=role;
+                dev->iface=iface; dev->endpoint=d[2]&15; dev->interval=d[6]?d[6]:8;
+                dev->report_packet=(uint8_t)le16(d+4);
+                break;
+            }
         }
         offset+=len;
+    }
+    if(dev->role==USB_UNKNOWN&&absolute_ep){
+        dev->role=USB_ABSOLUTE;dev->iface=absolute_iface;dev->endpoint=absolute_ep;
+        dev->interval=absolute_interval;dev->report_packet=absolute_packet;report_length=absolute_report_length;
     }
     if (!control(dev,0,9,config[5],0,NULL,0)) return false;
     if (dev->role==USB_KEYBOARD||dev->role==USB_MOUSE) {
         if (!control(dev,0x21,0x0b,0,dev->iface,NULL,0)) dev->role=USB_UNKNOWN;
+    } else if(dev->role==USB_ABSOLUTE){
+        uint8_t descriptor[MAX_USB_DATA];
+        if(!report_length||report_length>sizeof(descriptor)||
+           !control(dev,0x81,6,0x2200,dev->iface,descriptor,report_length)||
+           !hid_absolute_parse(descriptor,report_length,&dev->absolute)||
+           dev->absolute.bits>dev->report_packet*8u)dev->role=USB_UNKNOWN;
+        else print("USB HID absolute pointer ready\n");
     } else if (dev->role==USB_BLUETOOTH) probe_hci(dev);
     else if (id[4]==0xe0&&id[5]==1&&id[6]==1) bluetooth=1;
     return true;
@@ -258,6 +286,11 @@ void usb_poll(void) {
             if (pending->role==USB_KEYBOARD&&len>=8) keyboard_report(pending);
             else if (pending->role==USB_MOUSE&&len>=3)
                 ui_mouse((int8_t)report[1],-(int8_t)report[2],report[0]&3);
+            else if(pending->role==USB_ABSOLUTE){
+                unsigned x,y,buttons;
+                if(hid_absolute_decode(&pending->absolute,report,len,&x,&y,&buttons))
+                    ui_mouse_absolute(x,y,buttons);
+            }
         }
         pending=NULL;
         last_frame=now;
@@ -265,11 +298,11 @@ void usb_poll(void) {
     if (elapsed(now,last_frame)<2) return;
     for (unsigned probe=0;probe<device_count;++probe) {
         struct usb_device *dev=&devices[next_device++%device_count];
-        if (dev->role!=USB_KEYBOARD&&dev->role!=USB_MOUSE) continue;
+        if (dev->role!=USB_KEYBOARD&&dev->role!=USB_MOUSE&&dev->role!=USB_ABSOLUTE) continue;
         if (!(inw(uhci+0x10+2*dev->port)&1)) continue;
         pending=dev;
         scheduled_frame=now;
-        td_prepare(0,dev,IN,dev->endpoint,dev->toggle,report,8,true);
+        td_prepare(0,dev,IN,dev->endpoint,dev->toggle,report,dev->role==USB_ABSOLUTE?dev->report_packet:8,true);
         start_queue();
         return;
     }

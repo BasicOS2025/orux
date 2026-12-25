@@ -8383,9 +8383,12 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
        creating its first GUI window. Reserve enough actual memory for
        that interactive tool rather than enlarging every Qt service. */
     bool lxqt_config=!exec_same_image&&!large_target&&eq(exec_target,"/usr/bin/lxqt-config");
+    /* A fresh signed Debian session with the complete Qt font stage
+       exceeded 128 MiB and failed to allocate its Wayland SHM buffer.
+       Use the normal 144 MiB reservation for the session itself; keep
+       the unrelated background services at their previous 128 MiB. */
     bool compact_qt=!exec_same_image&&!large_target&&
-        (eq(exec_target,"/usr/bin/lxqt-session")||
-         eq(exec_target,"/usr/bin/lxqt-notificationd")||
+        (eq(exec_target,"/usr/bin/lxqt-notificationd")||
          eq(exec_target,"/usr/bin/lxqt-policykit-agent")||
          eq(exec_target,"/usr/bin/lxqt-runner"));
     /* An exec of the same verified on-disk child executable can reuse the

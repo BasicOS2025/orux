@@ -3253,6 +3253,15 @@ static bool guest_layer_mouse(unsigned buttons){
     wayland_guest_layer_pointer(hit->client,hit->surface,(int)x-(int)hit->x,(int)y-(int)hit->y,buttons);
     return true;
 }
+/* HID report logical axes are normalized to 0..32767 by the USB driver.
+   Route the atomically reported pointer position and buttons through the
+   same compositor hit-testing and grab logic as the PS/2 mouse. */
+void ui_mouse_absolute(unsigned x,unsigned y,unsigned buttons){
+    if(x>32767||y>32767)return;
+    int px=(int)((x*(WIDTH-1u)+16383u)/32767u);
+    int py=(int)((y*(HEIGHT-1u)+16383u)/32767u);
+    ui_mouse(px-mouse_x,mouse_y-py,buttons);
+}
 void ui_mouse(int dx,int dy,unsigned buttons) {
     bool left=buttons&1,right=buttons&2;
     if (!fb.base||compatibility_capture) return;

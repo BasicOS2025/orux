@@ -43,6 +43,14 @@ profile_report:
     test %rax,%rax
     js fail
     mov status(%rip),%edi
+    mov %edi,%eax
+    and $127,%eax
+    /* waitpid returns the actual terminating signal in the low seven
+       bits. Do not misreport a crashed desktop session as exit zero. */
+    jz session_exited
+    lea 128(%rax),%edi
+    jmp finish
+session_exited:
     shr $8,%edi
     jmp finish
 bus:
