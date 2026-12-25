@@ -369,7 +369,7 @@ struct elf_address_space {
     unsigned spill_count;
     struct elf_free_backing free_backing[ELF_FREE_BACKINGS];
     unsigned free_backing_count;
-    uint16_t page_hint[4096];
+    uint16_t page_hint[4096],high_last_hint;
     uint8_t signal_actions[64][32];
 };
 /* Allocate real epoll rows only for descriptors with registrations.
@@ -1581,14 +1581,26 @@ static bool range(size_t start,size_t length,size_t maximum) {
 /* Materialize at most the touched aligned 64KiB chunks, or a larger
    contiguous request where necessary. All physical allocation remains in
    this VM's private, bounded arena; no host executable mapping exists. */
+/* Hints are indices, never cached physical pointers. Every hit is checked
+   against the current backing bounds and protection after split/unmap. */
+static inline bool elf_high_contains(const struct elf_address_space *space,unsigned i,uint64_t addr){
+    return i<space->backing_count&&addr>=space->backing[i].start&&addr<space->backing[i].end;
+}
+static inline unsigned elf_high_hint(struct elf_address_space *space,uint64_t addr,unsigned key){
+    unsigned i=space->page_hint[key];
+    if(elf_high_contains(space,i,addr))return i;
+    i=space->high_last_hint;
+    if(elf_high_contains(space,i,addr)){space->page_hint[key]=(uint16_t)i;return i;}
+    return space->backing_count;
+}
 static uint8_t *elf_high_access(struct vm *vm,uint64_t addr,size_t length,unsigned permission,size_t *available){
     struct elf_address_space *space=vm->elf_space;
     unsigned key=((addr>>12)^(addr>>24))&4095;
-    unsigned i=space->page_hint[key];
-    if (i>=space->backing_count||addr<space->backing[i].start||addr>=space->backing[i].end) {
-        for (i=0;i<space->backing_count;i++)
-            if (addr>=space->backing[i].start&&addr<space->backing[i].end) break;
-        if (i==space->backing_count) return NULL;
+    unsigned i=elf_high_hint(space,addr,key);
+    if(i==space->backing_count){
+        for(i=0;i<space->backing_count;i++)
+            if(elf_high_contains(space,i,addr))break;
+        if(i==space->backing_count)return NULL;
     }
     struct elf_backing *span=&space->backing[i];
     if (!(span->protection&permission)||length>span->end-addr) return NULL;
@@ -1609,7 +1621,7 @@ static uint8_t *elf_high_access(struct vm *vm,uint64_t addr,size_t length,unsign
         if(!span->bytes)return NULL;
         memset(span->bytes,0,(size_t)bytes);
     }
-    space->page_hint[key]=i;
+    space->page_hint[key]=(uint16_t)i;space->high_last_hint=(uint16_t)i;
     if(available)*available=(size_t)(span->end-addr);
     return span->bytes+(size_t)(addr-span->start);
 }
@@ -1917,6 +1929,11 @@ static bool fetch_slow(struct vm *vm,unsigned len,uint32_t *out) {
         /* Check execute permission on every fetch, even after mprotect or
            munmap. Instructions spanning two adjacent committed chunks are
            read bytewise; no native jump to untrusted guest bytes. */
+        const uint8_t *contiguous=elf_high_access(vm,vm->cpu.ip,len,4,NULL);
+        if(contiguous){
+            *out=len==1?*contiguous:len==2?le16(contiguous):le32(contiguous);
+            vm->cpu.ip+=len;return true;
+        }
         uint32_t value=0;
         for(unsigned i=0;i<len;i++){
             uint8_t *p=elf_high_access(vm,vm->cpu.ip+i,1,4,NULL);
@@ -1960,6 +1977,20 @@ static bool fetch_slow(struct vm *vm,unsigned len,uint32_t *out) {
 static inline bool fetch(struct vm *vm,unsigned len,uint32_t *out){
 #ifdef __x86_64__
     uint64_t ip=vm->cpu.ip;
+    if(vm->elf_dynamic&&ip>=UINT64_C(1)<<32){
+        struct elf_address_space *space=vm->elf_space;
+        unsigned key=((ip>>12)^(ip>>24))&4095,i=elf_high_hint(space,ip,key);
+        if(i<space->backing_count){
+            const struct elf_backing *span=&space->backing[i];
+            /* Live execute permission must hold for every requested byte.
+               Lazy/uncommitted or cross-span instructions use slow path. */
+            if(span->bytes&&(span->protection&4)&&len<=span->end-ip){
+                const uint8_t *p=span->bytes+(size_t)(ip-span->start);
+                space->high_last_hint=(uint16_t)i;
+                *out=len==1?*p:len==2?le16(p):le32(p);vm->cpu.ip=ip+len;return true;
+            }
+        }
+    }
     if(vm->elf_dynamic&&ip<(UINT64_C(1)<<32)&&ip>=vm->cpu.code_start&&
        ip<vm->cpu.code_end&&len<=vm->cpu.code_end-ip&&ip>=vm->base&&
        ip<vm->elf_map_limit&&len<=vm->elf_map_limit-ip){
