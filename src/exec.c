@@ -13781,6 +13781,21 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     } else if (anonymous&&!fixed&&r[DX]==0&&vm->elf_dynamic&&
                         ((vm->long_mode&&size>=(UINT64_C(64)<<20))||requested>=UINT64_C(1)<<32||size>vm->elf_map_limit-start)) {
                         r[AX]=elf_reserve(vm,requested,size);
+                    } else if(vm->long_mode&&vm->elf_dynamic&&anonymous&&!fixed&&!requested&&size&&
+                        (flags==UINT64_C(0x22)||flags==UINT64_C(0x4022))&&r[DX]&&!(r[DX]&~UINT64_C(3))&&
+                        (start>vm->elf_map_limit||size>vm->elf_map_limit-start)){
+                        /* MAP_PRIVATE|MAP_ANONYMOUS without an address hint
+                           may use any valid userspace address. When low VA
+                           is full, reserve a high VA and commit real private
+                           physical backing through the existing spill path.
+                           Fixed/MAP_32BIT and special mappings never enter. */
+                        uint64_t high=elf_reserve(vm,0,size);
+                        if((int64_t)high<0)r[AX]=high;
+                        else {
+                            int rc=elf_protect_high(vm,high,size,r[DX]);
+                            if(rc){(void)elf_unreserve(vm,high,size);r[AX]=(uint64_t)(int64_t)rc;}
+                            else{r[AX]=high;print("ELF anonymous high fallback KiB ");number(size>>10);print("\n");}
+                        }
                     } else if(fixed&&vm->elf_space->frozen_prefix&&requested<vm->base+vm->elf_space->frozen_prefix&&
                               requested>=vm->base)r[AX]=(uint64_t)(int64_t)-13;
                     else if ((executable&&vm->code_count==sizeof(vm->code)/sizeof(*vm->code))||

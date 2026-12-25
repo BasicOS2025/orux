@@ -101,6 +101,9 @@ parent_stage:
 child1:
 #ifdef ELASTIC_COW_TEST
     mov $0x81,%r15d
+#ifdef COW_ANON_FALLBACK_TEST
+    call anon_pressure
+#endif
     call spill_alloc
 #endif
     mov p1(%rip),%edi
@@ -113,6 +116,9 @@ child1:
     movb $0x55,4096(%r12)
 #ifdef ELASTIC_COW_TEST
     call spill_verify_release
+#ifdef COW_ANON_FALLBACK_TEST
+    call anon_verify
+#endif
 #endif
 #ifdef COW_GRANDCHILD_TEST
     /* An ordinary fork from a COW child must copy its current
@@ -145,6 +151,9 @@ grandchild_stage:
 child2:
 #ifdef ELASTIC_COW_TEST
     mov $0x92,%r15d
+#ifdef COW_ANON_FALLBACK_TEST
+    call anon_pressure
+#endif
     call spill_alloc
 #endif
     mov p2(%rip),%edi
@@ -157,10 +166,58 @@ child2:
     movb $0x99,4096(%r12)
 #ifdef ELASTIC_COW_TEST
     call spill_verify_release
+#ifdef COW_ANON_FALLBACK_TEST
+    call anon_verify
+#endif
 #endif
     mov result_pipe+4(%rip),%edi
     call put_token
     jmp exit_ok
+#ifdef COW_ANON_FALLBACK_TEST
+/* Exhaust each compact child's low VA independently. Unlike the
+   existing explicit PROT_NONE high reservation, this uses ordinary
+   mmap(NULL, 1 MiB, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS). */
+anon_pressure:
+    mov $64,%r13d
+anon_next:
+    mov $9,%eax
+    xor %edi,%edi
+    mov $1048576,%esi
+    mov $3,%edx
+    mov $0x22,%r10d
+    mov $-1,%r8d
+    xor %r9d,%r9d
+    syscall
+    test %rax,%rax
+    js fail
+    cmpb $0,(%rax)
+    jne fail
+    cmpb $0,1048575(%rax)
+    jne fail
+    mov %r15b,(%rax)
+    mov %r15b,1048575(%rax)
+    movabs $0x100000000,%rcx
+    cmp %rcx,%rax
+    jae anon_high
+    dec %r13d
+    jnz anon_next
+    jmp fail
+anon_high:
+    mov %rax,%r14
+    ret
+anon_verify:
+    cmp %r15b,(%r14)
+    jne fail
+    cmp %r15b,1048575(%r14)
+    jne fail
+    mov $11,%eax
+    mov %r14,%rdi
+    mov $1048576,%esi
+    syscall
+    test %rax,%rax
+    jne fail
+    ret
+#endif
 #ifdef ELASTIC_COW_TEST
 /* Two live children commit the same logical 80 MiB high reservation
    beyond their initial 64 MiB private growth. Distinct endpoint bytes
@@ -260,7 +317,9 @@ exit:
 .section .rodata
 self:.asciz "/proc/self/exe"
 mode:.asciz "parent"
-#ifdef COW_GRANDCHILD_TEST
+#ifdef COW_ANON_FALLBACK_TEST
+success:.ascii "COW_ANON_HIGH_FALLBACK_OK\n"
+#elif defined(COW_GRANDCHILD_TEST)
 success:.ascii "COW_GRANDCHILD_ISOLATION_OK\n"
 #elif defined(ELASTIC_COW_TEST)
 success:.ascii "ELASTIC_COW_ISOLATION_OK\n"
@@ -268,7 +327,9 @@ success:.ascii "ELASTIC_COW_ISOLATION_OK\n"
 success:.ascii "MULTI_SPLIT_COW_ISOLATION_OK\n"
 #endif
 success_end:
-#ifdef COW_GRANDCHILD_TEST
+#ifdef COW_ANON_FALLBACK_TEST
+failure:.ascii "COW_ANON_HIGH_FALLBACK_FAIL\n"
+#elif defined(COW_GRANDCHILD_TEST)
 failure:.ascii "COW_GRANDCHILD_ISOLATION_FAIL\n"
 #elif defined(ELASTIC_COW_TEST)
 failure:.ascii "ELASTIC_COW_ISOLATION_FAIL\n"
