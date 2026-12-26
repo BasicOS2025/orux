@@ -1210,11 +1210,90 @@ int inet_recv(struct inet_endpoint *e,uint8_t *data,size_t n,bool peek) {
     }
     return n;
 }
+/* Closing the last file descriptor must not forget a TCP tuple before
+   its peer responds to FIN. Retain only bounded transport metadata (no
+   payload/application state) and keep the port reserved for 60 seconds.
+   This also lets us ACK retransmitted peer FINs during TIME_WAIT. */
+#ifdef __x86_64__
+enum { TCP_CLOSING_SLOTS=64, TCP_CLOSING_MS=60000 };
+static struct tcp_closing {
+    struct tcp c;
+    uint64_t expires, retry_due;
+    uint8_t route[6], retries;
+    bool peer_fin, local_acked;
+} tcp_closing[TCP_CLOSING_SLOTS];
+static unsigned tcp_closing_count,tcp_closing_cursor;
+bool inet_closing_active(void){return tcp_closing_count!=0;}
+static void inet_closing_drop(struct tcp_closing *x){
+    if(!x->expires)return;
+    purge_transport(6,x->c.src_port);
+    port_set(false,x->c.src_port,false);
+    *x=(struct tcp_closing){0};
+    if(tcp_closing_count)--tcp_closing_count;
+}
+static bool inet_closing_begin(struct inet_endpoint *e){
+    uint64_t now;
+    if(e->tx.used||!e->c.src_port||!inet_tx_clock(&now))return false;
+    struct tcp_closing *x=NULL;
+    for(unsigned i=0;i<TCP_CLOSING_SLOTS;i++){
+        if(tcp_closing[i].expires&&tcp_closing[i].expires<=now)inet_closing_drop(&tcp_closing[i]);
+        if(!tcp_closing[i].expires&&!x)x=&tcp_closing[i];
+    }
+    if(!x)return false;
+    x->c=e->c;memcpy(x->route,e->route,6);
+    x->expires=now+TCP_CLOSING_MS;x->retry_due=now+1000;
+    x->peer_fin=e->eof;
+    ++tcp_closing_count;
+    memcpy(peer,x->route,6);tcp_send(&x->c,17,NULL,0);++x->c.seq;
+    e->c.src_port=0; /* ownership of the reserved port moved to x */
+    return true;
+}
+void inet_closing_service(uint64_t now){
+    unsigned serviced=0;
+    for(unsigned scanned=0;scanned<TCP_CLOSING_SLOTS&&serviced<8;++scanned){
+        struct tcp_closing *x=&tcp_closing[tcp_closing_cursor++%TCP_CLOSING_SLOTS];
+        if(!x->expires)continue;
+        if(x->expires<=now){inet_closing_drop(x);continue;}
+        ++serviced;
+        if(network_disabled())continue;
+        unsigned h;size_t total;
+        const uint8_t *t=tcp_receive_mode(&x->c,&total,&h,false);
+        bool progress=false;
+        if(t){
+            uint8_t flags=t[13];uint32_t seq=be32(t+4),ack=be32(t+8);
+            size_t n=total-h;
+            /* Accept only an exact ACK or sequence in this closed tuple. */
+            if((flags&4)&&seq==x->c.ack){inet_closing_drop(x);continue;}
+            if((flags&16)&&ack==x->c.seq)x->local_acked=true;
+            if(!x->peer_fin&&seq==x->c.ack&&(n||(flags&1))){
+                x->c.ack+=(uint32_t)n;
+                if(flags&1){++x->c.ack;x->peer_fin=true;}
+                progress=true;
+            }else if(x->peer_fin&&(flags&1)&&seq+(uint32_t)n+1==x->c.ack)progress=true;
+            if(progress){
+                memcpy(peer,x->route,6);tcp_send(&x->c,16,NULL,0);
+            }
+        }
+        if(!x->local_acked&&now>=x->retry_due&&x->retries<3){
+            struct tcp fin=x->c;--fin.seq;
+            memcpy(peer,x->route,6);tcp_send(&fin,17,NULL,0);
+            x->retry_due=now+(1000u<<++x->retries);
+        }
+    }
+}
+// 32-bit recovery retains its previous immediate-close behavior.
+#else
+bool inet_closing_active(void){return false;}
+void inet_closing_service(uint64_t now){(void)now;}
+static bool inet_closing_begin(struct inet_endpoint *e){(void)e;return false;}
+#endif
 void inet_close(struct inet_endpoint *e) {
     uint32_t off=0;(void)inet_keep_option(e,1,9,&off,true);
     if (e->c.dest&&!e->udp&&!e->reset&&!e->connecting&&!e->connect_failed&&!network_disabled()) {
-        memcpy(peer,e->route,6);
-        tcp_send(&e->c,17,NULL,0);
+        if(!inet_closing_begin(e)){
+            memcpy(peer,e->route,6);
+            tcp_send(&e->c,17,NULL,0);
+        }
     }
     if(e->c.src_port){
         purge_transport(e->udp?17:6,e->c.src_port);

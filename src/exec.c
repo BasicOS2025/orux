@@ -8924,7 +8924,8 @@ static bool elf_schedule_peers(struct vm *root){
     static uint64_t transport_deadline;
     static unsigned transport_cursor;
     uint64_t transport_now;
-    if(elf_inet_live&&guest_monotonic_ms(&transport_now)&&transport_now>=transport_deadline){
+    bool transport_pending=elf_inet_live||inet_closing_active();
+    if(transport_pending&&guest_monotonic_ms(&transport_now)&&transport_now>=transport_deadline){
         transport_deadline=transport_now+20;
         unsigned serviced=0;
         for(unsigned scanned=0;scanned<ELF_FD_SLOTS&&serviced<16;++scanned){
@@ -8933,8 +8934,9 @@ static bool elf_schedule_peers(struct vm *root){
             if(s->references&&s->network&&s->endpoint&&inet_tcp_service(s->endpoint))
                 ++serviced;
         }
+        if(inet_closing_active())inet_closing_service(transport_now);
     }
-    else if(!elf_inet_live)transport_deadline=0;
+    else if(!transport_pending)transport_deadline=0;
 #endif
 
     /* The real session manager still creates and supervises every module.
