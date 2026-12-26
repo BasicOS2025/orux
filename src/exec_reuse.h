@@ -26,16 +26,18 @@ static inline size_t elf_exec_low_capacity(size_t preferred,size_t room,size_t r
     if(preferred<floor)preferred=floor;
     return preferred<available?preferred:available;
 }
-/* Experimental constrained LXQt browser admission: the measured browser
- * committed roughly 1282 MiB in earlier runs, while V156 had 108 MiB root
- * free and a 64 MiB floor before later renderer forks failed. Give back
- * 64 MiB of the browser's initial contiguous margin only when both free
- * arenas together are below 3 GiB, preserving 126 MiB over that observed
- * commitment. Keep normal standalone and larger-memory budgets unchanged. */
+/* Bounded constrained LXQt browser admission. V160 reached
+ * a real Chrome frame with 1408 MiB reserved and 587808 KiB remaining
+ * within the live browser's low arena, while the next isolated renderer
+ * needed about 81 MiB but the supervisor had only 84 MiB left.
+ * In the real V165 integrated guest, together with the nested COW
+ * headroom policy, the 1344 MiB browser rendered its first window and
+ * the next isolated 81 MiB renderer succeeded with 148 MiB root free
+ * and the existing 64 MiB reserve. Wider budgets stay unchanged. */
 static inline size_t elf_browser_start_budget(int integrated,size_t room,size_t high){
     const size_t limit=(size_t)3<<30;
     if(!integrated)return (size_t)1536<<20;
     const int constrained=room<limit&&high<limit-room;
-    return (size_t)(constrained?1408u:1472u)<<20;
+    return (size_t)(constrained?1344u:1472u)<<20;
 }
 #endif
