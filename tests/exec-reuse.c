@@ -24,21 +24,24 @@ int main(void){
     assert(elf_exec_low_capacity(MIB(11),MIB(200),MIB(64),MIB(128)+1)==MIB(128)+4096);
     assert(elf_exec_low_capacity(MIB(11),MIB(200),MIB(64),SIZE_MAX)==0);
     /* V156 local launch had 2753 MiB low and 20 MiB high free. */
-    assert(elf_browser_start_budget(1,MIB(2753),MIB(20))==MIB(1344));
+    assert(elf_browser_start_budget(1,MIB(2753),MIB(20))==MIB(1152));
     assert(elf_browser_start_budget(1,MIB(3000),MIB(72))==MIB(1472));
     assert(elf_browser_start_budget(1,MIB(3072),0)==MIB(1472));
     assert(elf_browser_start_budget(1,MIB(2753),SIZE_MAX)==MIB(1472));
     assert(elf_browser_start_budget(0,MIB(2753),MIB(20))==MIB(1536));
     size_t returned=MIB(1472)-elf_browser_start_budget(1,MIB(2753),MIB(20));
-    assert(returned==MIB(128));
+    assert(returned==MIB(320));
     assert(MIB(108)-MIB(64)<MIB(81));
     assert(MIB(108)+returned-MIB(64)>=MIB(81));
     /* Actual V160 failed the next isolated renderer at 84 MiB free;
        preserve the 64 MiB root floor and the normal 81 MiB snapshot. */
     size_t extra=MIB(1408)-elf_browser_start_budget(1,MIB(2753),MIB(20));
-    assert(extra==MIB(64));
+    assert(extra==MIB(256));
     assert(MIB(84)-MIB(64)<MIB(81));
     assert(MIB(84)+extra-MIB(64)>=MIB(81));
+    size_t spare=MIB(1344)-elf_browser_start_budget(1,MIB(2753),MIB(20));
+    assert(spare==MIB(192));
+    assert(MIB(66)+spare-MIB(64)>=2*MIB(81));
     puts("ELF_CONSTRAINED_BROWSER_BUDGET_OK");
     puts("ELF_EXEC_LOW_ADMISSION_OK");
     puts("ELF_COW_EXEC_REUSE_CAP_OK");

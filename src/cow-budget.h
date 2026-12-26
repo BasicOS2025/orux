@@ -35,7 +35,7 @@ static inline bool orux_cow_bootstrap_budget(unsigned pass,size_t *growth,size_t
 }
 /* A previously safe nested snapshot is worth reusing before a full
    copy consumes the last supervisor headroom. Keep an additional
-   96 MiB for another ordinary compact renderer (observed 81 MiB),
+   192 MiB for two more ordinary compact renderers (observed 81 MiB each),
    while preferring a real retired/high arena when it can take the full
    copy. This is only a selection preference: the caller still validates
    the source snapshot and reserves every private byte. */
@@ -44,6 +44,6 @@ static inline bool orux_cow_reborrow_pressure(size_t room,size_t reserve,size_t 
     if(retired||preferred<=high)return false;
     if(room<=reserve)return true;
     size_t available=room-reserve;
-    return preferred>available||available-preferred<(96u<<20);
+    return preferred>available||available-preferred<(192u<<20);
 }
 #endif

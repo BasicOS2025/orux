@@ -33,11 +33,15 @@ static inline size_t elf_exec_low_capacity(size_t preferred,size_t room,size_t r
  * In the real V165 integrated guest, together with the nested COW
  * headroom policy, the 1344 MiB browser rendered its first window and
  * the next isolated 81 MiB renderer succeeded with 148 MiB root free
- * and the existing 64 MiB reserve. Wider budgets stay unchanged. */
+ * and the existing 64 MiB reserve. V168's page start consumed another
+ * 81 MiB renderer and failed the following fork at 66 MiB root free.
+ * The main browser still had over 500 MiB free in the 1344 MiB run;
+ * return 192 MiB of that margin for additional isolated renderers.
+ * Wider budgets stay unchanged. */
 static inline size_t elf_browser_start_budget(int integrated,size_t room,size_t high){
     const size_t limit=(size_t)3<<30;
     if(!integrated)return (size_t)1536<<20;
     const int constrained=room<limit&&high<limit-room;
-    return (size_t)(constrained?1344u:1472u)<<20;
+    return (size_t)(constrained?1152u:1472u)<<20;
 }
 #endif

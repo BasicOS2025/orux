@@ -26,8 +26,10 @@ int main(void){
        Prefer the verified snapshot before consuming the next renderer's
        headroom, even if the minimum full copy still fits. */
     assert(orux_cow_reborrow_pressure(271u<<20,64u<<20,215u<<20,false,0));
-    assert(orux_cow_reborrow_pressure(374u<<20,64u<<20,215u<<20,false,0));
-    assert(!orux_cow_reborrow_pressure(375u<<20,64u<<20,215u<<20,false,0));
+    assert(orux_cow_reborrow_pressure(470u<<20,64u<<20,215u<<20,false,0));
+    assert(!orux_cow_reborrow_pressure(471u<<20,64u<<20,215u<<20,false,0));
+    assert(orux_cow_reborrow_pressure(463u<<20,64u<<20,215u<<20,false,0));
+    assert(!orux_cow_reborrow_pressure(600u<<20,64u<<20,215u<<20,false,0));
     assert(!orux_cow_reborrow_pressure(271u<<20,64u<<20,215u<<20,true,0));
     assert(!orux_cow_reborrow_pressure(271u<<20,64u<<20,215u<<20,false,215u<<20));
     assert(orux_cow_reborrow_pressure(64u<<20,64u<<20,215u<<20,false,0));
