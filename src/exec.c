@@ -170,7 +170,7 @@ struct linux_thread_state {
     uint64_t fs_base,clear_tid,wait_address,poll_deadline,wake_ns;
     uint64_t signal_mask,altstack_sp,altstack_size;
     uint32_t wait_mask,altstack_flags;
-    bool active,waiting;
+    bool active,waiting,poll_retry_wait;
 };
 enum { WORKERS=8, WORKER_HANDLE_BASE=0x56000000 };
 enum worker_phase { WORKER_FREE, WORKER_QUEUED, WORKER_RUNNING, WORKER_EXITED };
@@ -2548,7 +2548,7 @@ static unsigned elf_thread_wake(struct vm *vm,uint64_t address,unsigned count,ui
     unsigned woken=0;
     for (unsigned i=0;i<vm->linux_thread_count&&woken<count;++i) {
         struct linux_thread_state *thread=&vm->elf_space->threads[i];
-        if (thread->active&&thread->waiting&&thread->wait_address==address&&
+        if (thread->active&&thread->waiting&&!thread->poll_retry_wait&&thread->wait_address==address&&
             (thread->wait_mask&mask)) {
             thread->waiting=false;
             thread->cpu.r[AX]=0;
@@ -2641,7 +2641,11 @@ static bool elf_thread_schedule_mode(struct vm *vm,bool allow_credit) {
         if (thread->active&&thread->waiting&&thread->wake_ns&&now>=thread->wake_ns) {
             thread->waiting=false;
             thread->wake_ns=0;
-            thread->cpu.r[AX]=thread->wait_address?(uint64_t)(int64_t)-110:0;
+            /* A descriptor wait resumes its original syscall, not a
+               completed sleep/futex. Its original registers are live. */
+            if(!thread->poll_retry_wait)
+                thread->cpu.r[AX]=thread->wait_address?(uint64_t)(int64_t)-110:0;
+            thread->poll_retry_wait=false;
         }
 #endif
         if (thread->active&&!thread->waiting) {
@@ -8897,7 +8901,8 @@ static void renderer_step(struct render_slot *slot) {
         uint64_t sec,ns;
         if(elf_monotonic_time(&sec,&ns)&&sec*1000000000+ns<space->threads[0].wake_ns)return;
         space->threads[0].waiting=false;space->threads[0].wake_ns=0;
-        task->cpu.r[AX]=0;
+        if(!space->threads[0].poll_retry_wait)task->cpu.r[AX]=0;
+        space->threads[0].poll_retry_wait=false;
     }
 #endif
     uint8_t *saved=arena;
@@ -9153,7 +9158,7 @@ static bool elf_schedule_peers(struct vm *root){
                eq(path,"/usr/bin/pcmanfm-qt")||eq(path,"/usr/bin/lxqt-panel"))quanta=6;
         }
         if(elf_ui_launch_priority(&slot->task)&&quanta<4)quanta=4;
-        if(slot->task.net_io_credit){
+        if(slot->task.net_io_credit&&runnable){
             if(quanta<4)quanta=4;
             if(slot->task.net_thread_credit>16)quanta=32;
             else if(slot->task.net_thread_credit)quanta=8;
@@ -10130,6 +10135,32 @@ static __attribute__((unused)) int64_t elf_tmp_dirents(struct vm *vm,unsigned fd
     }
     return (int64_t)used;
 }
+#ifdef __x86_64__
+/* A scheduled child retrying an empty poll/select/epoll call is asleep,
+   not another runnable worker. Limit readiness rechecks to a real-time
+   2 ms interval (or the original timeout, if sooner). Keep the syscall
+   instruction and registers intact; never fabricate readiness or reset
+   the caller's deadline. Transport is serviced independently by the
+   outer peer scheduler. A root/synchronous guest retains the old path. */
+static bool elf_poll_park(struct vm *vm,struct linux_thread_state *thread){
+    if(!vm->elf_child_process||vm->pid<2||vm->pid>=2+RENDER_SLOTS||
+       vm!=&render_slots[vm->pid-2].task)return false;
+    uint64_t seconds,nanos;
+    if(!elf_monotonic_time(&seconds,&nanos)||seconds>(UINT64_MAX-nanos)/1000000000)return false;
+    uint64_t now=seconds*1000000000+nanos;
+    if(now>UINT64_MAX-2000000)return false;
+    uint64_t wake=now+2000000;
+    if(thread->poll_deadline&&thread->poll_deadline<=UINT64_MAX/1000000){
+        uint64_t deadline=thread->poll_deadline*1000000;
+        if(deadline<=now)return false;
+        if(deadline<wake)wake=deadline;
+    }
+    thread->wait_address=0;thread->wait_mask=0;thread->wake_ns=wake;
+    thread->poll_retry_wait=true;thread->waiting=true;
+    if(vm->linux_thread_count>1)(void)elf_thread_schedule_wait(vm);
+    return true;
+}
+#endif
 static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
     uint64_t *r=vm->cpu.r;
     unsigned word=vm->long_mode?8:4;
@@ -14867,6 +14898,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     }
                     if(!error&&!ready&&(!timed||(clock_ok&&remaining))){
                         vm->cpu.ip-=2;
+                        if(elf_poll_park(vm,thread)){renderer_yield=true;return true;}
                         if(++poll_retries>=4){
                             poll_retries=0;
                             if(vm->linux_thread_count>1)(void)elf_thread_schedule_wait(vm);
@@ -14987,6 +15019,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                            a bounded number of unsuccessful readiness checks. */
                         if (retry) {
                             vm->cpu.ip-=2;
+                            if(elf_poll_park(vm,thread)){renderer_yield=true;return true;}
                             if(++poll_retries>=4){
                                 poll_retries=0;
                                 if(vm->linux_thread_count>1)(void)elf_thread_schedule_wait(vm);
