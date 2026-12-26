@@ -3,6 +3,10 @@
 #include <assert.h>
 #include <stdio.h>
 int main(void){
+ assert(boot_aux_long_quantum(true,false));
+ assert(!boot_aux_long_quantum(true,true));
+ assert(!boot_aux_long_quantum(false,false));
+ assert(!boot_aux_long_quantum(false,true));
  struct boot_aux_gate g={0};
  assert(!boot_aux_hold(&g,true,false,true,0,false)&&!g.started);
  assert(!boot_aux_hold(&g,true,false,true,180000,false)&&!g.started);

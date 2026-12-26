@@ -4,6 +4,12 @@
 #include <stdbool.h>
 #include <stdint.h>
 struct boot_aux_gate {uint64_t deadline;bool started,extended,released;};
+/* After the watchdog releases an optional module, it still receives a
+ * normal 4K-instruction slice each round, but does not compete with the
+ * 32K critical boot slices until the real desktop is ready. */
+static inline bool boot_aux_long_quantum(bool loading,bool auxiliary){
+    return loading&&!auxiliary;
+}
 static inline uint64_t boot_aux_deadline(uint64_t now,uint64_t delta){
     return now>UINT64_MAX-delta?UINT64_MAX:now+delta;
 }

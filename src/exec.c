@@ -10107,11 +10107,12 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
            or browser doing expensive interpreted JIT work must not park
            the network service for an entire oversized 64K-instruction
            quantum. Every process still executes on actual guest time. */
-        /* Start-up can batch eight scheduler slices before a real desktop
-           becomes interactive. Restore the normal 4096 instruction quantum
-           immediately after PCManFM and LXQt panel both present frames. */
+        /* Start-up can batch eight scheduler slices on the real desktop
+           critical path. Optional runner/notification services released by
+           the watchdog still run every round, using normal 4K slices.
+           Restore normal scheduling after both real desktop frames. */
         if (vm->elf_dynamic&&fuel&&!(fuel&4095)&&
-            (!(fuel&32767)||!(ui_lxqt_boot_loading()||elf_ui_launch_priority(vm)))) {
+            (!(fuel&32767)||!(boot_aux_long_quantum(ui_lxqt_boot_loading(),elf_boot_auxiliary(vm))||elf_ui_launch_priority(vm)))) {
             if (vm->linux_thread_count>1) (void)elf_thread_schedule(vm);
             if (vm->elf_child_process&&vm->pid>=2&&vm->pid<2+RENDER_SLOTS&&vm==&render_slots[vm->pid-2].task) { renderer_yield=true; return true; }
             if (!vm->elf_child_process&&!elf_schedule_peers(vm))return true;
