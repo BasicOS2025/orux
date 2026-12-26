@@ -37,6 +37,9 @@ static volatile uint32_t *hba;
 static uint32_t active_ports;
 static bool scanned, extended[PORT_COUNT];
 static unsigned ncq_depth[PORT_COUNT];
+#ifdef __x86_64__
+static struct ahci_read_policy read_policy[PORT_COUNT];
+#endif
 static bool ncq_reported[PORT_COUNT], prdt_reported[PORT_COUNT];
 static uint32_t read_commands[PORT_COUNT];
 static bool max_read_reported[PORT_COUNT];
@@ -226,8 +229,42 @@ static bool ahci_read_many(unsigned index,uint64_t lba,void *out,unsigned count)
         fetch=remaining<limit?(unsigned)remaining:limit;
     }
     cache[index].count=0;
-    if (!ahci_try_ncq(index,lba,fetch)
-        &&!ahci_issue(index,extended[index]?0x25:0xc8,lba,out,false,fetch)) return false;
+    bool queued=false,trial=false,choice=false;
+#ifdef ORUX_AHCI_FORCE_NCQ
+    choice=ncq_depth[index]>1;
+    (void)trial;
+#elif defined(__x86_64__)
+    /* Boot's contiguous image reads already use a large multi-entry
+     * PRDT. Avoid multiplying controller commands on the measured
+     * startup critical path; calibrate during normal operation. */
+    if(!ui_lxqt_boot_loading()){
+        trial=ncq_depth[index]>1&&!read_policy[index].mode&&fetch==READ_AHEAD_SECTORS;
+        choice=ncq_depth[index]>1&&ahci_policy_choose(&read_policy[index],fetch==READ_AHEAD_SECTORS);
+    }
+#else
+    (void)trial; /* Recovery keeps conservative serial reads. */
+#endif
+#ifdef __x86_64__
+    uint64_t began=0,ended=0;
+    bool timed=trial&&guest_monotonic_ms(&began);
+#endif
+    if(choice)queued=ahci_try_ncq(index,lba,fetch);
+    if(!queued&&!ahci_issue(index,extended[index]?0x25:0xc8,lba,out,false,fetch))return false;
+#ifdef __x86_64__
+    if(trial){
+        if(choice&&!queued)read_policy[index].mode=AHCI_POLICY_SERIAL;
+        else{
+            bool valid=timed&&guest_monotonic_ms(&ended)&&ended>=began;
+            ahci_policy_record(&read_policy[index],queued,valid,valid?ended-began:0);
+        }
+        if(read_policy[index].mode){
+            print("AHCI_CONTIGUOUS_POLICY port=");number(index);
+            print(read_policy[index].mode==AHCI_POLICY_NCQ?" mode=NCQ":" mode=SERIAL");
+            print(" serial_ms=");number(read_policy[index].elapsed[0]);
+            print(" ncq_ms=");number(read_policy[index].elapsed[1]);print("\n");
+        }
+    }
+#endif
     if(fetch==READ_AHEAD_SECTORS&&!max_read_reported[index]){
         max_read_reported[index]=true;print("AHCI_MAX_BULK_READ_OK sectors=");number(fetch);print("\n");
     }

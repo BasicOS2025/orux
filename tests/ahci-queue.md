@@ -83,3 +83,27 @@ demonstrates correct real hardware-model concurrency; the small
 timing sample is insufficient to claim a consistent throughput or
 LXQt boot-speed improvement. Physical hardware and real disk
 error/timeout recovery remain unverified.
+
+## Adaptive contiguous-read selection
+
+Integrated V177 did render the real LXQt desktop, but the cloud
+QEMU boot took 810 s wall versus an earlier V172 test 617 s; the
+controller command count grew from 1988 to 3881. Those were separate
+TCG runs, not a controlled physical performance result. Contiguous
+image reads during the LXQt boot critical path now use multi-entry
+PRDT with one command; NCQ remains capability-gated and is calibrated
+during normal operation. For four equal maximum-size reads each,
+the driver alternates serial/queued actual requested transfers, does
+not perform extra reads, and measures elapsed monotonic milliseconds.
+Only a clear measured NCQ benefit selects eight-slot queued reads;
+ties/unavailable clocks choose serial. The 32-bit recovery path is
+conservative serial; `ORUX_AHCI_FORCE_NCQ` can explicitly exercise
+queued reads. Error/timeout handling remains unchanged.
+
+Both exact final adaptive QEMU tests exercised eight real tags during
+calibration, multiple PRDs and 4096-sector bulk; both chose serial
+(serial/queued 6/11 and 6/7 ms). 32 MiB each of two passes returned
+the same digest b3b751ded7bb6325 and exit zero, 96/90 and 76/76 ms.
+The total controller command count fell from integrated V177's 362
+to 159 in both runs. Both freestanding kernels and verify-native
+passed. A full desktop boot speedup remains to be measured.

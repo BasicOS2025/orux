@@ -17,6 +17,36 @@ struct ahci_prd {
 struct ahci_queue_request {
     unsigned offset, sectors;
 };
+/* Contiguous read-many is a single DMA range; splitting it may cost
+ * more than queueing saves. Calibrate on equal full-size requests,
+ * using only the transfers the caller already requested. */
+enum { AHCI_POLICY_SAMPLES=4, AHCI_POLICY_CALIBRATE=0,
+       AHCI_POLICY_SERIAL=1, AHCI_POLICY_NCQ=2 };
+struct ahci_read_policy {
+    uint32_t elapsed[2];
+    uint8_t samples[2], mode;
+};
+static inline bool ahci_policy_choose(const struct ahci_read_policy *p,bool full) {
+    if(p->mode)return p->mode==AHCI_POLICY_NCQ;
+    if(!full)return false;
+    return p->samples[0]>p->samples[1];
+}
+static inline void ahci_policy_record(struct ahci_read_policy *p,bool queued,
+                                      bool valid,uint64_t elapsed) {
+    if(p->mode)return;
+    if(!valid||elapsed>10000){p->mode=AHCI_POLICY_SERIAL;return;}
+    unsigned which=queued?1u:0u;
+    if(p->samples[which]>=AHCI_POLICY_SAMPLES)return;
+    p->elapsed[which]+=(uint32_t)elapsed;
+    ++p->samples[which];
+    if(p->samples[0]==AHCI_POLICY_SAMPLES&&p->samples[1]==AHCI_POLICY_SAMPLES){
+        /* Equal sizes and count. Require a clear benefit, not a tie
+         * or sub-millisecond timing noise, to use more commands. */
+        p->mode=p->elapsed[0]>=4&&p->elapsed[1]*10u<=p->elapsed[0]*9u
+            ?AHCI_POLICY_NCQ:AHCI_POLICY_SERIAL;
+    }
+}
+
 
 /* Both the HBA and the ATA device must advertise NCQ. Never use more
  * slots than either reports (or than the bounded local table pool). */

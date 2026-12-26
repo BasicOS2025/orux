@@ -68,6 +68,21 @@ int main(void) {
     assert(!ahci_build_fis(fis,0x60,0,10,false,true,0));
     assert(!ahci_build_fis(fis,0x25,(UINT64_C(1)<<48)-1,2,true,false,0));
     assert(!ahci_build_fis(fis,0xc8,(UINT64_C(1)<<28)-1,2,false,false,0));
+    struct ahci_read_policy policy={0};
+    assert(!ahci_policy_choose(&policy,false));
+    for(unsigned i=0;i<4;++i){
+        assert(!ahci_policy_choose(&policy,true));ahci_policy_record(&policy,false,true,8);
+        assert(ahci_policy_choose(&policy,true));ahci_policy_record(&policy,true,true,10);
+    }
+    assert(policy.mode==AHCI_POLICY_SERIAL&&!ahci_policy_choose(&policy,true));
+    policy=(struct ahci_read_policy){0};
+    for(unsigned i=0;i<4;++i){ahci_policy_record(&policy,false,true,10);ahci_policy_record(&policy,true,true,7);}
+    assert(policy.mode==AHCI_POLICY_NCQ&&ahci_policy_choose(&policy,true));
+    policy=(struct ahci_read_policy){0};
+    ahci_policy_record(&policy,false,false,0);assert(policy.mode==AHCI_POLICY_SERIAL);
+    policy=(struct ahci_read_policy){0};
+    for(unsigned i=0;i<4;++i){ahci_policy_record(&policy,false,true,0);ahci_policy_record(&policy,true,true,0);}
+    assert(policy.mode==AHCI_POLICY_SERIAL);
     puts("AHCI_QUEUE_HOST_OK");
     return 0;
 }
