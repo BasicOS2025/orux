@@ -208,6 +208,15 @@ verify-native: build/res/wayland-keymap-data.h
 	build/check/disk-read-span-test
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/disk-raw-cache.c -o build/check/disk-raw-cache-test
 	build/check/disk-raw-cache-test
+	$(CC) -std=c11 -Wall -Wextra -Werror tests/ide-bm-prd.c -o build/check/ide-bm-prd-test
+	build/check/ide-bm-prd-test
+	$(CC) -O2 -std=c11 -Wall -Wextra -Werror tests/ahci-queue.c -o build/check/ahci-queue-test
+	build/check/ahci-queue-test
+	$(CC) -std=c11 -Wall -Wextra -Werror tests/nvme-queue.c -o build/check/nvme-queue-test
+	build/check/nvme-queue-test
+	$(PYTHON) tests/ntfs-cache-fixture.py build/check/ntfs-cache-fixture.raw
+	$(CC) -O2 -Wall -Wextra -Werror -Isrc tests/ntfs-cache.c src/ntfs.c -o build/check/ntfs-cache-test
+	build/check/ntfs-cache-test build/check/ntfs-cache-fixture.raw
 	$(PYTHON) tests/png-workspace.py
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/tcp-tx.c -o build/check/tcp-tx-test
 	build/check/tcp-tx-test

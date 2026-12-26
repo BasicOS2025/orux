@@ -33,6 +33,7 @@ static bool partition(uint64_t start,uint64_t size) {
 }
 bool drive_open(unsigned index) {
     uint8_t mbr[512];
+    ntfs_unmount();
     depth=count=0; first=UINT32_MAX;
     device=disk_device(index);
     if (!device||!read_block(0,mbr)) return false;

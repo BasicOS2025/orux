@@ -5,6 +5,7 @@
 #include "sector_codec.h"
 #include "disk-read-span.h"
 #include "disk-raw-cache.h"
+#include "ide-bm-prd.h"
 
 enum { ATA=0x1f0, CTRL=0x3f6, SECTOR=DISK_SECTOR };
 static struct block_device active_disk;
@@ -30,6 +31,15 @@ static struct sector_codec compressed_codec;
 static struct {uint32_t raw_hits,packed_hits,backend_reads,packed_stores,raw_stores;} boot_disk_metrics;
 static uint32_t compressed_clock;
 static uint32_t bulk_reads,bulk_sectors,ide_commands;
+/* Primary compatibility-mode ATA, one synchronous command. Keep DMA
+ * memory kernel-owned, low/identity-mapped and aligned so two PRDs
+ * represent the entire 256-sector ATA28 request without crossing 64 KiB. */
+enum { IDE_BM_START=1, IDE_BM_READ=8, IDE_BM_ACTIVE=1, IDE_BM_ERROR=2,
+       IDE_BM_IRQ=4, IDE_BM_DRIVE_BITS=0x60, IDE_BM_MAX_SECTORS=256 };
+static struct ide_bm_prd ide_prdt[2] __attribute__((aligned(16)));
+static uint8_t ide_bounce[IDE_BM_MAX_SECTORS*SECTOR] __attribute__((aligned(65536)));
+static uint16_t ide_bm;
+static bool ide_dma_enabled,ide_unusable,ide_dma_read_reported,ide_dma_write_reported;
 /* Keep 4 MiB of raw data available at all times. A high-memory LXQt boot
    can borrow a larger cache temporarily; release it once both the real
    desktop and panel present. Writes invalidate whichever tier is active. */
@@ -116,6 +126,28 @@ static bool ata_wait(bool data) {
     }
     return false;
 }
+/* Match PCI mass-storage/IDE with bus-master capability and primary
+ * compatibility mode. Primary legacy I/O must already be decoded.
+ * Native-mode controllers with different taskfile ports are not this
+ * driver, and an absent/invalid BMIDE BAR leaves PIO unchanged. */
+static void ata_dma_probe(const uint16_t words[256]){
+    if(!ide_bm_selected(words))return;
+    uint32_t pci=pci_find_class(0x010180u,0xffff81u);
+    if(pci==UINT32_MAX)return;
+    uint32_t command=pci_read(pci,4),bar=pci_read(pci,0x20),base=bar&~15u;
+    if(!(command&1u)||(bar&15u)!=1u||!base||base>0xfff0u)return;
+    if(!ide_bm_table_valid((uintptr_t)ide_prdt,2)||
+       ide_bm_prds(ide_prdt,2,(uintptr_t)ide_bounce,sizeof(ide_bounce))!=2)return;
+    uint16_t bm=(uint16_t)base;
+    /* Never take over a running command or start a disk with no current
+     * DMA mode. Enable only PCI bus mastering, not another I/O decoder. */
+    if((inb(bm)&IDE_BM_START)||(inb(bm+2)&IDE_BM_ACTIVE))return;
+    pci_write(pci,4,(command&0xffffu)|4u);
+    if((pci_read(pci,4)&5u)!=5u)return;
+    ide_bm=bm;
+    ide_dma_enabled=true;
+    print("IDE_BUS_MASTER_DMA_READY\n");
+}
 static bool ata_identify(struct block_device *disk) {
     outb(CTRL,2);
     outb(ATA+6,0xa0);
@@ -135,24 +167,117 @@ static bool ata_identify(struct block_device *disk) {
         disk->model[i*2+1]=(char)words[27+i];
     }
     disk_trim_model(disk->model);
+    if(disk->sectors)ata_dma_probe(words);
     return disk->sectors!=0;
 }
-static bool ata_start(uint32_t lba,uint8_t operation,unsigned count) {
-    if (lba>=0x10000000u) return false;
+static bool ata_prepare(uint32_t lba,unsigned count) {
+    if (ide_unusable||!count||count>IDE_BM_MAX_SECTORS||
+        lba>=0x10000000u||count>0x10000000u-lba) return false;
     outb(ATA+6,0xe0|(uint8_t)(lba>>24));
     ata_delay();
-    if (!ata_wait(false)) return false;
+    if (!ata_wait(false)||(inb(CTRL)&8)) return false;
     outb(ATA+2,(uint8_t)count);
     outb(ATA+3,(uint8_t)lba);
     outb(ATA+4,(uint8_t)(lba>>8));
     outb(ATA+5,(uint8_t)(lba>>16));
+    return true;
+}
+static bool ata_start(uint32_t lba,uint8_t operation,unsigned count) {
+    if(!ata_prepare(lba,count))return false;
     outb(ATA+7,operation);
     ata_delay();
     return ata_wait(true);
 }
-static bool ata_read_many(unsigned unit,uint64_t lba,void *destination,unsigned count) {
-    (void)unit;
-    if(!count||count>256||lba>=0x10000000u||count>0x10000000u-lba)return false;
+static void ata_dma_clear_status(void){
+    uint8_t status=inb(ide_bm+2);
+    outb(ide_bm+2,(status&IDE_BM_DRIVE_BITS)|IDE_BM_ERROR|IDE_BM_IRQ);
+}
+static bool ata_dma_stop(uint8_t direction){
+    outb(ide_bm,direction);
+    for(unsigned i=0;i<20;++i){
+        if(!(inb(ide_bm+2)&IDE_BM_ACTIVE))return true;
+        hardware_delay(1);
+    }
+    return !(inb(ide_bm+2)&IDE_BM_ACTIVE);
+}
+/* Failed DMA must stop touching the reserved buffer before any PIO.
+ * Reset the taskfile because a partial/aborted command can retain DRQ
+ * or BSY. Quarantine the device if neither stop nor reset succeeds. */
+static void ata_dma_failed(uint8_t direction){
+    ide_dma_enabled=false;
+    if(!ata_dma_stop(direction)){ide_unusable=true;return;}
+    ata_dma_clear_status();
+    (void)inb(ATA+7);
+    outb(CTRL,6);hardware_delay(1);
+    outb(CTRL,2);hardware_delay(2);
+    outb(ATA+6,0xa0);ata_delay();
+    if(!ata_wait(false)||(inb(CTRL)&8))ide_unusable=true;
+    print(ide_unusable?"IDE_DMA_UNSAFE_STOP\n":"IDE_DMA_RESET_PIO_FALLBACK\n");
+}
+static bool ata_dma_transfer(uint32_t lba,void *sector,unsigned count,bool write){
+    size_t bytes=(size_t)count*SECTOR;
+    uint8_t direction=write?0:IDE_BM_READ;
+    if(!ide_dma_enabled||ide_unusable||!count||count>IDE_BM_MAX_SECTORS||
+       !ide_bm_prds(ide_prdt,2,(uintptr_t)ide_bounce,bytes))return false;
+    if(!ata_dma_stop(direction)){ata_dma_failed(direction);return false;}
+    ata_dma_clear_status();
+    if(!ata_prepare(lba,count)){
+        ata_dma_failed(direction);return false;
+    }
+    if(write)memcpy(ide_bounce,sector,bytes);
+    outl(ide_bm+4,(uint32_t)(uintptr_t)ide_prdt);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if(!write)++ide_commands;
+    outb(ATA+7,write?0xca:0xc8);
+    outb(ide_bm,direction|IDE_BM_START);
+    /* The bus master moves every word; poll only completion/status.
+     * Alternate ATA status avoids clearing IRQ while a command runs. */
+    bool completed=false;
+    uint8_t last_bm=0,last_ata=0;
+    /* START takes effect before its port write returns. A short transfer
+     * can complete before the first poll; nIEN can suppress IRQ, so a
+     * sampled ACTIVE transition or IRQ is not required for polling. */
+    for(unsigned ms=0;ms<2000&&!completed;++ms){
+        for(unsigned poll=0;poll<128;++poll){
+            uint8_t bm=inb(ide_bm+2),ata=inb(CTRL);
+            last_bm=bm;last_ata=ata;
+            if((bm&IDE_BM_ERROR)||!ata||ata==0xff||
+               (!(ata&0x80)&&(ata&0x21)))goto fail;
+            if(!(bm&IDE_BM_ACTIVE)&&!(ata&0x88)){
+                completed=true;break;
+            }
+            relax();
+        }
+        if(!completed)hardware_delay(1);
+    }
+    if(!completed||!ata_dma_stop(direction))goto fail;
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    uint8_t bm=inb(ide_bm+2),ata=inb(ATA+7);
+    last_bm=bm;last_ata=ata;
+    if((bm&(IDE_BM_ACTIVE|IDE_BM_ERROR))||!ata||ata==0xff||
+       (ata&0xa9))goto fail;
+    ata_dma_clear_status();
+    if(!write){
+        memcpy(sector,ide_bounce,bytes);
+        if(!ide_dma_read_reported||count==IDE_BM_MAX_SECTORS){
+            if(!ide_dma_read_reported){ide_dma_read_reported=true;print("IDE_BUS_MASTER_DMA_READ_OK\n");}
+            /* Report maximum-size completion once, not each I/O. */
+            static bool max_reported;
+            if(count==IDE_BM_MAX_SECTORS&&!max_reported){
+                max_reported=true;print("IDE_BUS_MASTER_DMA_MAX_READ_OK sectors=256\n");
+            }
+        }
+    }else if(!ide_dma_write_reported){ide_dma_write_reported=true;print("IDE_BUS_MASTER_DMA_WRITE_OK\n");}
+    return true;
+fail:
+    print("IDE_DMA_TRANSFER_ERROR lba=");number(lba);print(" count=");number(count);
+    print(" write=");number(write);print(" bm_status=");number(last_bm);
+    print(" ata_status=");number(last_ata);print("\n");
+    ata_dma_failed(direction);return false;
+}
+static bool ata_read_pio(uint64_t lba,void *destination,unsigned count) {
+    if(!count||count>IDE_BM_MAX_SECTORS||lba>=0x10000000u||
+       count>0x10000000u-lba||ide_unusable)return false;
     /* The ATA 28-bit sector-count register encodes 256 as zero. */
     if (!ata_start((uint32_t)lba,0x20,count)) return false;
     ++ide_commands;
@@ -167,9 +292,21 @@ static bool ata_read_many(unsigned unit,uint64_t lba,void *destination,unsigned 
     }
     return ata_wait(false);
 }
+static bool ata_read_many(unsigned unit,uint64_t lba,void *destination,unsigned count){
+    (void)unit;
+    if(!count||count>IDE_BM_MAX_SECTORS||lba>=0x10000000u||
+       count>0x10000000u-lba||ide_unusable)return false;
+    if(ide_dma_enabled&&ata_dma_transfer((uint32_t)lba,destination,count,false))return true;
+    /* Read retry may use PIO only after a verified safe reset. */
+    if(ide_unusable)return false;
+    return ata_read_pio(lba,destination,count);
+}
 static bool ata_read(uint32_t lba,uint8_t *out){return ata_read_many(0,lba,out,1);}
 static uint32_t ata_commands(unsigned unit){(void)unit;return ide_commands;}
 static bool ata_write(uint32_t lba,const uint8_t *bytes) {
+    /* Do not retry a potentially partial DMA write automatically. */
+    if(ide_unusable)return false;
+    if(ide_dma_enabled)return ata_dma_transfer(lba,(void *)bytes,1,true);
     if (!ata_start(lba,0x30,1)) return false;
     for (unsigned i=0;i<SECTOR;i+=2) outw(ATA,le16(bytes+i));
     ata_delay();
@@ -177,6 +314,7 @@ static bool ata_write(uint32_t lba,const uint8_t *bytes) {
 }
 static bool ata_flush(unsigned unit) {
     (void)unit;
+    if(ide_unusable)return false;
     outb(ATA+7,0xe7);
     ata_delay();
     return ata_wait(false);
