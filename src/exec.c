@@ -8918,17 +8918,23 @@ static bool elf_schedule_peers(struct vm *root){
     if(root->elf_child_process)return true;
     if(guest_cancel_requested()){root->process_exit=true;return false;}
 #ifdef __x86_64__
-    /* Poll only enabled TCP keep-alive endpoints on a bounded clock cadence,
-       even while an application is not issuing a read or poll itself. */
-    static uint64_t keep_deadline;
-    uint64_t keep_now;
-    if(inet_keep_active()&&guest_monotonic_ms(&keep_now)&&keep_now>=keep_deadline){
-        keep_deadline=keep_now+250;
-        for(unsigned i=0;i<ELF_FD_SLOTS;i++)
-            if(elf_sockets[i].references&&elf_sockets[i].network&&elf_sockets[i].endpoint->keep.enabled)
-                inet_keep_service(elf_sockets[i].endpoint);
+    /* Transport ACKs, FINs, retransmits and nonblocking connect deadlines
+       are kernel work, even when an application is busy or not polling.
+       Round-robin at most 16 live TCP endpoints per 20 ms tick. */
+    static uint64_t transport_deadline;
+    static unsigned transport_cursor;
+    uint64_t transport_now;
+    if(elf_inet_live&&guest_monotonic_ms(&transport_now)&&transport_now>=transport_deadline){
+        transport_deadline=transport_now+20;
+        unsigned serviced=0;
+        for(unsigned scanned=0;scanned<ELF_FD_SLOTS&&serviced<16;++scanned){
+            unsigned i=transport_cursor++%ELF_FD_SLOTS;
+            struct elf_socket *s=&elf_sockets[i];
+            if(s->references&&s->network&&s->endpoint&&inet_tcp_service(s->endpoint))
+                ++serviced;
+        }
     }
-    else if(!inet_keep_active())keep_deadline=0;
+    else if(!elf_inet_live)transport_deadline=0;
 #endif
 
     /* The real session manager still creates and supervises every module.

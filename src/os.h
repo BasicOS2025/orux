@@ -270,7 +270,7 @@ int inet_connect_mode(struct inet_endpoint *,const uint8_t *,bool);
 unsigned inet_socket_error(struct inet_endpoint *);
 int inet_keep_option(struct inet_endpoint *,unsigned,unsigned,uint32_t *,bool);
 bool inet_keep_active(void);
-void inet_keep_service(struct inet_endpoint *);
+bool inet_tcp_service(struct inet_endpoint *);
 
 bool inet_peer_connected(const struct inet_endpoint *);
 int inet_sendto(struct inet_endpoint *,const uint8_t *,const uint8_t *,size_t);

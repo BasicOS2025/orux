@@ -959,8 +959,12 @@ static void inet_keep_tick(struct inet_endpoint *e){
             print(" probe=");number(e->keep.probes);print("\n");}
     }
 }
-void inet_keep_service(struct inet_endpoint *e){
-    if(e->keep.enabled&&!e->udp&&!e->connecting&&!e->reset&&!e->eof&&e->c.dest)inet_poll(e);
+/* Nonblocking transport work does not depend on SO_KEEPALIVE. */
+bool inet_tcp_service(struct inet_endpoint *e){
+    if(e->udp||e->reset||e->connect_failed||!e->c.dest||!e->c.src_port||
+       (e->eof&&!e->tx.used))return false;
+    inet_poll(e);
+    return true;
 }
 
 static void inet_connect_transmit(struct inet_endpoint *e,uint64_t now){
