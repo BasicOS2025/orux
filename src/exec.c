@@ -28,6 +28,8 @@
 
 /* The guest instruction pointer and every guest pointer are offsets into this arena. */
 enum { LEGACY_SIZE=1024*1024, STACK_BYTES=65536, ELF_STACK_BYTES=1024*1024 };
+/* Bounded causal response allowance for cryptographic worker handoffs. */
+enum { ELF_RESPONSE_CREDIT=4096, ELF_RESPONSE_DONATION=ELF_RESPONSE_CREDIT-64 };
 static uint8_t legacy_arena[LEGACY_SIZE];
 static uint8_t output[65536] WIN_PROCESS_STATE;
 /* PE image RVAs and the combined image span are 32-bit. */
@@ -2487,6 +2489,32 @@ static uint8_t *memory(struct vm *vm,uint64_t addr,size_t length) {
 static const uint8_t *read_memory(struct vm *vm,uint64_t addr,size_t length) {
     return memory_access(vm,addr,length,false,NULL);
 }
+/* Syscall buffers are virtual ranges, not necessarily contiguous host
+   allocations. Preserve the direct bulk path, but verify fragmented
+   high-page destinations before any disk bytes are copied. */
+static int64_t elf_disk_read_user(struct vm *vm,const struct exfat_node *node,
+                                  uint64_t offset,uint64_t address,size_t length){
+    if(!length)return 0;
+    uint8_t *direct=memory(vm,address,length);
+    if(direct)return exfat_read(node,offset,direct,length)?(int64_t)length:-5;
+    if(!vm->elf_dynamic||address>UINT64_MAX-length)return -14;
+    for(size_t done=0;done<length;){
+        uint64_t at=address+done;size_t n=4096u-(size_t)(at&4095u);
+        if(n>length-done)n=length-done;
+        if(!memory(vm,at,n))return -14;
+        done+=n;
+    }
+    size_t done=0;
+    while(done<length){
+        uint64_t at=address+done;size_t n=4096u-(size_t)(at&4095u);
+        if(n>length-done)n=length-done;
+        uint8_t *part=memory(vm,at,n);
+        if(!part||!exfat_read(node,offset+done,part,n))return done?(int64_t)done:part?-5:-14;
+        done+=n;
+    }
+    return (int64_t)done;
+}
+
 static size_t ns_decimal(char *out,uint32_t value){
     char reverse[12];size_t n=0;do{reverse[n++]=(char)('0'+value%10u);value/=10u;}while(value);
     for(size_t i=0;i<n;i++)out[i]=reverse[n-i-1];
@@ -2634,7 +2662,10 @@ static bool elf_thread_schedule_mode(struct vm *vm,bool allow_credit) {
     if(allow_credit&&running->active&&!running->waiting&&vm->net_thread_credit&&
        vm->net_preferred_tid==vm->cpu.tid){
         --vm->net_thread_credit;
-        return true;
+        if(vm->net_thread_credit&63u)return true;
+        /* A long response credit cannot suppress ordinary runnable
+           threads for its entire duration. At each 64-decision boundary
+           use the normal round-robin scan; the reader retains its budget. */
     }
 #ifdef __x86_64__
     uint64_t seconds,nanos;
@@ -4361,7 +4392,7 @@ static void elf_record_sender(struct elf_socket *peer,struct vm *vm){
        vm->net_io_credit>2&&guest_monotonic_ms(&now)&&now<=UINT64_MAX-5000){
         unsigned credit=vm->net_thread_credit-64;
         unsigned rounds=vm->net_io_credit/2;
-        if(credit>960)credit=960;
+        if(credit>ELF_RESPONSE_DONATION)credit=ELF_RESPONSE_DONATION;
         if(rounds>128)rounds=128;
         vm->net_thread_credit-=credit;vm->net_io_credit-=rounds;
         peer->response_credit=credit;peer->response_rounds=rounds;
@@ -4384,7 +4415,7 @@ static __attribute__((unused)) void elf_eventfd_publish(struct vm *vm,struct elf
     uint64_t now;
     if(vm->net_preferred_tid!=vm->cpu.tid||vm->net_thread_credit<=128||
        !vm->net_io_credit||!guest_monotonic_ms(&now)||now>UINT64_MAX-5000)return;
-    unsigned credit=vm->net_thread_credit-64;if(credit>960)credit=960;
+    unsigned credit=vm->net_thread_credit-64;if(credit>ELF_RESPONSE_DONATION)credit=ELF_RESPONSE_DONATION;
     vm->net_thread_credit-=credit;
     s->sender_pid=vm->pid;s->sender_pidns=vm->pid_namespace;
     s->response_uid=guest_uid(vm);s->response_userns=vm->userns.namespace_id;
@@ -4401,7 +4432,7 @@ static __attribute__((unused)) void elf_eventfd_consume(struct vm *vm,struct elf
     if(!credit||s->counter||s->semaphore||s->sender_pid!=vm->pid||s->sender_pidns!=vm->pid_namespace||
        s->response_uid!=guest_uid(vm)||s->response_userns!=vm->userns.namespace_id||
        s->response_session!=vm->elf_session_id||!guest_monotonic_ms(&now)||now>s->response_deadline_ms)return;
-    if(vm->net_preferred_tid==vm->cpu.tid){unsigned total=vm->net_thread_credit+credit;vm->net_thread_credit=total>1024?1024:total;}
+    if(vm->net_preferred_tid==vm->cpu.tid){unsigned total=vm->net_thread_credit+credit;vm->net_thread_credit=total>ELF_RESPONSE_CREDIT?ELF_RESPONSE_CREDIT:total;}
     else if(credit>vm->net_thread_credit){vm->net_preferred_tid=vm->cpu.tid;vm->net_thread_credit=credit;}
     vm->net_wake_tid=vm->net_wake_credit=0;
 #else
@@ -4428,7 +4459,7 @@ static void elf_socket_consumed(struct vm *vm,struct elf_socket *s,unsigned befo
             vm->net_io_credit=combined>256?256:combined;
             if(vm->net_preferred_tid==vm->cpu.tid){
                 combined=vm->net_thread_credit+credit;
-                vm->net_thread_credit=combined>1024?1024:combined;
+                vm->net_thread_credit=combined>ELF_RESPONSE_CREDIT?ELF_RESPONSE_CREDIT:combined;
             }else if(credit>vm->net_thread_credit){
                 vm->net_preferred_tid=vm->cpu.tid;
                 vm->net_thread_credit=credit;
@@ -4629,7 +4660,7 @@ static void elf_net_progress(struct vm *vm,unsigned received) {
     vm->net_io_credit=256;
     if(received){
         vm->net_wake_tid=vm->net_wake_credit=0;
-        unsigned credit=received>=256?1024:64;
+        unsigned credit=received>=256?ELF_RESPONSE_CREDIT:64;
         /* Protocol readers often fetch a small header or final fragment
            immediately after a large record. Never discard the same
            reader's unspent response credit on that small receive. */
@@ -13605,21 +13636,20 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         if (r[AX]==0) offset=vm->linux_files[fd-3].offset;
                         uint64_t left=offset<node->length?node->length-offset:0;
                         if (requested>left) requested=left;
-                        uint8_t *out=requested?memory(vm,r[SI],requested):NULL;
-                        if (!requested) r[AX]=0;
-                        else if (!out||(!vm->linux_files[fd-3].memfd&&!exfat_read(node,offset,out,requested))) {
-                            print(out?"ELF disk read failed ":"ELF read invalid destination ");
-                            print_guest_address(r[SI]); print(" ");
-                            print_guest_address(requested); print(" ");
-                            number(node->cluster); print("\n");
-                            r[AX]=(uint64_t)(int64_t)(out?-5:-14);
+                        int64_t result;
+                        if(vm->linux_files[fd-3].memfd){
+                            uint8_t *out=requested?memory(vm,r[SI],requested):NULL;
+                            if(!requested)result=0;
+                            else if(!out)result=-14;
+                            else{memmove(out,vm->linux_files[fd-3].mem_data+(size_t)offset,(size_t)requested);result=(int64_t)requested;}
+                        }else result=elf_disk_read_user(vm,node,offset,r[SI],(size_t)requested);
+                        if(result<0){
+                            print(result==-14?"ELF read invalid destination ":"ELF disk read failed ");
+                            print_guest_address(r[SI]);print(" ");print_guest_address(requested);print(" ");
+                            number(node->cluster);print("\n");
                         }
-                        else {
-                            if (vm->linux_files[fd-3].memfd)
-                                memmove(out,vm->linux_files[fd-3].mem_data+(size_t)offset,(size_t)requested);
-                            if (r[AX]==0) vm->linux_files[fd-3].offset=offset+requested;
-                            r[AX]=requested;
-                        }
+                        if(result>0&&r[AX]==0)vm->linux_files[fd-3].offset=offset+(uint64_t)result;
+                        r[AX]=(uint64_t)result;
                     }
                 } else if(r[AX]==90||r[AX]==268){
                     bool at=r[AX]==268;
