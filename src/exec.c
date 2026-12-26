@@ -4463,8 +4463,14 @@ static int elf_message(struct vm *vm,uint64_t fd,uint64_t ptr,unsigned flags,boo
 static void elf_net_progress(struct vm *vm,unsigned received) {
     vm->net_io_credit=256;
     if(received){
-        vm->net_preferred_tid=vm->cpu.tid;
-        vm->net_thread_credit=received>=256?1024:64;
+        unsigned credit=received>=256?1024:64;
+        /* Protocol readers often fetch a small header or final fragment
+           immediately after a large record. Never discard the same
+           reader's unspent response credit on that small receive. */
+        if(vm->net_preferred_tid!=vm->cpu.tid||vm->net_thread_credit<credit){
+            vm->net_preferred_tid=vm->cpu.tid;
+            vm->net_thread_credit=credit;
+        }
     }
 }
 static int inet_call(struct vm *vm,struct inet_endpoint *e,uint64_t *r) {
