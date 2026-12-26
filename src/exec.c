@@ -624,7 +624,7 @@ static struct elf_socket {
     uint32_t pipe_inode;bool pipe;
     uint16_t read_epoch,write_epoch;
     bool pointer_event_pending;
-    unsigned ui_pending_bytes;uint32_t ui_input_ms;
+    unsigned ui_pending_bytes,ui_reader_tid;uint32_t ui_input_ms;
     unsigned sender_pid,sender_pidns,sender_local_pid;
     bool sender_valid;
     /* At most one bounded response-credit donation on the initial
@@ -2596,18 +2596,30 @@ static bool elf_thread_schedule_mode(struct vm *vm,bool allow_credit) {
     running->altstack_sp=vm->linux_altstack_sp;
     running->altstack_size=vm->linux_altstack_size;
     running->altstack_flags=vm->linux_altstack_flags;
-    /* A thread that just received real network bytes may process its
-       protocol record before rotating. Blocking and exit still yield. */
+    /* Real foreground input is latency-sensitive. A validated reader
+       must be able to preempt a long network response credit, even when
+       the producer continually receives more records. Only consume a
+       finite UI credit when selecting that exact runnable thread. An
+       explicitly blocking reader never retains its own priority. */
+    if(vm->ui_thread_credit&&vm->ui_preferred_tid){
+        for(unsigned i=0;i<vm->linux_thread_count;i++){
+            struct linux_thread_state *t=&vm->elf_space->threads[i];
+            if(!t->active||t->waiting||t->cpu.tid!=vm->ui_preferred_tid||
+               (i==current&&!allow_credit))continue;
+            --vm->ui_thread_credit;
+            if(i!=current){
+                vm->linux_current_thread=i;vm->cpu=t->cpu;vm->linux_fs_base=t->fs_base;
+                vm->elf_signal_mask=t->signal_mask;vm->linux_altstack_sp=t->altstack_sp;
+                vm->linux_altstack_size=t->altstack_size;vm->linux_altstack_flags=t->altstack_flags;
+            }
+            return true;
+        }
+    }
+    /* Network readers still get their bounded response credit when
+       no actual foreground input reader needs its short slice. */
     if(allow_credit&&running->active&&!running->waiting&&vm->net_thread_credit&&
        vm->net_preferred_tid==vm->cpu.tid){
         --vm->net_thread_credit;
-        return true;
-    }
-    /* A foreground Wayland reader gets a short post-read slice to
-       dispatch its input and commit a response before thread rotation. */
-    if(allow_credit&&running->active&&!running->waiting&&vm->ui_thread_credit&&
-       vm->ui_preferred_tid==vm->cpu.tid){
-        --vm->ui_thread_credit;
         return true;
     }
 #ifdef __x86_64__
@@ -4411,11 +4423,14 @@ static void elf_socket_consumed(struct vm *vm,struct elf_socket *s,unsigned befo
         }
     }
 #endif
+    bool owned_wayland=s->wayland&&before>s->length&&vm->pid==s->creator_pid&&
+                        vm->pid_namespace==s->creator_pidns;
+    if(owned_wayland)s->ui_reader_tid=vm->cpu.tid;
     if(s->wayland&&s->ui_pending_bytes&&before>s->length){
-        if(vm->pid==s->creator_pid&&vm->pid_namespace==s->creator_pidns){
+        if(owned_wayland){
             /* Refresh only on actual consumption by the socket owner. */
             if(vm->ui_io_credit<16)vm->ui_io_credit=16;
-            vm->ui_preferred_tid=vm->cpu.tid;vm->ui_thread_credit=8;
+            vm->ui_preferred_tid=vm->cpu.tid;vm->ui_thread_credit=16;
         }
         unsigned consumed=before-s->length;
         if(consumed>=s->ui_pending_bytes){
@@ -9039,7 +9054,22 @@ static void elf_ui_input_progress(struct elf_socket *sock){
     /* Retain enough bounded rounds to reach the reader in a busy
        multithreaded browser; other peers still get their regular turns. */
     task->ui_io_credit=32;
-    if(!sock->ui_pending_bytes){sock->ui_pending_bytes=sock->length;sock->ui_input_ms=wayland_time();}
+    if(!sock->ui_pending_bytes)sock->ui_input_ms=wayland_time();
+    /* Include input appended while a previous batch is still unread. */
+    sock->ui_pending_bytes=sock->length;
+    if(!sock->ui_reader_tid||!task->elf_space)return;
+    for(unsigned i=0;i<task->linux_thread_count;i++){
+        struct linux_thread_state *reader=&task->elf_space->threads[i];
+        if(!reader->active||reader->cpu.tid!=sock->ui_reader_tid)continue;
+        /* Early wake is safe only for an actual descriptor retry: AX/IP
+           still describe its original syscall, which rechecks readiness.
+           Never wake a futex, sleep or a different process. */
+        if(reader->waiting&&reader->poll_retry_wait){
+            reader->waiting=false;reader->poll_retry_wait=false;reader->wake_ns=0;
+        }
+        task->ui_preferred_tid=reader->cpu.tid;task->ui_thread_credit=16;
+        break;
+    }
 }
 static bool elf_ui_launch_priority(struct vm *task){
     if(!task->ui_launch.phase)return false;
