@@ -626,6 +626,11 @@ static struct elf_socket {
     unsigned ui_pending_bytes;uint32_t ui_input_ms;
     unsigned sender_pid,sender_pidns,sender_local_pid;
     bool sender_valid;
+    /* At most one bounded response-credit donation on the initial
+       unread segment of an ordinary local socket queue. */
+    unsigned response_credit,response_rounds;
+    uint32_t response_uid,response_userns,response_session;
+    uint64_t response_deadline_ms;
     struct inet_endpoint *endpoint;
     bool packet, pass_credentials,event,semaphore,network,netlink;
     bool bound,listening,notify;
@@ -4294,19 +4299,69 @@ static int elf_inotify(struct vm *vm,uint64_t *r) {
 /* UNIX credentials come from the sending task, never from guest data.
    The kernel presently exposes just one underlying unprivileged UID/GID;
    translate that identity and PID into the receiver's namespace. */
-static void elf_record_sender(struct elf_socket *peer,const struct vm *vm){
+static void elf_record_sender(struct elf_socket *peer,struct vm *vm){
     ++peer->read_epoch;
     if(peer->length){
-        if(peer->sender_pid!=vm->pid||peer->sender_pidns!=vm->pid_namespace)peer->sender_valid=false;
+        if(peer->sender_pid!=vm->pid||peer->sender_pidns!=vm->pid_namespace){
+            peer->sender_valid=false;
+            peer->response_credit=peer->response_rounds=0;
+        }
         return;
     }
     peer->sender_pid=vm->pid;peer->sender_pidns=vm->pid_namespace;
     peer->sender_local_pid=guest_pid(vm);peer->sender_valid=true;
+    peer->response_credit=peer->response_rounds=0;
+    /* Ordinary IPC can hand protocol work to an actual peer process.
+       Debit the producer before publishing the hint; no new budget,
+       no priority on pipes, devices, Wayland or unrelated sockets. */
+#ifdef __x86_64__
+    uint64_t now;
+    if(peer->peer&&!peer->pipe&&!peer->pty&&!peer->wayland&&!peer->event&&
+       !peer->notify&&!peer->netlink&&!peer->network&&!peer->listening&&
+       vm->net_preferred_tid==vm->cpu.tid&&vm->net_thread_credit>128&&
+       vm->net_io_credit>2&&guest_monotonic_ms(&now)&&now<=UINT64_MAX-5000){
+        unsigned credit=vm->net_thread_credit-64;
+        unsigned rounds=vm->net_io_credit/2;
+        if(credit>960)credit=960;
+        if(rounds>128)rounds=128;
+        vm->net_thread_credit-=credit;vm->net_io_credit-=rounds;
+        peer->response_credit=credit;peer->response_rounds=rounds;
+        peer->response_uid=guest_uid(vm);
+        peer->response_userns=vm->userns.namespace_id;
+        peer->response_session=vm->elf_session_id;
+        peer->response_deadline_ms=now+5000;
+    }
+#endif
 }
 /* Preserve readiness transitions between separate epoll_wait calls.
    A stream may fill, drain and refill entirely while its edge watcher is
    executing its callback; sampling only the last poll loses that edge. */
 static void elf_socket_consumed(struct vm *vm,struct elf_socket *s,unsigned before){
+#ifdef __x86_64__
+    if(before>s->length&&s->response_credit){
+        uint64_t now;
+        unsigned credit=s->response_credit,rounds=s->response_rounds;
+        s->response_credit=s->response_rounds=0;
+        /* Transfer only on real consumption, within the same guest
+           user namespace, effective UID and session. A mixed sender,
+           closed queue or mismatched recipient drops the one-shot hint. */
+        if(s->sender_valid&&s->response_uid==guest_uid(vm)&&
+           s->response_userns==vm->userns.namespace_id&&
+           s->response_session==vm->elf_session_id&&
+           guest_monotonic_ms(&now)&&now<=s->response_deadline_ms){
+            unsigned combined=vm->net_io_credit+rounds;
+            vm->net_io_credit=combined>256?256:combined;
+            if(vm->net_preferred_tid==vm->cpu.tid){
+                combined=vm->net_thread_credit+credit;
+                vm->net_thread_credit=combined>1024?1024:combined;
+            }else if(credit>vm->net_thread_credit){
+                vm->net_preferred_tid=vm->cpu.tid;
+                vm->net_thread_credit=credit;
+            }
+            vm->net_wake_tid=vm->net_wake_credit=0;
+        }
+    }
+#endif
     if(s->wayland&&s->ui_pending_bytes&&before>s->length){
         if(vm->pid==s->creator_pid&&vm->pid_namespace==s->creator_pidns){
             /* Refresh only on actual consumption by the socket owner. */
