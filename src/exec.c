@@ -4333,6 +4333,42 @@ static void elf_record_sender(struct elf_socket *peer,struct vm *vm){
     }
 #endif
 }
+/* A Linux message pump may publish work through eventfd rather than a
+   futex. Reserve one finite portion of the actual reader's thread credit
+   on an empty non-semaphore counter. No process credit is created and
+   only a reader in the very same process can redeem it after real read. */
+static __attribute__((unused)) void elf_eventfd_publish(struct vm *vm,struct elf_socket *s,uint64_t value){
+#ifdef __x86_64__
+    if(!value)return;
+    if(s->counter||s->semaphore){s->response_credit=0;return;}
+    s->response_credit=0;
+    uint64_t now;
+    if(vm->net_preferred_tid!=vm->cpu.tid||vm->net_thread_credit<=128||
+       !vm->net_io_credit||!guest_monotonic_ms(&now)||now>UINT64_MAX-5000)return;
+    unsigned credit=vm->net_thread_credit-64;if(credit>960)credit=960;
+    vm->net_thread_credit-=credit;
+    s->sender_pid=vm->pid;s->sender_pidns=vm->pid_namespace;
+    s->response_uid=guest_uid(vm);s->response_userns=vm->userns.namespace_id;
+    s->response_session=vm->elf_session_id;s->response_deadline_ms=now+5000;
+    s->response_credit=credit;
+#else
+    (void)vm;(void)s;(void)value;
+#endif
+}
+static __attribute__((unused)) void elf_eventfd_consume(struct vm *vm,struct elf_socket *s){
+#ifdef __x86_64__
+    unsigned credit=s->response_credit;s->response_credit=0;
+    uint64_t now;
+    if(!credit||s->counter||s->semaphore||s->sender_pid!=vm->pid||s->sender_pidns!=vm->pid_namespace||
+       s->response_uid!=guest_uid(vm)||s->response_userns!=vm->userns.namespace_id||
+       s->response_session!=vm->elf_session_id||!guest_monotonic_ms(&now)||now>s->response_deadline_ms)return;
+    if(vm->net_preferred_tid==vm->cpu.tid){unsigned total=vm->net_thread_credit+credit;vm->net_thread_credit=total>1024?1024:total;}
+    else if(credit>vm->net_thread_credit){vm->net_preferred_tid=vm->cpu.tid;vm->net_thread_credit=credit;}
+    vm->net_wake_tid=vm->net_wake_credit=0;
+#else
+    (void)vm;(void)s;
+#endif
+}
 /* Preserve readiness transitions between separate epoll_wait calls.
    A stream may fill, drain and refill entirely while its edge watcher is
    executing its callback; sampling only the last poll loses that edge. */
@@ -12879,7 +12915,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             if (r[DX]<8||value==UINT64_MAX) r[AX]=(uint64_t)(int64_t)-22;
                             else if (!bytes) r[AX]=(uint64_t)(int64_t)-14;
                             else if (value>=UINT64_MAX-socket->counter) r[AX]=(uint64_t)(int64_t)-11;
-                            else { socket->counter+=value;if(value)++socket->read_epoch;r[AX]=8; }
+                            else { elf_eventfd_publish(vm,socket,value);socket->counter+=value;if(value)++socket->read_epoch;r[AX]=8; }
                         } else if (!r[DX]) r[AX]=0;
                         else if (!bytes) r[AX]=(uint64_t)(int64_t)-14;
                         else if (!socket->peer) r[AX]=(uint64_t)(int64_t)-32;
@@ -13419,6 +13455,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                                 put_pointer(out,value,8);
                                 bool was_full=socket->counter==UINT64_MAX-1;
                                 socket->counter-=value;
+                                elf_eventfd_consume(vm,socket);
                                 if(was_full)++socket->write_epoch;
                                 r[AX]=8;
                             }
