@@ -238,7 +238,7 @@ struct vm {
     uint64_t process_retired,elf_start_ticks;
     uint64_t elf_peak_rss_kib,elf_children_retired,elf_children_peak_kib;
     /* Bounded I/O response credits; never alter wall-clock time. */
-    unsigned net_io_credit,net_thread_credit,net_preferred_tid,ui_io_credit;
+    unsigned net_io_credit,net_thread_credit,net_preferred_tid,net_wake_tid,net_wake_credit,ui_io_credit;
     unsigned ui_thread_credit,ui_preferred_tid;
     struct ui_launch_credit ui_launch;
     unsigned elf_session_id,elf_process_group,elf_pending_fatal;
@@ -2538,6 +2538,12 @@ static unsigned elf_thread_wake(struct vm *vm,uint64_t address,unsigned count,ui
             (thread->wait_mask&mask)) {
             thread->waiting=false;
             thread->cpu.r[AX]=0;
+            /* Remember an actual single-peer wake by the active I/O
+               reader. The credit stays with the reader unless it waits. */
+            if(count==1&&vm->net_thread_credit&&vm->net_preferred_tid==vm->cpu.tid){
+                vm->net_wake_tid=thread->cpu.tid;
+                vm->net_wake_credit=vm->net_thread_credit;
+            }
             ++woken;
         }
     }
@@ -2594,8 +2600,28 @@ static bool elf_thread_schedule_mode(struct vm *vm,bool allow_credit) {
     uint64_t seconds,nanos;
     uint64_t now=elf_monotonic_time(&seconds,&nanos)?seconds*1000000000+nanos:0;
 #endif
+    unsigned cursor=current;
+    /* A reader that actually blocks after waking one waiter may have
+       delegated certificate/protocol work. Hand the unspent bounded
+       credit to that exact runnable peer; never create additional credit. */
+    if((running->waiting||!allow_credit)&&running->active&&vm->net_thread_credit&&
+       vm->net_preferred_tid==vm->cpu.tid&&vm->net_wake_tid){
+        unsigned target=vm->net_wake_tid;vm->net_wake_tid=0;
+        /* A handoff must follow closely after the wake, not a stale
+           earlier mutex unlock. At most 64 scheduling decisions. */
+        if(vm->net_wake_credit>=vm->net_thread_credit&&
+           vm->net_wake_credit-vm->net_thread_credit<=64)
+        for(unsigned i=0;i<vm->linux_thread_count;i++){
+            struct linux_thread_state *peer=&vm->elf_space->threads[i];
+            if(peer->active&&!peer->waiting&&peer->cpu.tid==target){
+                vm->net_preferred_tid=target;
+                cursor=(i+vm->linux_thread_count-1)%vm->linux_thread_count;
+                break;
+            }
+        }
+    }
     for (unsigned step=1;step<=vm->linux_thread_count;++step) {
-        unsigned next=(current+step)%vm->linux_thread_count;
+        unsigned next=(cursor+step)%vm->linux_thread_count;
         struct linux_thread_state *thread=&vm->elf_space->threads[next];
 #ifdef __x86_64__
         if (thread->active&&thread->waiting&&thread->wake_ns&&now>=thread->wake_ns) {
@@ -4469,6 +4495,7 @@ static int elf_message(struct vm *vm,uint64_t fd,uint64_t ptr,unsigned flags,boo
 static void elf_net_progress(struct vm *vm,unsigned received) {
     vm->net_io_credit=256;
     if(received){
+        vm->net_wake_tid=vm->net_wake_credit=0;
         unsigned credit=received>=256?1024:64;
         /* Protocol readers often fetch a small header or final fragment
            immediately after a large record. Never discard the same
@@ -9066,7 +9093,7 @@ static void elf_child_identity(struct vm *child,const struct vm *parent,unsigned
     child->process_retired=child->cpu.retired=0;child->elf_peak_rss_kib=0;
     child->elf_children_retired=child->elf_children_peak_kib=0;
     child->pid=pid;child->elf_execed_since_fork=false;child->elf_pending_fatal=0;render_slots[pid-2].generation=++elf_process_generation;
-    child->net_io_credit=child->net_thread_credit=child->net_preferred_tid=child->ui_io_credit=0;
+    child->net_io_credit=child->net_thread_credit=child->net_preferred_tid=child->net_wake_tid=child->net_wake_credit=child->ui_io_credit=0;
     child->ui_thread_credit=child->ui_preferred_tid=0;
     child->ui_launch=parent->ui_launch.phase?ui_launch_fork(&parent->ui_launch,wayland_time(),parent->process_retired):(struct ui_launch_credit){0};
     child->elf_start_ticks=elf_proc_start_ticks();child->parent_pid=parent->pid;child->parent_visible_pid=guest_pid(parent);
