@@ -358,8 +358,7 @@ static bool disk_probe(void) {
     for (unsigned i=0;i<2;i++) if (usb_disk_probe(i,&disk)) consider_disk(&disk);
     return active_disk.sectors&&!ambiguous;
 }
-static bool cached_sector(uint64_t lba,uint8_t *out) {
-    if(raw_cache_read(lba,out)){++boot_disk_metrics.raw_hits;return true;}
+static bool cached_packed_sector(uint64_t lba,uint8_t *out) {
     unsigned first=sector_set(lba,COMPRESSED_CACHE_SLOTS/CACHE_WAYS)*CACHE_WAYS;
     for (unsigned i=first;i<first+CACHE_WAYS;++i) {
         struct compressed_sector *entry=&compressed_cache[i];
@@ -372,6 +371,10 @@ static bool cached_sector(uint64_t lba,uint8_t *out) {
         }
     }
     return false;
+}
+static bool cached_sector(uint64_t lba,uint8_t *out) {
+    if(raw_cache_read(lba,out)){++boot_disk_metrics.raw_hits;return true;}
+    return cached_packed_sector(lba,out);
 }
 static void cache_sector(uint64_t lba,const uint8_t *out){
     unsigned first=sector_set(lba,COMPRESSED_CACHE_SLOTS/CACHE_WAYS)*CACHE_WAYS;
@@ -414,6 +417,38 @@ static uint8_t cache_mask(uint64_t lba){
     }
     return mask;
 }
+/* Overlay the cached islands of a merged read by folio, not by
+   redoing the same raw lookup and copying through a 512-byte buffer
+   for every sector. Preserve raw precedence and never overwrite fresh
+   controller bytes on a failed packed decode. */
+static void overlay_cached_range(uint64_t lba,uint8_t *out,unsigned count,uint8_t *cached){
+    for(unsigned i=0;i<count;){
+        uint64_t sector=lba+i;
+        unsigned at=(unsigned)(sector&7u),n=8u-at;
+        if(n>count-i)n=count-i;
+        struct disk_raw_page *page=disk_raw_find(raw_cache,raw_cache_sets,sector/8u);
+        unsigned bits=page?((page->valid>>at)&((1u<<n)-1u)):0;
+        if(bits)page->age=++compressed_clock;
+        for(unsigned j=0;j<n;){
+            if(bits&(1u<<j)){
+                unsigned run=1;
+                while(j+run<n&&(bits&(1u<<(j+run))))++run;
+                memcpy(out+(size_t)(i+j)*SECTOR,page->data+(size_t)(at+j)*SECTOR,(size_t)run*SECTOR);
+                boot_disk_metrics.raw_hits+=run;
+                for(unsigned k=0;k<run;k++)cached[(i+j+k)>>3]|=(uint8_t)(1u<<((i+j+k)&7));
+                j+=run;
+            }else{
+                uint8_t bytes[SECTOR];
+                if(cached_packed_sector(sector+j,bytes)){
+                    memcpy(out+(size_t)(i+j)*SECTOR,bytes,SECTOR);
+                    cached[(i+j)>>3]|=(uint8_t)(1u<<((i+j)&7));
+                }
+                ++j;
+            }
+        }
+        i+=n;
+    }
+}
 static bool read_sector(uint64_t lba,uint8_t *out){
     if(lba>=active_disk.sectors)return false;
     if(cached_sector(lba,out))return true;
@@ -445,13 +480,8 @@ static bool read_sectors(uint64_t lba,uint8_t *out,unsigned count){
             ++bulk_reads;bulk_sectors+=n;
             boot_disk_metrics.backend_reads+=n;
             if(n>first){
-                uint8_t cached[(DISK_READ_SPAN_MAX+7)/8]={0},sector[SECTOR];
-                for(unsigned i=0;i<n;++i){
-                    if(cached_sector(lba+i,sector)){
-                        memcpy(out+(size_t)i*SECTOR,sector,SECTOR);
-                        cached[i>>3]|=(uint8_t)(1u<<(i&7));
-                    }
-                }
+                uint8_t cached[(DISK_READ_SPAN_MAX+7)/8]={0};
+                overlay_cached_range(lba,out,n,cached);
                 /* Large file reads already provide contiguous bytes. Cache
                    them in page-sized runs, avoiding per-sector compression
                    and metadata overhead in the streaming path. Overlay all
