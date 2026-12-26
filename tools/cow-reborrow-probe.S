@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Pressure test: a snapshot forks again, retaining inherited dirty and
  * untouched pages through original ancestor and immediate parent writes. */
+#if defined(REBORROW_BROWSER_GEOMETRY) && defined(REBORROW_PARENT_HIGH)
+#error Select only one high-private fixture variant
+#endif
 .section .text
 .global _start
 _start:
@@ -62,6 +65,29 @@ parent_stage:
     cmp $1,%eax
     jne fail
     call allocate_pages
+#ifdef REBORROW_BROWSER_GEOMETRY
+    /* Original zygote's private high backing, inherited by every COW child. */
+    mov $9,%eax
+    movabs $0x600000000,%rdi
+    mov $41943040,%esi
+    xor %edx,%edx
+    mov $0x22,%r10d
+    mov $-1,%r8d
+    xor %r9d,%r9d
+    syscall
+    test %rax,%rax
+    js fail
+    mov %rax,%rbp
+    mov $10,%eax
+    mov %rbp,%rdi
+    mov $41943040,%esi
+    mov $3,%edx
+    syscall
+    test %rax,%rax
+    jne fail
+    movb $0x31,(%rbp)
+    movb $0x32,41943039(%rbp)
+#endif
     jmp parent_ready
 allocate_pages:
     mov $9,%eax
@@ -142,6 +168,10 @@ pressure_fork:
     movb $0x72,4096(%r12)
     movb $0x73,8192(%r12)
     movb $0x74,12288(%r12)
+#ifdef REBORROW_BROWSER_GEOMETRY
+    movb $0x71,(%rbp)
+    movb $0x72,41943039(%rbp)
+#endif
 #ifndef REBORROW_ORIGIN_EXIT
     mov grand_go+4(%rip),%edi
     call put_token
@@ -194,6 +224,65 @@ child1:
     cmpb $0x11,(%r12)
     jne fail
     movb $0x51,(%r12)
+#ifdef REBORROW_BROWSER_GEOMETRY
+    /* Match the observed browser's dozens of dirty pages. */
+    lea 32768(%r12),%rsi
+    mov $55,%ecx
+1:  movb $0x55,(%rsi)
+    add $4096,%rsi
+    dec %ecx
+    jne 1b
+    movb $0x51,(%rbp)
+    movb $0x52,41943039(%rbp)
+#endif
+#ifdef REBORROW_PARENT_GROWTH
+#ifndef REBORROW_GROWTH_BYTES
+#define REBORROW_GROWTH_BYTES 2097152
+#endif
+    /* Allocate and touch a fresh low extent in the immediate
+       snapshot owner before its nested fork. The new child must copy,
+       never borrow, this newly allocated private region. */
+    mov $9,%eax
+    xor %edi,%edi
+    mov $REBORROW_GROWTH_BYTES,%esi
+    mov $3,%edx
+    mov $0x22,%r10d
+    mov $-1,%r8d
+    xor %r9d,%r9d
+    syscall
+    test %rax,%rax
+    js fail
+    mov %rax,%rbx
+    movb $0x81,(%rbx)
+    movb $0x82,REBORROW_GROWTH_BYTES-1(%rbx)
+#endif
+#ifdef REBORROW_PARENT_HIGH
+    /* Reserve a genuine high VA range, then commit private backing.
+       The nested fork must also copy this separate backing. */
+    mov $9,%eax
+    movabs $0x500000000,%rdi
+    mov $16777216,%esi
+    xor %edx,%edx
+    mov $0x22,%r10d
+    mov $-1,%r8d
+    xor %r9d,%r9d
+    syscall
+    test %rax,%rax
+    js fail
+    mov %rax,%rbp
+    movabs $0x100000000,%rcx
+    cmp %rcx,%rbp
+    jb fail
+    mov $10,%eax
+    mov %rbp,%rdi
+    mov $16777216,%esi
+    mov $3,%edx
+    syscall
+    test %rax,%rax
+    jne fail
+    movb $0x41,(%rbp)
+    movb $0x42,16777215(%rbp)
+#endif
     mov $0x11,%edi
     call fork
     test %rax,%rax
@@ -202,6 +291,18 @@ child1:
     mov %rax,%r15
     movb $0x61,(%r12)
     movb $0x62,4096(%r12)
+#ifdef REBORROW_BROWSER_GEOMETRY
+    movb $0x61,(%rbp)
+    movb $0x62,41943039(%rbp)
+#endif
+#ifdef REBORROW_PARENT_GROWTH
+    movb $0x91,(%rbx)
+    movb $0x92,REBORROW_GROWTH_BYTES-1(%rbx)
+#endif
+#ifdef REBORROW_PARENT_HIGH
+    movb $0x51,(%rbp)
+    movb $0x52,16777215(%rbp)
+#endif
     mov result_pipe+4(%rip),%edi
     call put_token
 #ifdef REBORROW_PARENT_EXIT
@@ -214,7 +315,25 @@ child1:
     cmpb $0x61,(%r12)
     jne fail
     cmpb $0x62,4096(%r12)
+#ifdef REBORROW_BROWSER_GEOMETRY
     jne fail
+    cmpb $0x61,(%rbp)
+    jne fail
+    cmpb $0x62,41943039(%rbp)
+#endif
+    jne fail
+#ifdef REBORROW_PARENT_GROWTH
+    cmpb $0x91,(%rbx)
+    jne fail
+    cmpb $0x92,REBORROW_GROWTH_BYTES-1(%rbx)
+    jne fail
+#endif
+#ifdef REBORROW_PARENT_HIGH
+    cmpb $0x51,(%rbp)
+    jne fail
+    cmpb $0x52,16777215(%rbp)
+    jne fail
+#endif
     cmpb $0x33,8192(%r12)
     jne fail
     cmpb $0x44,12288(%r12)
@@ -239,6 +358,38 @@ grandchild:
     jne fail
     cmpb $0x44,12288(%r12)
     jne fail
+#ifdef REBORROW_PARENT_GROWTH
+    cmpb $0x81,(%rbx)
+    jne fail
+    cmpb $0x82,REBORROW_GROWTH_BYTES-1(%rbx)
+    jne fail
+    movb $0xe1,(%rbx)
+    movb $0xe2,REBORROW_GROWTH_BYTES-1(%rbx)
+#endif
+#ifdef REBORROW_PARENT_HIGH
+    cmpb $0x41,(%rbp)
+    jne fail
+    cmpb $0x42,16777215(%rbp)
+    jne fail
+    movb $0x61,(%rbp)
+    movb $0x62,16777215(%rbp)
+#endif
+#ifdef REBORROW_BROWSER_GEOMETRY
+    cmpb $0x51,(%rbp)
+    jne fail
+    cmpb $0x52,41943039(%rbp)
+    jne fail
+    lea 32768(%r12),%rsi
+    mov $55,%ecx
+2:  cmpb $0x55,(%rsi)
+    jne fail
+    movb $0xee,(%rsi)
+    add $4096,%rsi
+    dec %ecx
+    jne 2b
+    movb $0xa1,(%rbp)
+    movb $0xa2,41943039(%rbp)
+#endif
     movb $0xa1,(%r12)
     movb $0xa2,4096(%r12)
     movb $0xa3,8192(%r12)

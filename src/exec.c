@@ -8454,7 +8454,7 @@ static bool launch_renderer(struct vm *parent,struct vm *forked,struct render_sl
        reserving 48 MiB; utility and renderer images remain unchanged. */
     bool compact_zygote=chrome_zygote&&same_layout&&shared&&shared<(448u<<20);
     size_t target_physical=compact_same?(64u<<20):same_layout?(((compact_zygote?496u:512u)<<20)-shared):
-        large_fresh?((integrated_browser?1472u:1536u)<<20):large_target?(512u<<20):small_service?(32u<<20):compact_exec?(64u<<20):lxqt_config?(192u<<20):compact_qt?(128u<<20):(144u<<20);
+        large_fresh?elf_browser_start_budget(integrated_browser,room,high_remaining):large_target?(512u<<20):small_service?(32u<<20):compact_exec?(64u<<20):lxqt_config?(192u<<20):compact_qt?(128u<<20):(144u<<20);
     size_t high_slice=(high_remaining<target_physical?high_remaining:target_physical)&~(size_t)4095;
     size_t minimum=ELF_STACK_BYTES+image_bytes-shared;
     if(minimum<physical_floor)minimum=physical_floor;
@@ -9103,20 +9103,37 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
        extent is a separate physical range. Prefer bounded COW for these
        isolated renderer forks, avoiding another full copy for each tab.
        A pressure-only fallback also preserves the older contiguous case.
-       A second generation may reuse the original contiguous source only
-       when its parent has no new low extent. The parent's private changed
-       pages are copied, never borrowed from a fragmented snapshot. */
+       A second generation can reuse the original contiguous source.
+       Its parent's private changed pages and any new low extent are
+       copied, never borrowed from the immediate parent's private arena. */
     const struct nested_cow_state *source_cow=&nested_cow[parent->pid-2];
     bool ordinary_parent=!source_cow->active&&!old->borrowed_tail;
     bool pressure=retired<0&&(!high_arena||minimum>high_remaining)&&(room<=reserve||minimum>room-reserve);
+    size_t snapshot_borrowed=source_cow->borrowed;
+    size_t snapshot_growth=used>=snapshot_borrowed?used-snapshot_borrowed:SIZE_MAX;
     bool snapshot_parent=pressure&&source_cow->active&&!source_cow->suspended&&
-        old->shared_prefix&&((old->borrowed_tail&&old->shared_first==immutable)||
-        (!old->borrowed_tail&&old->shared_first==used))&&
-        used==old->shared_size&&used==source_cow->borrowed&&
+        old->shared_prefix&&old->physical_tail&&
+        ((old->borrowed_tail&&old->shared_first==immutable)||
+        (!old->borrowed_tail&&old->shared_first==snapshot_borrowed))&&
+        snapshot_borrowed==old->shared_size&&immutable<=snapshot_borrowed&&
+        snapshot_borrowed>=(64u<<20)&&!(snapshot_borrowed&4095u)&&
+        parent->elf_map_next<=parent->elf_map_limit&&
+        snapshot_growth<=source_cow->mapped&&snapshot_growth<=(64u<<20)&&
         source_cow->pool&&!(source_cow->used&4095u)&&
         source_cow->used<=source_cow->pool_capacity&&source_cow->used<=NESTED_COW_POOL;
     if(snapshot_parent)for(size_t i=0;i<source_cow->used/4096u;i++)
-        if(source_cow->page[i]>=used/4096u){snapshot_parent=false;break;}
+        if(source_cow->page[i]>=snapshot_borrowed/4096u){snapshot_parent=false;break;}
+    if(pressure&&source_cow->active){
+        print("ELF COW reborrow layout KiB used ");number(used>>10);
+        print(" borrowed ");number(snapshot_borrowed>>10);
+        print(" shared ");number(old->shared_size>>10);
+        print(" first ");number(old->shared_first>>10);
+        print(" immutable ");number(immutable>>10);
+        print(" mapped ");number(source_cow->mapped>>10);
+        print(" dirty pages ");number(source_cow->used>>12);
+        print(" suspended ");number(source_cow->suspended);
+        print(" eligible ");number(snapshot_parent);print("\n");
+    }
     bool snapshot_fork=false;
     bool bootstrap_cow=orux_cow_bootstrap_eligible(parent->elf_chrome_zygote,parent->pid_namespace!=0,
                                                     flags,shared&&old->shared_size,private_used);
@@ -9137,19 +9154,22 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
                                  orux_cow_budget(compact_snapshot,pass,&growth,&pool)))break;
             /* Copy all inherited dirty pages and leave a real 4MiB pool. */
             if(snapshot_parent&&(pool<(4u<<20)||source_cow->used>pool-(4u<<20)))continue;
-            size_t mapped=(high+growth+4095u)&~(size_t)4095;
+            size_t borrowed=snapshot_parent?snapshot_borrowed:used;
+            size_t copied_low=snapshot_parent?snapshot_growth:0;
+            size_t mapped=(high+copied_low+growth+4095u)&~(size_t)4095;
             size_t target=mapped+pool;
             int small=arena_find_retired(target,parent);
             size_t low_reserve=reserve<(96u<<20)?reserve:(96u<<20);
-            if(mapped<=ELF_SHARE_BYTES-used&&(small>=0||(high_arena&&target<=high_remaining)||
+            if(mapped<=ELF_SHARE_BYTES-borrowed&&(small>=0||(high_arena&&target<=high_remaining)||
                                              (room>low_reserve&&target<=room-low_reserve))){
-                cow_pool=pool;shared=used;private_used=0;snapshot_fork=snapshot_parent;
+                cow_pool=pool;shared=borrowed;private_used=copied_low;snapshot_fork=snapshot_parent;
                 need=minimum=preferred=target;retired=small;reserve=low_reserve;isolated_child=false;
-                print("ELF nested COW borrowed MiB ");number(used>>20);
+                print("ELF nested COW borrowed MiB ");number(borrowed>>20);
                 print(" private pool MiB ");number(target>>20);
                 print(" low growth MiB ");number(growth>>20);print(" COW MiB ");number(pool>>20);
                 if(bootstrap_cow){print(" ordinary zygote");}
-                if(snapshot_fork){print(" inherited private pages ");number(source_cow->used>>12);}
+                if(snapshot_fork){print(" inherited private pages ");number(source_cow->used>>12);
+                    print(" copied new low KiB ");number(copied_low>>10);}
                 print("\n");
             }
         }
