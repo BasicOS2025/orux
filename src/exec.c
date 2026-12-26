@@ -2496,6 +2496,60 @@ static uint8_t *memory(struct vm *vm,uint64_t addr,size_t length) {
 static const uint8_t *read_memory(struct vm *vm,uint64_t addr,size_t length) {
     return memory_access(vm,addr,length,false,NULL);
 }
+/* A Linux syscall span is a virtual range, not a single physical
+   mapping. Validate every piece before any guest-visible mutation.
+   Contiguous backing stays on the original fast path. */
+static bool elf_user_span_valid(struct vm *vm,uint64_t address,size_t length,bool writing){
+    if(!length)return true;
+    if(address>UINT64_MAX-length)return false;
+    if(memory_access(vm,address,length,writing,NULL))return true;
+    if(!vm->elf_dynamic)return false;
+    for(size_t done=0;done<length;){
+        uint64_t at=address+done;size_t available=0;
+        if(!memory_access(vm,at,1,writing,&available)||!available)return false;
+        size_t n=length-done,page=4096u-(size_t)(at&4095u);
+        if(n>page)n=page;
+        if(n>available)n=available;
+        if(!memory_access(vm,at,n,writing,NULL))return false;
+        done+=n;
+    }
+    return true;
+}
+static bool elf_user_span_copy(struct vm *vm,uint64_t address,void *buffer,size_t length,bool writing){
+    if(!length)return true;
+    if(address>UINT64_MAX-length)return false;
+    uint8_t *direct=memory_access(vm,address,length,writing,NULL),*b=buffer;
+    if(direct){
+        if(writing)memcpy(direct,b,length);else memcpy(b,direct,length);
+        return true;
+    }
+    if(!elf_user_span_valid(vm,address,length,writing))return false;
+    for(size_t done=0;done<length;){
+        uint64_t at=address+done;size_t available=0;
+        uint8_t *part=memory_access(vm,at,1,writing,&available);
+        size_t n=length-done,page=4096u-(size_t)(at&4095u);
+        if(n>page)n=page;
+        if(n>available)n=available;
+        if(!part||!n||!(part=memory_access(vm,at,n,writing,NULL)))return false;
+        if(writing)memcpy(part,b+done,n);else memcpy(b+done,part,n);
+        done+=n;
+    }
+    return true;
+}
+static bool elf_user_copy_from(struct vm *vm,uint64_t address,void *buffer,size_t length){
+    return elf_user_span_copy(vm,address,buffer,length,false);
+}
+static bool elf_user_copy_to(struct vm *vm,uint64_t address,const void *buffer,size_t length){
+    return elf_user_span_copy(vm,address,(void *)buffer,length,true);
+}
+static int elf_wayland_write_user(struct vm *vm,struct elf_socket *socket,uint64_t address,size_t length){
+    const uint8_t *direct=read_memory(vm,address,length);
+    if(direct||!length)return elf_wayland_send(socket,direct,length,NULL,0);
+    uint8_t packet[ORUX_WL_WIRE];
+    if(length>sizeof packet)return -90;
+    if(!elf_user_copy_from(vm,address,packet,length))return -14;
+    return elf_wayland_send(socket,packet,length,NULL,0);
+}
 /* Syscall buffers are virtual ranges, not necessarily contiguous host
    allocations. Preserve the direct bulk path, but verify fragmented
    high-page destinations before any disk bytes are copied. */
@@ -4609,34 +4663,36 @@ static void elf_socket_consumed(struct vm *vm,struct elf_socket *s,unsigned befo
 }
 static int elf_message(struct vm *vm,uint64_t fd,uint64_t ptr,unsigned flags,bool send) {
     fd=(uint32_t)fd;
-    if (fd<3||fd>=ELF_FD_LIMIT||!vm->linux_files[fd-3].open) return -9;
+    if(fd<3||fd>=ELF_FD_LIMIT||!vm->linux_files[fd-3].open)return -9;
     unsigned id=vm->linux_files[fd-3].socket;
-    if (!id) return -88;
+    if(!id)return -88;
     struct elf_socket *s=&elf_sockets[id-1];
     if(s->pipe)return -88;
-    if (s->event||s->notify||s->listening) return -95;
-    uint8_t *msg=memory_access(vm,ptr,56,!send,NULL);
-    if (!msg) return -14;
+    if(s->event||s->notify||s->listening)return -95;
+
+    /* Snapshot the small ABI header and vector descriptors. They too
+       may cross virtual pages; never re-read an iovec after a receive
+       has potentially overwritten overlapping user memory. */
+    uint8_t msg[56],iov[1024*16];
+    if(!elf_user_copy_from(vm,ptr,msg,sizeof msg)||
+       (!send&&!elf_user_span_valid(vm,ptr,sizeof msg,true)))return -14;
     uint64_t count=disk_le64(msg+24),control=disk_le64(msg+32),capacity=disk_le64(msg+40);
-    if (count>1024) return -90;
-    const uint8_t *iov=read_memory(vm,disk_le64(msg+16),count*16);
-    if (count&&!iov) return -14;
-    if (send&&s->wayland) {
-        uint8_t packet[ORUX_WL_WIRE];
-        unsigned total=0;
-        for (unsigned i=0;i<count;i++) {
+    if(count>1024||capacity>SIZE_MAX)return -90;
+    if(count&&!elf_user_copy_from(vm,disk_le64(msg+16),iov,(size_t)count*16))return -14;
+
+    if(send&&s->wayland){
+        uint8_t packet[ORUX_WL_WIRE];unsigned total=0;
+        for(unsigned i=0;i<count;i++){
             uint64_t n=disk_le64(iov+16*i+8);
-            if (n>sizeof(packet)-total) return -90;
-            const uint8_t *data=n?read_memory(vm,disk_le64(iov+16*i),n):NULL;
-            if (n&&!data) return -14;
-            if (n) memcpy(packet+total,data,n);
+            if(n>sizeof(packet)-total)return -90;
+            if(n&&!elf_user_copy_from(vm,disk_le64(iov+16*i),packet+total,(size_t)n))return -14;
             total+=(unsigned)n;
         }
         struct orux_wl_fd fds[ORUX_WL_FDS];unsigned fd_count=0;
         if(capacity){
-            if(capacity>ORUX_WL_FDS*24u)return -90;
-            const uint8_t *c=read_memory(vm,control,capacity);
-            if(!c)return -14;
+            uint8_t c[ORUX_WL_FDS*24u];
+            if(capacity>sizeof c)return -90;
+            if(!elf_user_copy_from(vm,control,c,(size_t)capacity))return -14;
             for(size_t off=0;off<capacity;){
                 size_t left=(size_t)capacity-off;
                 if(left<16)return -22;
@@ -4666,98 +4722,120 @@ static int elf_message(struct vm *vm,uint64_t fd,uint64_t ptr,unsigned flags,boo
         if(fd_count>1){print("Wayland SCM_RIGHTS batch ");number(fd_count);print("\n");}
         return elf_wayland_send_fds(s,packet,total,fds,fd_count);
     }
-    if (send) {
-        if (!s->peer) return -32;
+
+    if(send){
+        if(!s->peer)return -32;
         s=&elf_sockets[s->peer-1];
-        if (s->length||s->rights_count) return -11;
-    } else if (!s->length) return s->peer?-11:0;
+        if(s->length||s->rights_count)return -11;
+    }else if(!s->length)return s->peer?-11:0;
     unsigned prefix=s->packet?4:0;
-    if (!send&&s->length<prefix) return -5;
+    if(!send&&s->length<prefix)return -5;
     unsigned limit=send?ELF_SOCKET_BYTES-prefix:prefix?le32(s->data):s->length;
-    if (!send&&limit>s->length-prefix) return -5;
+    if(!send&&limit>s->length-prefix)return -5;
+
+    /* Preflight all actual payload pieces before writing bytes or
+       publishing SCM_RIGHTS. A fault must not drop the queued message. */
     unsigned n=0;
-    for (unsigned i=0;i<count;i++) {
+    for(unsigned i=0;i<count;i++){
         uint64_t len=disk_le64(iov+16*i+8);
-        if (len>limit-n) {
-            if (send&&prefix) return -90;
+        if(len>limit-n){
+            if(send&&prefix)return -90;
             len=limit-n;
         }
-        if (!len) continue;
-        uint8_t *p=memory_access(vm,disk_le64(iov+16*i),len,!send,NULL);
-        if (!p) return -14;
-        if (send) memcpy(s->data+prefix+n,p,len);
-        else memcpy(p,s->data+prefix+n,len);
-        n+=len;
+        if(len&&!elf_user_span_valid(vm,disk_le64(iov+16*i),(size_t)len,!send))return -14;
+        n+=(unsigned)len;
     }
-    if (!n) return 0;
-    if (send) {
-        if (capacity) {
-            const uint8_t *c=read_memory(vm,control,capacity);
-            if (!c) return -14;
-            if (capacity<16||disk_le64(c)<16||disk_le64(c)>capacity) return -22;
-            if (le32(c+8)!=1||le32(c+12)!=1) return -95;
-            uint64_t num=(disk_le64(c)-16)/4;
-            if (num>16) return -90;
-            for (unsigned i=0;i<num;i++) {
-                unsigned from=le32(c+16+4*i);
-                if (from<3||from>=ELF_FD_LIMIT||!vm->linux_files[from-3].open) return -9;
-                s->rights[i]=vm->linux_files[from-3];
-                if (s->rights[i].socket==(unsigned)(s-elf_sockets)+1) return -22;
-            }
-            for (unsigned i=0;i<num;i++) {
-                struct elf_file *f=&s->rights[i];
-                if (f->socket) ++elf_sockets[f->socket-1].references;
-                if (f->temporary) ++elf_tmp_files[f->temp_slot-1].refs;
-            }
-            s->rights_count=num;
+    if(!n)return 0;
+
+    unsigned num=0,slots[16],used=0,cred_start=0,cred_span=0;
+    unsigned out_flags=prefix&&n<limit?32u:0u;
+    uint8_t ancillary[16+16*4+32]={0};
+    if(send&&capacity){
+        uint8_t c[16+16*4+4];
+        if(capacity<16)return -22;
+        /* Keep the old contiguous validation; bound fragmented fallback
+           since only one SCM_RIGHTS record of at most 16 fds is supported. */
+        if(!read_memory(vm,control,(size_t)capacity)&&
+           (capacity>ELF_SOCKET_BYTES||!elf_user_span_valid(vm,control,(size_t)capacity,false)))return -14;
+        if(!elf_user_copy_from(vm,control,c,16))return -14;
+        uint64_t len=disk_le64(c);
+        if(len<16||len>capacity)return -22;
+        if(le32(c+8)!=1||le32(c+12)!=1)return -95;
+        uint64_t total=(len-16)/4;
+        if(total>16)return -90;
+        num=(unsigned)total;
+        if(num&&!elf_user_copy_from(vm,control+16,c+16,num*4))return -14;
+        for(unsigned i=0;i<num;i++){
+            unsigned from=le32(c+16+4*i);
+            if(from<3||from>=ELF_FD_LIMIT||!vm->linux_files[from-3].open)return -9;
+            if(vm->linux_files[from-3].socket==(unsigned)(s-elf_sockets)+1)return -22;
+            slots[i]=from-3;
         }
-        elf_record_sender(s,vm);
-        if (prefix) put_u32(s->data,n);
-        s->length=n+prefix;
-    } else {
-        unsigned num=s->rights_count,used=0;
-        if (num) {
-            if (flags&2) return -95;
-            if (capacity<16+4*num) return -90;
-            unsigned free_count=0;
-            for (unsigned i=0;i<ELF_FD_SLOTS;i++) free_count+=!vm->linux_files[i].open;
-            if (free_count<num) return -24;
+    }else if(!send){
+        num=s->rights_count;
+        if(num){
+            if(flags&2)return -95;
+            if(capacity<16+4*num)return -90;
+            unsigned found=0;
+            for(unsigned i=0;i<ELF_FD_SLOTS&&found<num;i++)
+                if(!vm->linux_files[i].open)slots[found++]=i;
+            if(found<num)return -24;
             used=16+4*num;
-            if ((used&7)&&capacity>=used+4) used+=4;
-            uint8_t *c=memory(vm,control,used);
-            if (!c) return -14;
-            memset(c,0,used);
-            put_pointer(c,16+4*num,8);
-            put_u32(c+8,1); put_u32(c+12,1);
-            unsigned slot=0;
-            for (unsigned i=0;i<num;i++) {
-                while (vm->linux_files[slot].open) ++slot;
-                vm->linux_files[slot]=s->rights[i];
-                vm->linux_files[slot].descriptor_flags=(flags&0x40000000)!=0;
-                put_u32(c+16+i*4,slot+3);
-            }
-            s->rights_count=0;
+            if((used&7)&&capacity>=used+4)used+=4;
+            put_pointer(ancillary,16+4*num,8);
+            put_u32(ancillary+8,1);put_u32(ancillary+12,1);
+            for(unsigned i=0;i<num;i++)put_u32(ancillary+16+i*4,slots[i]+3);
         }
-        unsigned out_flags=prefix&&n<limit?32u:0u;
         if(s->pass_credentials){
-            unsigned start=(used+7u)&~7u;
-            if(!s->sender_valid||capacity<start+28u)out_flags|=8u; /* MSG_CTRUNC */
-            else {
-                unsigned span=capacity>=start+32u?32u:28u;
-                uint8_t *c=memory(vm,control+start,span);
-                if(!c)return -14;
-                memset(c,0,span);put_pointer(c,28,8);put_u32(c+8,1);put_u32(c+12,2);
+            cred_start=(used+7u)&~7u;
+            if(!s->sender_valid||capacity<cred_start+28u)out_flags|=8u;
+            else{
+                cred_span=capacity>=cred_start+32u?32u:28u;
+                uint8_t *c=ancillary+cred_start;
+                put_pointer(c,28,8);put_u32(c+8,1);put_u32(c+12,2);
                 unsigned pid=!vm->pid_namespace?s->sender_pid:
                     vm->pid_namespace==s->sender_pidns?s->sender_local_pid:
                     pidns_visible(vm->pid_namespace,s->sender_pidns)?s->sender_pid:0;
                 put_u32(c+16,pid);put_u32(c+20,guest_uid(vm));put_u32(c+24,guest_gid(vm));
-                used=start+span;
+                used=cred_start+cred_span;
             }
         }
-        put_u32(msg+8,0);
-        put_pointer(msg+40,used,8);
-        put_u32(msg+48,out_flags);
-        if (!(flags&2)) {
+        if(used&&!elf_user_span_valid(vm,control,used,true))return -14;
+    }
+
+    unsigned done=0;
+    for(unsigned i=0;i<count&&done<n;i++){
+        uint64_t len=disk_le64(iov+16*i+8);
+        if(len>n-done)len=n-done;
+        if(!len)continue;
+        uint64_t address=disk_le64(iov+16*i);
+        bool ok=send?elf_user_copy_from(vm,address,s->data+prefix+done,len):
+                     elf_user_copy_to(vm,address,s->data+prefix+done,len);
+        if(!ok)return -14;
+        done+=(unsigned)len;
+    }
+    if(send){
+        for(unsigned i=0;i<num;i++){
+            s->rights[i]=vm->linux_files[slots[i]];
+            struct elf_file *f=&s->rights[i];
+            if(f->socket)++elf_sockets[f->socket-1].references;
+            if(f->temporary)++elf_tmp_files[f->temp_slot-1].refs;
+        }
+        s->rights_count=num;
+        elf_record_sender(s,vm);
+        if(prefix)put_u32(s->data,n);
+        s->length=n+prefix;
+    }else{
+        if(used&&!elf_user_copy_to(vm,control,ancillary,used))return -14;
+        put_u32(msg+8,0);put_pointer(msg+40,used,8);put_u32(msg+48,out_flags);
+        if(!elf_user_copy_to(vm,ptr+8,msg+8,4)||!elf_user_copy_to(vm,ptr+40,msg+40,8)||
+           !elf_user_copy_to(vm,ptr+48,msg+48,4))return -14;
+        for(unsigned i=0;i<num;i++){
+            vm->linux_files[slots[i]]=s->rights[i];
+            vm->linux_files[slots[i]].descriptor_flags=(flags&0x40000000)!=0;
+        }
+        s->rights_count=0;
+        if(!(flags&2)){
             unsigned consumed=prefix?prefix+limit:n,before=s->length;
             s->length-=consumed;
             memmove(s->data,s->data+consumed,s->length);
@@ -5223,7 +5301,9 @@ static int64_t elf_local_vector(struct vm *vm,const uint64_t *r) {
     struct elf_file *file=fd>=3&&fd<ELF_FD_LIMIT&&vm->linux_files[fd-3].open?&vm->linux_files[fd-3]:NULL;
     unsigned sid=elf_fd_socket(vm,fd);
     if (!stream&&!file&&!sid) return -9;
-    if (count>1024) return -22;
+    if(count>1024)return -22;
+    uint8_t iovs[1024*16];
+    if(count&&!elf_user_copy_from(vm,r[SI],iovs,(size_t)count*16))return -14;
     if (positioned&&(!file||file->socket||stream)) return -29;
     uint64_t offset=positioned?(r[10]|(r[8]<<32)):(file?file->offset:0);
     if (positioned&&(int64_t)offset<0) return -22;
@@ -5236,8 +5316,7 @@ static int64_t elf_local_vector(struct vm *vm,const uint64_t *r) {
     if(socket&&socket->pipe&&writing){
         uint64_t requested=0;
         for(uint64_t i=0;i<count;i++){
-            if(r[SI]>UINT64_MAX-16*i)return -14;
-            const uint8_t *v=read_memory(vm,r[SI]+16*i,16);if(!v)return -14;
+            const uint8_t *v=iovs+16*i;
             uint64_t addr=disk_le64(v),len=disk_le64(v+8);
             if(len>INT32_MAX||requested>INT32_MAX-len)return -22;
             if(len&&!read_memory(vm,addr,len))return -14;
@@ -5252,14 +5331,15 @@ static int64_t elf_local_vector(struct vm *vm,const uint64_t *r) {
     if(file&&!socket&&!stream&&((writing&&file->readonly)||(!writing&&(file->open_flags&3)==1))) return -9;
     uint8_t wlbuf[ORUX_WL_WIRE]; unsigned wlcount=0;
     for(uint64_t i=0;i<count;i++) {
-        if(r[SI]>UINT64_MAX-16*i) return total?(int64_t)total:-14;
-        const uint8_t *v=read_memory(vm,r[SI]+16*i,16);
-        if(!v) return total?(int64_t)total:-14;
+        const uint8_t *v=iovs+16*i;
         uint64_t addr=disk_le64(v),len=disk_le64(v+8);
         if(!len) continue;
         if(len>INT32_MAX||total>INT32_MAX-len) return total?(int64_t)total:-22;
-        uint8_t *buf=memory_access(vm,addr,len,!writing,NULL);
-        if(!buf) return total?(int64_t)total:-14;
+        uint8_t *buf=NULL;
+        if(!socket||socket->pipe||socket->pty){
+            buf=memory_access(vm,addr,len,!writing,NULL);
+            if(!buf)return total?(int64_t)total:-14;
+        }
         size_t n=(size_t)len;
         if(socket) {
             if(socket->pipe){
@@ -5272,20 +5352,24 @@ static int64_t elf_local_vector(struct vm *vm,const uint64_t *r) {
                 n=(size_t)moved;
             }else if(socket->wayland&&writing) {
                 if(n>sizeof(wlbuf)-wlcount) return -90;
-                memcpy(wlbuf+wlcount,buf,n);wlcount+=(unsigned)n;continue;
+                if(!elf_user_copy_from(vm,addr,wlbuf+wlcount,n))return -14;
+                wlcount+=(unsigned)n;continue;
             }else if(writing) {
                 if(!socket->peer) return total?(int64_t)total:-32;
                 struct elf_socket *peer=&elf_sockets[socket->peer-1];
                 if(n>ELF_SOCKET_BYTES-peer->length)n=ELF_SOCKET_BYTES-peer->length;
                 if(!n) return total?(int64_t)total:-11;
-                if(peer->pass_credentials&&peer->length&&peer->sender_pid!=vm->pid)return total?(int64_t)total:-11;
-                elf_record_sender(peer,vm);
-                memcpy(peer->data+peer->length,buf,n);peer->length+=(unsigned)n;
+                if(peer->pass_credentials&&peer->length&&
+                   (!peer->sender_valid||peer->sender_pid!=vm->pid||peer->sender_pidns!=vm->pid_namespace))
+                    return total?(int64_t)total:-11;
+                if(!elf_user_copy_from(vm,addr,peer->data+peer->length,n))return total?(int64_t)total:-14;
+                elf_record_sender(peer,vm);peer->length+=(unsigned)n;
             } else {
                 if(!socket->length) return total?(int64_t)total:(socket->peer?-11:0);
                 if(n>socket->length)n=socket->length;
                 unsigned before=socket->length;
-                memcpy(buf,socket->data,n);socket->length-=(unsigned)n;
+                if(!elf_user_copy_to(vm,addr,socket->data,n))return total?(int64_t)total:-14;
+                socket->length-=(unsigned)n;
                 memmove(socket->data,socket->data+n,socket->length);
                 elf_socket_consumed(vm,socket,before);
             }
@@ -13149,16 +13233,15 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         if(socket->pty){
                             r[AX]=(uint64_t)(int64_t)(r[DX]&&!bytes?-14:elf_pty_write(socket,bytes,(size_t)r[DX]));
                         } else if (socket->wayland) {
-                            if (r[DX]&&!bytes) r[AX]=(uint64_t)(int64_t)-14;
-                            else r[AX]=(uint64_t)(int64_t)elf_wayland_send(socket,bytes,(size_t)r[DX],NULL,0);
+                            r[AX]=(uint64_t)(int64_t)elf_wayland_write_user(vm,socket,r[SI],(size_t)r[DX]);
                         } else if (socket->event) {
-                            uint64_t value=bytes&&r[DX]>=8?read_pointer(bytes,8):0;
-                            if (r[DX]<8||value==UINT64_MAX) r[AX]=(uint64_t)(int64_t)-22;
-                            else if (!bytes) r[AX]=(uint64_t)(int64_t)-14;
-                            else if (value>=UINT64_MAX-socket->counter) r[AX]=(uint64_t)(int64_t)-11;
-                            else { elf_eventfd_publish(vm,socket,value);socket->counter+=value;if(value)++socket->read_epoch;r[AX]=8; }
+                            uint8_t value_bytes[8];uint64_t value=0;
+                            if(r[DX]<8)r[AX]=(uint64_t)(int64_t)-22;
+                            else if(!elf_user_copy_from(vm,r[SI],value_bytes,8))r[AX]=(uint64_t)(int64_t)-14;
+                            else if((value=disk_le64(value_bytes))==UINT64_MAX)r[AX]=(uint64_t)(int64_t)-22;
+                            else if(value>=UINT64_MAX-socket->counter)r[AX]=(uint64_t)(int64_t)-11;
+                            else {elf_eventfd_publish(vm,socket,value);socket->counter+=value;if(value)++socket->read_epoch;r[AX]=8;}
                         } else if (!r[DX]) r[AX]=0;
-                        else if (!bytes) r[AX]=(uint64_t)(int64_t)-14;
                         else if (!socket->peer) r[AX]=(uint64_t)(int64_t)-32;
                         else {
                             struct elf_socket *peer=&elf_sockets[socket->peer-1];
@@ -13167,15 +13250,16 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             else if (!room||(peer->packet&&room<r[DX]+4)||
                                 (peer->pass_credentials&&peer->length&&(!peer->sender_valid||peer->sender_pid!=vm->pid||peer->sender_pidns!=vm->pid_namespace))) r[AX]=(uint64_t)(int64_t)-11;
                             else {
-                                elf_record_sender(peer,vm);
                                 size_t count=r[DX]<room?(size_t)r[DX]:room;
-                                if (peer->packet) {
-                                    put_u32(peer->data+peer->length,(uint32_t)count);
-                                    peer->length+=4;
+                                unsigned prefix=peer->packet?4:0;
+                                if(!elf_user_copy_from(vm,r[SI],peer->data+peer->length+prefix,count))
+                                    r[AX]=(uint64_t)(int64_t)-14;
+                                else{
+                                    elf_record_sender(peer,vm);
+                                    if(prefix)put_u32(peer->data+peer->length,(uint32_t)count);
+                                    peer->length+=prefix+(unsigned)count;
+                                    r[AX]=count;
                                 }
-                                memcpy(peer->data+peer->length,bytes,count);
-                                peer->length+=(unsigned)count;
-                                r[AX]=count;
                             }
                         }
                     } else if (fd>=3&&fd<ELF_FD_LIMIT&&vm->linux_files[fd-3].open&&vm->linux_files[fd-3].memfd) {
@@ -13687,18 +13771,18 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             r[AX]=(uint64_t)(int64_t)-11;
                         }
                         else if (socket->event) {
-                            uint8_t *out=memory(vm,r[SI],8);
-                            if (requested<8) r[AX]=(uint64_t)(int64_t)-22;
-                            else if (!socket->counter) r[AX]=(uint64_t)(int64_t)-11;
-                            else if (!out) r[AX]=(uint64_t)(int64_t)-14;
-                            else {
-                                uint64_t value=socket->semaphore?1:socket->counter;
+                            if(requested<8)r[AX]=(uint64_t)(int64_t)-22;
+                            else if(!socket->counter)r[AX]=(uint64_t)(int64_t)-11;
+                            else{
+                                uint64_t value=socket->semaphore?1:socket->counter;uint8_t out[8];
                                 put_pointer(out,value,8);
-                                bool was_full=socket->counter==UINT64_MAX-1;
-                                socket->counter-=value;
-                                elf_eventfd_consume(vm,socket);
-                                if(was_full)++socket->write_epoch;
-                                r[AX]=8;
+                                if(!elf_user_copy_to(vm,r[SI],out,8))r[AX]=(uint64_t)(int64_t)-14;
+                                else{
+                                    bool was_full=socket->counter==UINT64_MAX-1;
+                                    socket->counter-=value;elf_eventfd_consume(vm,socket);
+                                    if(was_full)++socket->write_epoch;
+                                    r[AX]=8;
+                                }
                             }
                         } else if (!requested) r[AX]=0;
                         else if (!socket->length) r[AX]=(socket->peer||socket->notify)?(uint64_t)(int64_t)-11:0;
@@ -13716,10 +13800,8 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                                 }
                                 count=complete;
                             }
-                            uint8_t *out=memory(vm,r[SI],count);
-                            if (!out) r[AX]=(uint64_t)(int64_t)-14;
+                            if(!elf_user_copy_to(vm,r[SI],socket->data+header,count))r[AX]=(uint64_t)(int64_t)-14;
                             else {
-                                memcpy(out,socket->data+header,count);
                                 unsigned consumed=header?header+pending:count,before=socket->length;
                                 socket->length-=consumed;
                                 memmove(socket->data,socket->data+consumed,socket->length);
