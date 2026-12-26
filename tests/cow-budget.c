@@ -22,5 +22,15 @@ int main(void){
     assert(orux_cow_bootstrap_budget(1,&g,&p)&&g==(48u<<20)&&p==(16u<<20));
     assert(orux_cow_bootstrap_budget(2,&g,&p)&&g==(32u<<20)&&p==(8u<<20));
     assert(!orux_cow_bootstrap_budget(3,&g,&p));
+    /* V162 returned 64 MiB but its full 207 MiB copy used the gain.
+       Prefer the verified snapshot before consuming the next renderer's
+       headroom, even if the minimum full copy still fits. */
+    assert(orux_cow_reborrow_pressure(271u<<20,64u<<20,215u<<20,false,0));
+    assert(orux_cow_reborrow_pressure(374u<<20,64u<<20,215u<<20,false,0));
+    assert(!orux_cow_reborrow_pressure(375u<<20,64u<<20,215u<<20,false,0));
+    assert(!orux_cow_reborrow_pressure(271u<<20,64u<<20,215u<<20,true,0));
+    assert(!orux_cow_reborrow_pressure(271u<<20,64u<<20,215u<<20,false,215u<<20));
+    assert(orux_cow_reborrow_pressure(64u<<20,64u<<20,215u<<20,false,0));
+    puts("COW_REBORROW_HEADROOM_OK");
     puts("COW_COMPACT_BUDGET_OK");puts("COW_BOOTSTRAP_BUDGET_OK");return 0;
 }

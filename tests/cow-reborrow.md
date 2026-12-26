@@ -88,3 +88,22 @@ extent. The browser continued processing IPC and DNS activity beyond
 the previous failure without that ENOMEM/fault in the observed window.
 This is evidence for the actual fork correction, not proof of a
 displayed browser window or a loaded website.
+
+## Preserve headroom before a full copy consumes it
+
+The full-copy minimum may fit even though the preferred allocation
+would consume the room required for another child. The selection now
+also prefers an eligible nested snapshot when a full preferred copy
+cannot leave an additional 96 MiB above the existing supervisor
+reserve and no sufficiently large high or retired arena is available.
+Source validation, dirty/new-low copying and the existing COW and root
+reserve checks remain unchanged.
+
+In the real 1360 MiB geometry fixture, with 343 MiB root free and a
+128 MiB root reserve, the old path used 215 MiB of private memory.
+The new selection used 122 MiB, saving 93 MiB, and the isolation test
+exited 0. At 1536 MiB (519 MiB root free) the normal 266 MiB full copy
+remained in use and passed. The tighter 1224 MiB geometry case and the
+grown-parent/grown-origin exit cases also passed. This tests the
+allocation policy; the separate constrained browser admission budget
+still requires an actual browser continuation test.

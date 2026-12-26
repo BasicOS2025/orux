@@ -9135,7 +9135,9 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
     bool pressure=retired<0&&(!high_arena||minimum>high_remaining)&&(room<=reserve||minimum>room-reserve);
     size_t snapshot_borrowed=source_cow->borrowed;
     size_t snapshot_growth=used>=snapshot_borrowed?used-snapshot_borrowed:SIZE_MAX;
-    bool snapshot_parent=pressure&&source_cow->active&&!source_cow->suspended&&
+    bool snapshot_pressure=pressure||orux_cow_reborrow_pressure(room,reserve,preferred,
+                                                                  retired>=0,high_arena?high_remaining:0);
+    bool snapshot_parent=snapshot_pressure&&source_cow->active&&!source_cow->suspended&&
         old->shared_prefix&&old->physical_tail&&
         ((old->borrowed_tail&&old->shared_first==immutable)||
         (!old->borrowed_tail&&old->shared_first==snapshot_borrowed))&&
@@ -9147,7 +9149,7 @@ static int elf_nested_fork(struct vm *parent,uint64_t flags,uint64_t child_tid,u
         source_cow->used<=source_cow->pool_capacity&&source_cow->used<=NESTED_COW_POOL;
     if(snapshot_parent)for(size_t i=0;i<source_cow->used/4096u;i++)
         if(source_cow->page[i]>=snapshot_borrowed/4096u){snapshot_parent=false;break;}
-    if(pressure&&source_cow->active){
+    if(snapshot_pressure&&source_cow->active){
         print("ELF COW reborrow layout KiB used ");number(used>>10);
         print(" borrowed ");number(snapshot_borrowed>>10);
         print(" shared ");number(old->shared_size>>10);
