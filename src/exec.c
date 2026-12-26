@@ -4455,9 +4455,17 @@ static int elf_message(struct vm *vm,uint64_t fd,uint64_t ptr,unsigned flags,boo
     return n;
 }
 
-static void elf_net_progress(struct vm *vm,bool received) {
+/* The real Google TLS trace delivered and ACKed the server flight in
+   under 100 ms, but no client Finished was sent before the peer closed
+   ten seconds later. Give the actual TCP reader a larger, finite CPU
+   slice to handle cryptography and certificate processing. A blocked
+   thread never keeps the CPU; other processes retain normal turns. */
+static void elf_net_progress(struct vm *vm,unsigned received) {
     vm->net_io_credit=256;
-    if(received){vm->net_preferred_tid=vm->cpu.tid;vm->net_thread_credit=16;}
+    if(received){
+        vm->net_preferred_tid=vm->cpu.tid;
+        vm->net_thread_credit=received>=256?1024:64;
+    }
 }
 static int inet_call(struct vm *vm,struct inet_endpoint *e,uint64_t *r) {
     unsigned op=r[AX];
@@ -4472,7 +4480,7 @@ static int inet_call(struct vm *vm,struct inet_endpoint *e,uint64_t *r) {
         unsigned socket=elf_fd_socket(vm,(unsigned)r[DI]);
         bool nonblock=socket&&(elf_sockets[socket-1].flags&0x800u);
         int result=a?inet_connect_mode(e,a,nonblock):-14;
-        if(!result&&!e->udp)elf_net_progress(vm,false);
+        if(!result&&!e->udp)elf_net_progress(vm,0);
         print("inet connect result ");number((uint32_t)(result<0?-result:result));print("\n");
         return result;
     }
@@ -4579,7 +4587,7 @@ static int inet_call(struct vm *vm,struct inet_endpoint *e,uint64_t *r) {
         const uint8_t *p=size?read_memory(vm,addr,size):NULL;
         if(size&&!p)return -14;
         int sent=destination?inet_sendto(e,destination,p,size):inet_send(e,p,size);
-        if(sent>0&&!e->udp)elf_net_progress(vm,false);
+        if(sent>0&&!e->udp)elf_net_progress(vm,0);
         return sent;
     }
     /* The IPv4 backend currently has no ICMP error delivery. Keep the
@@ -4598,7 +4606,7 @@ static int inet_call(struct vm *vm,struct inet_endpoint *e,uint64_t *r) {
         if(address_size){out=memory(vm,from,address_size);if(!out)return -14;}
     }
     int received=inet_recv(e,p,size,flags&2);
-    if(received>0&&!e->udp&&!(flags&2))elf_net_progress(vm,true);
+    if(received>0&&!e->udp&&!(flags&2))elf_net_progress(vm,(unsigned)received);
     if(received>=0&&from){uint8_t name[16];inet_received_name(e,name);if(address_size)memcpy(out,name,address_size);put_u32(len,16);}
     if (msg&&received>=0) { put_pointer(msg+40,0,8); put_u32(msg+48,0); }
     return received;
@@ -4625,7 +4633,7 @@ static int inet_vector(struct vm *vm,struct inet_endpoint *e,const uint64_t *r) 
             moved=data?inet_recv(e,data,chunk,false):-14;
         }
         if (moved<=0) return total?total:moved;
-        elf_net_progress(vm,r[AX]!=20);
+        elf_net_progress(vm,r[AX]!=20?(unsigned)moved:0);
         total+=moved;
         if ((uint64_t)moved<length) break;
     }
@@ -9008,7 +9016,8 @@ static bool elf_schedule_peers(struct vm *root){
         if(elf_ui_launch_priority(&slot->task)&&quanta<4)quanta=4;
         if(slot->task.net_io_credit){
             if(quanta<4)quanta=4;
-            if(slot->task.net_thread_credit)quanta=8;
+            if(slot->task.net_thread_credit>16)quanta=32;
+            else if(slot->task.net_thread_credit)quanta=8;
             --slot->task.net_io_credit;
         }
         if(slot->task.ui_io_credit){
