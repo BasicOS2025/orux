@@ -163,71 +163,81 @@ static struct {
 } sort;
 
 extern const uint8_t _binary_wine_sort_nls_xz_start[], _binary_wine_sort_nls_xz_end[];
-static _Alignas(8) uint8_t nls_data[3328*1024];
-static _Alignas(8) uint8_t comparison_workspace[1024*1024];
+enum { NLS_DATA_BYTES=3328*1024, NLS_COMPARISON_BYTES=1024*1024 };
+/* Windows-only data must not enlarge the cold Linux/LXQt kernel footprint.
+ * Allocate from the bounded physical workspace only when a real NLS call
+ * uses it. Keep successful immutable tables resident for subsequent calls. */
+static uint8_t *nls_data,*comparison_workspace;
 static size_t workspace_used;
-static bool workspace_exhausted;
+static bool workspace_exhausted,sort_no_memory;
 
 static bool init_sort_data(void)
 {
     if (sort.keys) return true;
+    sort_no_memory=false;
+    if(!nls_data){nls_data=win_nls_storage_allocate(NLS_DATA_BYTES);if(!nls_data){sort_no_memory=true;return false;}}
     size_t size = unxz(_binary_wine_sort_nls_xz_start,
                         (size_t)(_binary_wine_sort_nls_xz_end-_binary_wine_sort_nls_xz_start),
-                        nls_data,sizeof(nls_data));
-    if (size < 16) return false;
+                        nls_data,NLS_DATA_BYTES);
+    if (size < 16) goto fail;
     unsigned tables = le32(nls_data), locales = le32(nls_data+4);
     unsigned count = le32(nls_data+8), default_sort = le32(nls_data+12);
     if (tables < 16+65536*4 || tables > size || locales > size || locales < tables ||
-        (tables | locales) & 3 || count > (size-locales)/sizeof(struct locale_sort)) return false;
+        (tables | locales) & 3 || count > (size-locales)/sizeof(struct locale_sort)) goto fail;
 
     const UINT *table = (const UINT *)(nls_data+tables);
     const uint8_t *end = nls_data+locales;
-    if (end-(const uint8_t *)table < 8) return false;
+    if (end-(const uint8_t *)table < 8) goto fail;
     unsigned guid_count = table[1];
     if (default_sort >= guid_count || guid_count > (size_t)(end-(const uint8_t *)(table+2))/sizeof(struct sortguid))
-        return false;
+        goto fail;
     sort.guids = (const struct sortguid *)(table+2);
 
     table = (const UINT *)(sort.guids+guid_count);
     if (end-(const uint8_t *)table < 4 ||
-        *table > (size_t)(end-(const uint8_t *)(table+1))/sizeof(struct sort_expansion)) return false;
+        *table > (size_t)(end-(const uint8_t *)(table+1))/sizeof(struct sort_expansion)) goto fail;
     sort.expansions = (const struct sort_expansion *)(table+1);
     table = (const UINT *)(sort.expansions+*table);
 
     if (end-(const uint8_t *)table < 4 || !*table ||
-        *table > (size_t)(end-(const uint8_t *)(table+1))/sizeof(struct sort_compression)) return false;
+        *table > (size_t)(end-(const uint8_t *)(table+1))/sizeof(struct sort_compression)) goto fail;
     sort.compr_count = *table;
     sort.compressions = (const struct sort_compression *)(table+1);
     sort.compr_data = (const WCHAR *)(sort.compressions+sort.compr_count);
     const struct sort_compression *last = sort.compressions+sort.compr_count-1;
     unsigned words = last->offset;
-    if (words > (size_t)(end-(const uint8_t *)sort.compr_data)/2) return false;
+    if (words > (size_t)(end-(const uint8_t *)sort.compr_data)/2) goto fail;
     for (unsigned i=0;i<7;++i) words += last->len[i]*compression_size(i+2);
-    if ((words & 1) || words > (size_t)(end-(const uint8_t *)sort.compr_data)/2) return false;
+    if ((words & 1) || words > (size_t)(end-(const uint8_t *)sort.compr_data)/2) goto fail;
     table = (const UINT *)(sort.compr_data+words);
     if (end-(const uint8_t *)table < 8 || table[0]/2 > (size_t)(end-(const uint8_t *)(table+2))/4)
-        return false;
+        goto fail;
     sort.jamo = (const struct jamo_sort *)(table+2+table[0]/2);
     sort.locales = (const struct locale_sort *)(nls_data+locales);
     size_t uppercase = locales+count*sizeof(*sort.locales);
-    if (size-uppercase < 256*sizeof(WORD)) return false;
+    if (size-uppercase < 256*sizeof(WORD)) goto fail;
     const WORD *cases=(const WORD *)(nls_data+uppercase);
     size_t case_words=(size-uppercase)/2;
-    if (*cases<257||*cases>=case_words) return false;
+    if (*cases<257||*cases>=case_words) goto fail;
     sort.uppercase=cases+1;
     case_words-=*cases;
     cases+=*cases;
-    if (*cases<257||*cases>=case_words) return false;
+    if (*cases<257||*cases>=case_words) goto fail;
     sort.lowercase=cases+1;
     case_words-=*cases;
     cases+=*cases;
-    if (case_words<2||cases[1]+2u+512u>case_words*2) return false;
+    if (case_words<2||cases[1]+2u+512u>case_words*2) goto fail;
     sort.ctypes=cases+2;
     sort.ctype_idx=(const BYTE *)cases+cases[1]+2;
     sort.locale_count = count;
     sort.default_sort = default_sort;
     sort.keys = (const UINT *)(nls_data+16);
     return true;
+fail:
+    win_nls_storage_release(nls_data,NLS_DATA_BYTES);
+    nls_data=NULL;
+    memset(&sort,0,sizeof(sort));
+    return false;
 }
 
 static const struct sortguid *locale_sort_for(uint32_t locale)
@@ -250,10 +260,14 @@ static const struct sortguid *locale_sort_for(uint32_t locale)
 static void *comparison_alloc(size_t length)
 {
     size_t start = (workspace_used+7) & ~(size_t)7;
-    if (start > sizeof(comparison_workspace) || length > sizeof(comparison_workspace)-start)
+    if (start > NLS_COMPARISON_BYTES || length > NLS_COMPARISON_BYTES-start)
     {
         workspace_exhausted = true;
         return NULL;
+    }
+    if(!comparison_workspace){
+        comparison_workspace=win_nls_storage_allocate(NLS_COMPARISON_BYTES);
+        if(!comparison_workspace){workspace_exhausted=true;return NULL;}
     }
     workspace_used = start+length;
     return comparison_workspace+start;
@@ -833,14 +847,14 @@ static const WCHAR *guest_string(const struct win_guest *guest, uint64_t addr, i
             source = win_guest_input(guest,addr+offset,2);
             if (!source) return NULL;
             if (!le16(source)) break;
-            if (count >= sizeof(comparison_workspace)/2)
+            if (count >= NLS_COMPARISON_BYTES/2)
             {
                 *error = 8; /* ERROR_NOT_ENOUGH_MEMORY */
                 return NULL;
             }
         }
     }
-    if (count > sizeof(comparison_workspace)/2)
+    if (count > NLS_COMPARISON_BYTES/2)
     {
         *error = 8;
         return NULL;
@@ -900,7 +914,7 @@ uint64_t win_compare_string(const struct win_guest *guest,const uint64_t *args,b
     }
     if (!init_sort_data())
     {
-        *error = 13; /* ERROR_INVALID_DATA */
+        *error = sort_no_memory?8:13; /* ERROR_NOT_ENOUGH_MEMORY or ERROR_INVALID_DATA */
         return 0;
     }
     const struct sortguid *locale = ordinal ? NULL : locale_sort_for((uint32_t)args[0]);
@@ -946,7 +960,7 @@ unsigned win_classify(const struct win_guest *guest,const uint64_t *a,bool map,u
     int32_t count=a[map?3:2];
     bool terminated=count==-1;
     uint64_t dest=a[map?4:3];
-    if (!init_sort_data()) { *error=13; return 0; }
+    if (!init_sort_data()) { *error=sort_no_memory?8:13; return 0; }
     *error=87;
     if (!count||count< -1) return 0;
     bool turkish=false;
@@ -989,7 +1003,7 @@ int win_lstrcmpi(const struct win_guest *guest,const uint64_t *a,bool wide,uint3
         unsigned result=win_compare_string(guest,args,false,error);
         return result?(int)result-2:0;
     }
-    if (!init_sort_data()) { *error=13; return 0; }
+    if (!init_sort_data()) { *error=sort_no_memory?8:13; return 0; }
     workspace_used=0;
     workspace_exhausted=false;
     WCHAR *text[2];
@@ -997,7 +1011,7 @@ int win_lstrcmpi(const struct win_guest *guest,const uint64_t *a,bool wide,uint3
     for (unsigned j=0;j<2;j++) {
         for (;;) {
             unsigned n=lengths[j];
-            if (n>=sizeof(comparison_workspace)/2||a[j]>UINT64_MAX-n) { *error=8; return 0; }
+            if (n>=NLS_COMPARISON_BYTES/2||a[j]>UINT64_MAX-n) { *error=8; return 0; }
             const BYTE *p=win_guest_input(guest,a[j]+n,1);
             if (!p) { *error=87; return 0; }
             if (!*p) break;

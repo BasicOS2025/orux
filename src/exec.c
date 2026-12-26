@@ -55,10 +55,11 @@ void executable_memory_high(void *base,size_t capacity){
     high_arena=base;high_capacity=capacity;high_remaining=capacity;
 }
 void executable_memory_finalize(void){
-    if(!extra_arena||extra_capacity<(32u<<20)||tmp_low_begin)return;
+    if(!extra_arena||extra_capacity<(12u<<20)||tmp_low_begin)return;
     size_t reserve=extra_capacity>=(512u<<20)?(16u<<20):
                    extra_capacity>=(256u<<20)?(8u<<20):
-                   extra_capacity>=(128u<<20)?(4u<<20):(1u<<20);
+                   (6u<<20); /* Below 4 GiB, leave room for lazy NLS data
+                                   and comparison workspace without touching pages. */
     size_t aligned=extra_capacity&~(size_t)4095;
     if(reserve>aligned)return;
     tmp_low_begin=extra_arena+aligned-reserve;
@@ -1180,6 +1181,14 @@ void *disk_cache_memory_allocate(size_t bytes){
     return bytes&&!(bytes&4095u)?tmp_global_allocate(bytes):NULL;
 }
 void disk_cache_memory_release(void *data,size_t bytes){
+    if(data&&bytes&&!(bytes&4095u))tmp_global_release(data,bytes);
+}
+/* Windows-only collation pages use the same bounded workspace. Successful
+ * tables remain valid; failed initialization returns the reservation. */
+void *win_nls_storage_allocate(size_t bytes){
+    return bytes&&!(bytes&4095u)?tmp_global_allocate(bytes):NULL;
+}
+void win_nls_storage_release(void *data,size_t bytes){
     if(data&&bytes&&!(bytes&4095u))tmp_global_release(data,bytes);
 }
 /* The digest-pinned native fixture reserves and returns its temporary

@@ -2,6 +2,8 @@
 #ifndef ORUX_WIN_NLS_H
 #define ORUX_WIN_NLS_H
 #include "win_security.h"
+void *win_nls_storage_allocate(size_t bytes);
+void win_nls_storage_release(void *data,size_t bytes);
 uint64_t win_compare_string(const struct win_guest *guest,const uint64_t *args,bool ordinal,uint32_t *error);
 bool win_nls_upper(uint16_t *unit);
 uint16_t win_ansi_decode(uint8_t byte);

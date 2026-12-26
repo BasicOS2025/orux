@@ -169,10 +169,13 @@ build/boot/native-abi.elf: tools/native-abi.S | build/boot build/64
 	$(LD) -m elf_x86_64 build/64/native-abi.o -o $@
 
 .PHONY: verify-native
-verify-native: build/res/wayland-keymap-data.h
+verify-native: build/res/wayland-keymap-data.h build/res/wine-sort.nls.xz
 	mkdir -p build/check
 	$(CC) -std=c11 -Wall -Wextra -Werror src/ramzip.c tests/ramzip.c -o build/check/ramzip-test
 	build/check/ramzip-test
+	cd build/res && $(LD) -r -b binary wine-sort.nls.xz -o ../check/win-nls-assets.o
+	$(CC) -O2 -ffunction-sections -fdata-sections -Isrc -Isrc/compat -Ibuild/res tests/win-nls-lazy.c src/compat/win_nls.c src/package.c src/xz/xz_crc32.c src/xz/xz_crc64.c src/xz/xz_dec_lzma2.c src/xz/xz_dec_stream.c build/check/win-nls-assets.o -Wl,--gc-sections,--wrap=unxz,-z,noexecstack -o build/check/win-nls-lazy
+	build/check/win-nls-lazy
 	$(CC) -O2 -std=c11 -Wall -Wextra -Werror tests/native-bytes.c -o build/check/native-bytes-test
 	build/check/native-bytes-test
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/chrome-shell-args.c -o build/check/chrome-shell-args-test
