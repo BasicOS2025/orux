@@ -377,6 +377,8 @@ struct elf_address_space {
     bool epoll[ELF_FD_SLOTS];
     uint16_t watch_limit[ELF_FD_SLOTS]; /* upper bound of registered descriptors */
     uint16_t watch_row[ELF_FD_SLOTS]; /* zero until a registration is made */
+    uint16_t watch_cursor[ELF_FD_SLOTS]; /* fair ready-descriptor rotation */
+    uint8_t watch_read_burst[ELF_FD_SLOTS]; /* bounded TCP read preference */
     uint8_t *storage, *stack;
     /* An optional supervisor-only contiguous view of immutable ELF pages
        and a disjoint private physical tail. Guest writable pages are never
@@ -418,6 +420,16 @@ static struct elf_watch *elf_watch_id(unsigned id){
     struct elf_epoll_group *group=&elf_epoll_groups[g];
     return group->data&&(group->used&(1u<<r))?(struct elf_watch *)(group->data+(size_t)r*ELF_EPOLL_ROW_BYTES):NULL;
 }
+static __attribute__((unused)) unsigned elf_watch_pending(const struct elf_watch *w,unsigned current,
+                                  unsigned read_epoch,unsigned write_epoch,bool edge_valid){
+    if(!(w->events&0x80000000u))return current;
+    unsigned pending=current&~w->last;
+    if(edge_valid){
+        if((current&1)&&w->seen_read!=read_epoch)pending|=1;
+        if((current&4)&&w->seen_write!=write_epoch)pending|=4;
+    }
+    return pending;
+}
 static struct elf_watch *elf_watch_row(const struct elf_address_space *space,unsigned slot){
     return elf_watch_id(space->watch_row[slot]);
 }
@@ -455,6 +467,7 @@ static void elf_watch_release_id(unsigned id){
 static void elf_watch_release(struct elf_address_space *space,unsigned slot){
     elf_watch_release_id(space->watch_row[slot]);
     space->watch_row[slot]=0;space->watch_limit[slot]=0;
+    space->watch_cursor[slot]=0;space->watch_read_burst[slot]=0;
 }
 static void elf_watch_reset(void){
     for(unsigned i=1;i<=ELF_EPOLL_ROWS;i++)elf_watch_release_id(i);
@@ -489,6 +502,7 @@ static bool elf_watch_copy_slot(struct elf_address_space *dest,unsigned to,
     }
     elf_watch_release(dest,to);
     dest->epoll[to]=ep;dest->watch_limit[to]=(uint16_t)bound;dest->watch_row[to]=(uint16_t)id;
+    if(ep){dest->watch_cursor[to]=source->watch_cursor[from];dest->watch_read_burst[to]=source->watch_read_burst[from];}
     return true;
 }
 static bool elf_watch_copy_space(struct elf_address_space *dest,const struct elf_address_space *source){
@@ -14976,7 +14990,40 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                            slots above the last registration cannot be ready. */
                         struct elf_watch *row=epoll?elf_watch_row(vm->elf_space,(unsigned)r[DI]-3):NULL;
                         unsigned scan=epoll?(row?vm->elf_space->watch_limit[r[DI]-3]:0):(unsigned)n;
-                        for (unsigned i=0;i<scan&&ready<limit;i++) {
+                        unsigned slot=epoll?(unsigned)r[DI]-3:0;
+                        unsigned cursor=epoll&&scan?vm->elf_space->watch_cursor[slot]%scan:0;
+                        /* Return at most one ready TCP stream per epoll wait.
+                           A single-threaded protocol pump can handle a
+                           received record before initiating every other
+                           writable connection in a large batch. Linux
+                           permits returning fewer than maxevents; retain
+                           undelivered edge/one-shot state and rotate fairly.
+                           Non-TCP descriptors retain their ordinary behavior. */
+                        uint8_t tcp_current[ELF_FD_LIMIT]={0},tcp_pending[ELF_FD_LIMIT]={0},tcp_scanned[ELF_FD_LIMIT]={0};
+                        unsigned tcp_read=ELF_FD_LIMIT,tcp_other=ELF_FD_LIMIT,tcp_pick=ELF_FD_LIMIT;
+                        if(epoll&&row){
+                            for(unsigned step=0;step<scan;step++){
+                                unsigned i=(cursor+step)%scan;
+                                struct elf_watch *w=&row[i];
+                                if(!w->active||w->disabled)continue;
+                                unsigned sid=elf_fd_socket(vm,i);
+                                if(!sid)continue;
+                                struct elf_socket *sock=&elf_sockets[sid-1];
+                                if(!sock->network||!sock->endpoint||sock->endpoint->udp)continue;
+                                unsigned current=inet_ready(sock->endpoint)&(w->events|8);
+                                sock->read_epoch=sock->endpoint->read_epoch;
+                                sock->write_epoch=sock->endpoint->tx.write_epoch;
+                                unsigned pending=elf_watch_pending(w,current,sock->read_epoch,sock->write_epoch,true);
+                                tcp_scanned[i]=1;tcp_current[i]=(uint8_t)current;tcp_pending[i]=(uint8_t)pending;
+                                if(pending&1){if(tcp_read==ELF_FD_LIMIT)tcp_read=i;}
+                                else if(pending&&tcp_other==ELF_FD_LIMIT)tcp_other=i;
+                            }
+                            if(tcp_read!=ELF_FD_LIMIT&&(tcp_other==ELF_FD_LIMIT||vm->elf_space->watch_read_burst[slot]<4))
+                                tcp_pick=tcp_read;
+                            else tcp_pick=tcp_other;
+                        }
+                        for (unsigned step=0;step<scan&&ready<limit;step++) {
+                            unsigned i=epoll?(cursor+step)%scan:step;
                             struct elf_watch *w=epoll?&row[i]:NULL;
                             if (w&&(!w->active||w->disabled)) continue;
                             uint8_t *entry=fds+(epoll?ready*12:i*8);
@@ -14989,7 +15036,13 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                                 struct elf_socket *s=&elf_sockets[socket-1];
                                 if(!s->netlink)edge_socket=s;
                                 if(s->network){
-                                    result=inet_ready(s->endpoint)&(events|8);
+                                    if(epoll&&tcp_scanned[i]){
+                                        /* Leave an eligible but undelivered
+                                           event armed. Ineligible rows still
+                                           update their current edge state. */
+                                        if(tcp_pending[i]&&i!=tcp_pick)continue;
+                                        result=tcp_current[i];
+                                    }else result=inet_ready(s->endpoint)&(events|8);
                                     /* A fresh TCP/UDP packet must be a new
                                        edge even if recv drained the old
                                        buffer between two epoll scans. */
@@ -15017,20 +15070,22 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             } else if (fd>=0) result=events&(fd==0?0:fd<3?4:5);
                             if (w) {
                                 unsigned current=result;
-                                if (events&0x80000000u){
-                                    result&=~w->last;
-                                    if(edge_socket){
-                                        if((current&1)&&w->seen_read!=edge_socket->read_epoch)result|=1;
-                                        if((current&4)&&w->seen_write!=edge_socket->write_epoch)result|=4;
-                                        w->seen_read=edge_socket->read_epoch;
-                                        w->seen_write=edge_socket->write_epoch;
-                                    }
+                                result=elf_watch_pending(w,current,edge_socket?edge_socket->read_epoch:0,
+                                                         edge_socket?edge_socket->write_epoch:0,edge_socket!=NULL);
+                                if((events&0x80000000u)&&edge_socket){
+                                    w->seen_read=edge_socket->read_epoch;
+                                    w->seen_write=edge_socket->write_epoch;
                                 }
                                 w->last=current;
                                 if (!result) continue;
                                 put_u32(entry,result);
                                 put_pointer(entry+4,w->data,8);
                                 w->disabled=(events&0x40000000u)!=0;
+                                vm->elf_space->watch_cursor[slot]=(uint16_t)((i+1)%scan);
+                                if(tcp_scanned[i]){
+                                    uint8_t *burst=&vm->elf_space->watch_read_burst[slot];
+                                    if(result&1){if(*burst<4)++*burst;}else *burst=0;
+                                }
                             } else put_pointer(entry+6,result,2);
                             ready+=result!=0;
                         }
