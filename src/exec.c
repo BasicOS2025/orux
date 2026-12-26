@@ -8256,6 +8256,30 @@ static bool capture_exec(struct vm *vm,uint64_t argv,uint64_t envp) {
     }
     return false;
 }
+/* Match the existing shell Chrome path for an explicitly configured
+   guest CONNECT gateway. Only the installed LXQt launcher's initial
+   browser exec is affected, never a renderer, child utility or a
+   guest-selected proxy setting. No TLS or sandbox flags are changed. */
+static bool capture_lxqt_chrome_gateway(const struct vm *vm,const char *target){
+    const char *proxy=guest_http_proxy();
+    if(!proxy||!vm->elf_path||!eq(vm->elf_path,"/usr/bin/basicos-chrome-launch")||
+       !eq(target,"/opt/google/chrome/chrome")||guest_fs_sealed(vm)||guest_uid(vm)!=ELF_GUEST_UID)return true;
+    for(size_t i=1;i<exec_count;i++){
+        const char *a=exec_strings+exec_offsets[i];
+        if(eq(a,"--")||eq(a,"--no-proxy-server")||starts(a,"--proxy-server")||starts(a,"--type="))return true;
+    }
+    char flag[192];
+    if(!chrome_configured_proxy_arg(proxy,flag,sizeof flag)||exec_count>=191)return false;
+    size_t length=strlen(flag)+1;
+    if(length>sizeof(exec_strings)-exec_size)return false;
+    size_t insert=exec_count;
+    if(insert>1&&!starts(exec_strings+exec_offsets[insert-1],"--"))--insert;
+    for(size_t i=exec_count;i>insert;i--)exec_offsets[i]=exec_offsets[i-1];
+    exec_offsets[insert]=exec_size;memcpy(exec_strings+exec_size,flag,length);
+    exec_size+=length;++exec_count;
+    print("ELF Chrome configured gateway argument applied\n");
+    return true;
+}
 static void drop_file(struct elf_file *f) {
     if (!f->open) return;
     if (f->temporary) elf_tmp_release(f->temp_slot);
@@ -14514,7 +14538,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                                     continue;
                                 }
                             }
-                            if(capture_exec(vm,r[SI],r[DX])){
+                            if(capture_exec(vm,r[SI],r[DX])&&capture_lxqt_chrome_gateway(vm,target)){
                                 strcopy(exec_target,target,sizeof(exec_target));
                                 exec_pending=true;
                                 if(scheduled)scheduled_exec_slot=&render_slots[vm->pid-2];
