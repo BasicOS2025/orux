@@ -199,7 +199,7 @@ static const char *type_label(enum file_kind type) {
 enum { BAR_H=30, DOCK_Y=682, DOCK_H=68, DOCK_STEP=74, DOCK_W=490+DOCK_STEP, DOCK_X=(WIDTH-DOCK_W)/2, DOCK_APPS=DOCK_X+20+DOCK_STEP,
        FILE_TOP=221, FILE_STEP=38 };
 struct area { int x,y,w,h; };
-static const struct area bar_network={812,2,69,25};
+static const struct area bar_network={WIDTH-274,2,69,25};
 static void open_network_settings(void);
 enum menu { MENU_NONE, MENU_SYSTEM, MENU_APPS, MENU_VIEW, MENU_WINDOW, MENU_HELP };
 static enum menu open_menu;
@@ -417,8 +417,14 @@ static void menu_bar(void) {
         two_digits(time+3,clock.minute);
     }
     if (lxqt_has(LXQT_WORLD_CLOCK)) {
-        int start=WIDTH-20-text_width(time,mono);
-        paint_text(start,6,time,mono,INK);
+        char datetime[24]="--.--.---- --:--";
+        if(clock.day){
+            two_digits(datetime,clock.day);two_digits(datetime+3,clock.month);
+            two_digits(datetime+6,clock.year/100);two_digits(datetime+8,clock.year%100);
+        }
+        strcopy(datetime+11,time,sizeof(datetime)-11);
+        int start=WIDTH-20-text_width(datetime,mono);
+        paint_text(start,6,datetime,mono,INK);
     }
 }
 enum menu_action { MENU_ABOUT=COMPAT+1, MENU_THEME, MENU_WALLPAPER, MENU_HIDE, MENU_RESIZE, MENU_CLOSE, MENU_GUIDE, MENU_LOCK };
