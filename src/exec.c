@@ -30,6 +30,10 @@
 enum { LEGACY_SIZE=1024*1024, STACK_BYTES=65536, ELF_STACK_BYTES=1024*1024 };
 /* Bounded causal response allowance for cryptographic worker handoffs. */
 enum { ELF_RESPONSE_CREDIT=4096, ELF_RESPONSE_DONATION=ELF_RESPONSE_CREDIT-64 };
+/* A real foreground input may depend on another thread/process before
+   a new frame is committed. The short pre-read priority stays separate
+   from the finite, expiring causal response allowance. */
+enum { ELF_UI_RESPONSE_CREDIT=2048, ELF_UI_RESPONSE_ROUNDS=64, ELF_UI_RESPONSE_MS=5000 };
 static uint8_t legacy_arena[LEGACY_SIZE];
 static uint8_t output[65536] WIN_PROCESS_STATE;
 /* PE image RVAs and the combined image span are 32-bit. */
@@ -242,7 +246,8 @@ struct vm {
     uint64_t elf_peak_rss_kib,elf_children_retired,elf_children_peak_kib;
     /* Bounded I/O response credits; never alter wall-clock time. */
     unsigned net_io_credit,net_thread_credit,net_preferred_tid,net_wake_tid,net_wake_credit,ui_io_credit;
-    unsigned ui_thread_credit,ui_preferred_tid;
+    unsigned ui_thread_credit,ui_preferred_tid,ui_wake_tid,ui_wake_credit;
+    uint32_t ui_response_issued_ms;
     struct ui_launch_credit ui_launch;
     unsigned elf_session_id,elf_process_group,elf_pending_fatal;
     bool data_limit_set;
@@ -640,12 +645,14 @@ static struct elf_socket {
     uint32_t pipe_inode;bool pipe;
     uint16_t read_epoch,write_epoch;
     bool pointer_event_pending;
-    unsigned ui_pending_bytes,ui_reader_tid;uint32_t ui_input_ms;
+    unsigned ui_pending_bytes,ui_reader_tid;uint32_t ui_input_ms;bool ui_response_granted;
     unsigned sender_pid,sender_pidns,sender_local_pid;
     bool sender_valid;
     /* At most one bounded response-credit donation on the initial
        unread segment of an ordinary local socket queue. */
     unsigned response_credit,response_rounds;
+    unsigned ui_response_credit,ui_response_rounds;
+    uint32_t ui_response_issued_ms;
     uint32_t response_uid,response_userns,response_session;
     uint64_t response_deadline_ms;
     struct inet_endpoint *endpoint;
@@ -2586,6 +2593,13 @@ static void elf_thread_init(struct vm *vm) {
         .altstack_size=vm->linux_altstack_size,.altstack_flags=vm->linux_altstack_flags,.active=true
     };
 }
+static bool elf_ui_response_live(struct vm *vm){
+    if(!vm->ui_response_issued_ms)return false;
+    if((uint32_t)(wayland_time()-vm->ui_response_issued_ms)<=ELF_UI_RESPONSE_MS)return true;
+    vm->ui_response_issued_ms=vm->ui_thread_credit=vm->ui_io_credit=0;
+    vm->ui_preferred_tid=vm->ui_wake_tid=vm->ui_wake_credit=0;
+    return false;
+}
 static unsigned elf_thread_wake(struct vm *vm,uint64_t address,unsigned count,uint32_t mask) {
     unsigned woken=0;
     for (unsigned i=0;i<vm->linux_thread_count&&woken<count;++i) {
@@ -2599,6 +2613,11 @@ static unsigned elf_thread_wake(struct vm *vm,uint64_t address,unsigned count,ui
             if(count==1&&vm->net_thread_credit&&vm->net_preferred_tid==vm->cpu.tid){
                 vm->net_wake_tid=thread->cpu.tid;
                 vm->net_wake_credit=vm->net_thread_credit;
+            }
+            if(count==1&&vm->ui_thread_credit&&vm->ui_preferred_tid==vm->cpu.tid&&
+               elf_ui_response_live(vm)){
+                vm->ui_wake_tid=thread->cpu.tid;
+                vm->ui_wake_credit=vm->ui_thread_credit;
             }
             ++woken;
         }
@@ -2643,12 +2662,27 @@ static bool elf_thread_schedule_mode(struct vm *vm,bool allow_credit) {
        the producer continually receives more records. Only consume a
        finite UI credit when selecting that exact runnable thread. An
        explicitly blocking reader never retains its own priority. */
+    bool ui_live=elf_ui_response_live(vm);
+    if(ui_live&&vm->ui_thread_credit&&vm->ui_preferred_tid==vm->cpu.tid&&
+       (running->waiting||!allow_credit)&&vm->ui_wake_tid){
+        unsigned target=vm->ui_wake_tid;vm->ui_wake_tid=0;
+        if(vm->ui_wake_credit>=vm->ui_thread_credit&&vm->ui_wake_credit-vm->ui_thread_credit<=64)
+            for(unsigned i=0;i<vm->linux_thread_count;i++){
+                const struct linux_thread_state *t=&vm->elf_space->threads[i];
+                if(t->active&&!t->waiting&&t->cpu.tid==target){
+                    vm->ui_preferred_tid=target;break;
+                }
+            }
+    }
     if(vm->ui_thread_credit&&vm->ui_preferred_tid){
         for(unsigned i=0;i<vm->linux_thread_count;i++){
             struct linux_thread_state *t=&vm->elf_space->threads[i];
             if(!t->active||t->waiting||t->cpu.tid!=vm->ui_preferred_tid||
                (i==current&&!allow_credit))continue;
             --vm->ui_thread_credit;
+            /* Give a normal runnable thread a turn at each coarse
+               boundary, even during the foreground transaction. */
+            if(ui_live&&i==current&&!(vm->ui_thread_credit&63u))break;
             if(i!=current){
                 vm->linux_current_thread=i;vm->cpu=t->cpu;vm->linux_fs_base=t->fs_base;
                 vm->elf_signal_mask=t->signal_mask;vm->linux_altstack_sp=t->altstack_sp;
@@ -4375,12 +4409,14 @@ static void elf_record_sender(struct elf_socket *peer,struct vm *vm){
         if(peer->sender_pid!=vm->pid||peer->sender_pidns!=vm->pid_namespace){
             peer->sender_valid=false;
             peer->response_credit=peer->response_rounds=0;
+            peer->ui_response_credit=peer->ui_response_rounds=0;
         }
         return;
     }
     peer->sender_pid=vm->pid;peer->sender_pidns=vm->pid_namespace;
     peer->sender_local_pid=guest_pid(vm);peer->sender_valid=true;
     peer->response_credit=peer->response_rounds=0;
+    peer->ui_response_credit=peer->ui_response_rounds=0;
     /* Ordinary IPC can hand protocol work to an actual peer process.
        Debit the producer before publishing the hint; no new budget,
        no priority on pipes, devices, Wayland or unrelated sockets. */
@@ -4401,6 +4437,20 @@ static void elf_record_sender(struct elf_socket *peer,struct vm *vm){
         peer->response_session=vm->elf_session_id;
         peer->response_deadline_ms=now+5000;
     }
+    /* Do not mint or extend priority on IPC: debit the current real
+       foreground worker and preserve the original transaction age. */
+    if(peer->peer&&!peer->pipe&&!peer->pty&&!peer->wayland&&!peer->event&&
+       !peer->notify&&!peer->netlink&&!peer->network&&!peer->listening&&
+       vm->ui_preferred_tid==vm->cpu.tid&&vm->ui_thread_credit>64&&
+       vm->ui_io_credit>2&&elf_ui_response_live(vm)){
+        unsigned credit=vm->ui_thread_credit-64,rounds=vm->ui_io_credit/2;
+        vm->ui_thread_credit-=credit;vm->ui_io_credit-=rounds;
+        peer->ui_response_credit=credit;peer->ui_response_rounds=rounds;
+        peer->ui_response_issued_ms=vm->ui_response_issued_ms;
+        peer->response_uid=guest_uid(vm);
+        peer->response_userns=vm->userns.namespace_id;
+        peer->response_session=vm->elf_session_id;
+    }
 #endif
 }
 /* A Linux message pump may publish work through eventfd rather than a
@@ -4410,8 +4460,20 @@ static void elf_record_sender(struct elf_socket *peer,struct vm *vm){
 static __attribute__((unused)) void elf_eventfd_publish(struct vm *vm,struct elf_socket *s,uint64_t value){
 #ifdef __x86_64__
     if(!value)return;
-    if(s->counter||s->semaphore){s->response_credit=0;return;}
-    s->response_credit=0;
+    if(s->counter||s->semaphore){s->response_credit=s->ui_response_credit=0;return;}
+    s->response_credit=s->ui_response_credit=0;
+    /* A real UI reader can publish work through eventfd. Transfer only
+       thread budget, within the same process on an actual empty-to-ready
+       non-semaphore counter; coalesced writes invalidate the hint. */
+    if(vm->ui_preferred_tid==vm->cpu.tid&&vm->ui_thread_credit>64&&
+       vm->ui_io_credit&&elf_ui_response_live(vm)){
+        unsigned credit=vm->ui_thread_credit-64;
+        vm->ui_thread_credit-=credit;
+        s->ui_response_credit=credit;s->ui_response_issued_ms=vm->ui_response_issued_ms;
+        s->sender_pid=vm->pid;s->sender_pidns=vm->pid_namespace;
+        s->response_uid=guest_uid(vm);s->response_userns=vm->userns.namespace_id;
+        s->response_session=vm->elf_session_id;
+    }
     uint64_t now;
     if(vm->net_preferred_tid!=vm->cpu.tid||vm->net_thread_credit<=128||
        !vm->net_io_credit||!guest_monotonic_ms(&now)||now>UINT64_MAX-5000)return;
@@ -4427,6 +4489,20 @@ static __attribute__((unused)) void elf_eventfd_publish(struct vm *vm,struct elf
 }
 static __attribute__((unused)) void elf_eventfd_consume(struct vm *vm,struct elf_socket *s){
 #ifdef __x86_64__
+    unsigned ui_credit=s->ui_response_credit;s->ui_response_credit=0;
+    uint32_t issued=s->ui_response_issued_ms;
+    if(ui_credit&&issued&&!s->counter&&!s->semaphore&&s->sender_pid==vm->pid&&s->sender_pidns==vm->pid_namespace&&
+       s->response_uid==guest_uid(vm)&&s->response_userns==vm->userns.namespace_id&&
+       s->response_session==vm->elf_session_id&&(uint32_t)(wayland_time()-issued)<=ELF_UI_RESPONSE_MS&&
+       elf_ui_response_live(vm)&&vm->ui_response_issued_ms==issued){
+        if(vm->ui_preferred_tid==vm->cpu.tid){
+            unsigned total=vm->ui_thread_credit+ui_credit;
+            vm->ui_thread_credit=total>ELF_UI_RESPONSE_CREDIT?ELF_UI_RESPONSE_CREDIT:total;
+        }else if(ui_credit>vm->ui_thread_credit){
+            vm->ui_preferred_tid=vm->cpu.tid;vm->ui_thread_credit=ui_credit;
+        }
+        vm->ui_wake_tid=vm->ui_wake_credit=0;
+    }
     unsigned credit=s->response_credit;s->response_credit=0;
     uint64_t now;
     if(!credit||s->counter||s->semaphore||s->sender_pid!=vm->pid||s->sender_pidns!=vm->pid_namespace||
@@ -4468,14 +4544,54 @@ static void elf_socket_consumed(struct vm *vm,struct elf_socket *s,unsigned befo
         }
     }
 #endif
+#ifdef __x86_64__
+    if(before>s->length&&s->ui_response_credit){
+        unsigned credit=s->ui_response_credit,rounds=s->ui_response_rounds;
+        uint32_t issued=s->ui_response_issued_ms;
+        s->ui_response_credit=s->ui_response_rounds=0;
+        if(s->sender_valid&&issued&&s->response_uid==guest_uid(vm)&&
+           s->response_userns==vm->userns.namespace_id&&s->response_session==vm->elf_session_id&&
+           (uint32_t)(wayland_time()-issued)<=ELF_UI_RESPONSE_MS){
+            bool live=elf_ui_response_live(vm);
+            /* Never combine unrelated input transactions. A more
+               recent input may use its own existing bounded allowance. */
+            if(!live||vm->ui_response_issued_ms==issued){
+                unsigned total=vm->ui_io_credit+rounds;
+                vm->ui_io_credit=total>ELF_UI_RESPONSE_ROUNDS?ELF_UI_RESPONSE_ROUNDS:total;
+                if(!live||vm->ui_preferred_tid==vm->cpu.tid){
+                    total=(live?vm->ui_thread_credit:0)+credit;
+                    vm->ui_thread_credit=total>ELF_UI_RESPONSE_CREDIT?ELF_UI_RESPONSE_CREDIT:total;
+                    vm->ui_preferred_tid=vm->cpu.tid;
+                }else if(credit>vm->ui_thread_credit){
+                    vm->ui_preferred_tid=vm->cpu.tid;vm->ui_thread_credit=credit;
+                }
+                vm->ui_response_issued_ms=issued;
+                vm->ui_wake_tid=vm->ui_wake_credit=0;
+            }
+        }
+    }
+#endif
     bool owned_wayland=s->wayland&&before>s->length&&vm->pid==s->creator_pid&&
                         vm->pid_namespace==s->creator_pidns;
     if(owned_wayland)s->ui_reader_tid=vm->cpu.tid;
     if(s->wayland&&s->ui_pending_bytes&&before>s->length){
         if(owned_wayland){
             /* Refresh only on actual consumption by the socket owner. */
+            bool live=elf_ui_response_live(vm);
+            if(!s->ui_response_granted){
+                s->ui_response_granted=true;
+                if(!live){
+                    vm->ui_response_issued_ms=wayland_time();
+                    vm->ui_io_credit=ELF_UI_RESPONSE_ROUNDS;
+                    vm->ui_thread_credit=ELF_UI_RESPONSE_CREDIT;
+                    vm->ui_wake_tid=vm->ui_wake_credit=0;
+                }
+            }
+            /* If the bounded transaction expired while consuming an
+               old batch, restore only the original short reader slice. */
+            if(vm->ui_thread_credit<16)vm->ui_thread_credit=16;
             if(vm->ui_io_credit<16)vm->ui_io_credit=16;
-            vm->ui_preferred_tid=vm->cpu.tid;vm->ui_thread_credit=16;
+            vm->ui_preferred_tid=vm->cpu.tid;
         }
         unsigned consumed=before-s->length;
         if(consumed>=s->ui_pending_bytes){
@@ -9098,8 +9214,11 @@ static void elf_ui_input_progress(struct elf_socket *sock){
     struct vm *task=elf_ui_socket_owner(sock);if(!task)return;
     /* Retain enough bounded rounds to reach the reader in a busy
        multithreaded browser; other peers still get their regular turns. */
-    task->ui_io_credit=32;
-    if(!sock->ui_pending_bytes)sock->ui_input_ms=wayland_time();
+    (void)elf_ui_response_live(task);
+    if(task->ui_io_credit<32)task->ui_io_credit=32;
+    if(!sock->ui_pending_bytes){
+        sock->ui_input_ms=wayland_time();sock->ui_response_granted=false;
+    }
     /* Include input appended while a previous batch is still unread. */
     sock->ui_pending_bytes=sock->length;
     if(!sock->ui_reader_tid||!task->elf_space)return;
@@ -9112,7 +9231,11 @@ static void elf_ui_input_progress(struct elf_socket *sock){
         if(reader->waiting&&reader->poll_retry_wait){
             reader->waiting=false;reader->poll_retry_wait=false;reader->wake_ns=0;
         }
-        task->ui_preferred_tid=reader->cpu.tid;task->ui_thread_credit=16;
+        /* New actual input still preempts an in-flight worker in the
+           same process, without granting a second transaction budget. */
+        task->ui_preferred_tid=reader->cpu.tid;
+        task->ui_wake_tid=task->ui_wake_credit=0;
+        if(task->ui_thread_credit<16)task->ui_thread_credit=16;
         break;
     }
 }
@@ -9239,8 +9362,10 @@ static bool elf_schedule_peers(struct vm *root){
             else if(slot->task.net_thread_credit)quanta=8;
             --slot->task.net_io_credit;
         }
+        (void)elf_ui_response_live(&slot->task);
         if(slot->task.ui_io_credit){
             if(quanta<8)quanta=8;
+            if(slot->task.ui_response_issued_ms&&slot->task.ui_thread_credit>128&&runnable&&quanta<16)quanta=16;
             --slot->task.ui_io_credit;
         }
         for(unsigned q=0;q<quanta&&slot->active;q++){
@@ -9274,7 +9399,8 @@ static void elf_child_identity(struct vm *child,const struct vm *parent,unsigned
     child->elf_children_retired=child->elf_children_peak_kib=0;
     child->pid=pid;child->elf_execed_since_fork=false;child->elf_pending_fatal=0;render_slots[pid-2].generation=++elf_process_generation;
     child->net_io_credit=child->net_thread_credit=child->net_preferred_tid=child->net_wake_tid=child->net_wake_credit=child->ui_io_credit=0;
-    child->ui_thread_credit=child->ui_preferred_tid=0;
+    child->ui_thread_credit=child->ui_preferred_tid=child->ui_wake_tid=child->ui_wake_credit=0;
+    child->ui_response_issued_ms=0;
     child->ui_launch=parent->ui_launch.phase?ui_launch_fork(&parent->ui_launch,wayland_time(),parent->process_retired):(struct ui_launch_credit){0};
     child->elf_start_ticks=elf_proc_start_ticks();child->parent_pid=parent->pid;child->parent_visible_pid=guest_pid(parent);
     if(newpid){
