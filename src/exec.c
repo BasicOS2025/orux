@@ -239,6 +239,7 @@ struct vm {
     uint64_t elf_peak_rss_kib,elf_children_retired,elf_children_peak_kib;
     /* Bounded I/O response credits; never alter wall-clock time. */
     unsigned net_io_credit,net_thread_credit,net_preferred_tid,ui_io_credit;
+    unsigned ui_thread_credit,ui_preferred_tid;
     struct ui_launch_credit ui_launch;
     unsigned elf_session_id,elf_process_group,elf_pending_fatal;
     bool data_limit_set;
@@ -2582,6 +2583,13 @@ static bool elf_thread_schedule(struct vm *vm) {
         --vm->net_thread_credit;
         return true;
     }
+    /* A foreground Wayland reader gets a short post-read slice to
+       dispatch its input and commit a response before thread rotation. */
+    if(running->active&&!running->waiting&&vm->ui_thread_credit&&
+       vm->ui_preferred_tid==vm->cpu.tid){
+        --vm->ui_thread_credit;
+        return true;
+    }
 #ifdef __x86_64__
     uint64_t seconds,nanos;
     uint64_t now=elf_monotonic_time(&seconds,&nanos)?seconds*1000000000+nanos:0;
@@ -4266,8 +4274,13 @@ static void elf_record_sender(struct elf_socket *peer,const struct vm *vm){
 /* Preserve readiness transitions between separate epoll_wait calls.
    A stream may fill, drain and refill entirely while its edge watcher is
    executing its callback; sampling only the last poll loses that edge. */
-static void elf_socket_consumed(struct elf_socket *s,unsigned before){
+static void elf_socket_consumed(struct vm *vm,struct elf_socket *s,unsigned before){
     if(s->wayland&&s->ui_pending_bytes&&before>s->length){
+        if(vm->pid==s->creator_pid&&vm->pid_namespace==s->creator_pidns){
+            /* Refresh only on actual consumption by the socket owner. */
+            if(vm->ui_io_credit<16)vm->ui_io_credit=16;
+            vm->ui_preferred_tid=vm->cpu.tid;vm->ui_thread_credit=8;
+        }
         unsigned consumed=before-s->length;
         if(consumed>=s->ui_pending_bytes){
             print("BASICOS_UI_INPUT drained_ms=");number(wayland_time()-s->ui_input_ms);
@@ -4436,7 +4449,7 @@ static int elf_message(struct vm *vm,uint64_t fd,uint64_t ptr,unsigned flags,boo
             unsigned consumed=prefix?prefix+limit:n,before=s->length;
             s->length-=consumed;
             memmove(s->data,s->data+consumed,s->length);
-            elf_socket_consumed(s,before);
+            elf_socket_consumed(vm,s,before);
         }
     }
     return n;
@@ -4772,7 +4785,7 @@ static int64_t elf_pty_read(struct vm *vm,struct elf_socket *s,uint64_t addr,siz
     }
     uint8_t *out=memory(vm,addr,n);if(!out)return -14;
     memcpy(out,s->data,n);unsigned before=s->length;s->length-=(unsigned)n;
-    memmove(s->data,s->data+n,s->length);elf_socket_consumed(s,before);return n;
+    memmove(s->data,s->data+n,s->length);elf_socket_consumed(vm,s,before);return n;
 }
 enum { ELF_PIPE_ATOMIC=4096 };
 static int64_t elf_pipe_write(struct elf_socket *s,const uint8_t *data,size_t n,bool atomic){
@@ -4947,7 +4960,7 @@ static int64_t elf_local_vector(struct vm *vm,const uint64_t *r) {
                 unsigned before=socket->length;
                 memcpy(buf,socket->data,n);socket->length-=(unsigned)n;
                 memmove(socket->data,socket->data+n,socket->length);
-                elf_socket_consumed(socket,before);
+                elf_socket_consumed(vm,socket,before);
             }
         } else if(stream) {
             if(!writing)return (int64_t)total;
@@ -8871,7 +8884,9 @@ static struct vm *elf_ui_socket_owner(struct elf_socket *sock){
 }
 static void elf_ui_input_progress(struct elf_socket *sock){
     struct vm *task=elf_ui_socket_owner(sock);if(!task)return;
-    task->ui_io_credit=6;
+    /* Retain enough bounded rounds to reach the reader in a busy
+       multithreaded browser; other peers still get their regular turns. */
+    task->ui_io_credit=32;
     if(!sock->ui_pending_bytes){sock->ui_pending_bytes=sock->length;sock->ui_input_ms=wayland_time();}
 }
 static bool elf_ui_launch_priority(struct vm *task){
@@ -9031,6 +9046,7 @@ static void elf_child_identity(struct vm *child,const struct vm *parent,unsigned
     child->elf_children_retired=child->elf_children_peak_kib=0;
     child->pid=pid;child->elf_execed_since_fork=false;child->elf_pending_fatal=0;render_slots[pid-2].generation=++elf_process_generation;
     child->net_io_credit=child->net_thread_credit=child->net_preferred_tid=child->ui_io_credit=0;
+    child->ui_thread_credit=child->ui_preferred_tid=0;
     child->ui_launch=parent->ui_launch.phase?ui_launch_fork(&parent->ui_launch,wayland_time(),parent->process_retired):(struct ui_launch_credit){0};
     child->elf_start_ticks=elf_proc_start_ticks();child->parent_pid=parent->pid;child->parent_visible_pid=guest_pid(parent);
     if(newpid){
@@ -13325,7 +13341,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                                 unsigned consumed=header?header+pending:count,before=socket->length;
                                 socket->length-=consumed;
                                 memmove(socket->data,socket->data+consumed,socket->length);
-                                elf_socket_consumed(socket,before);
+                                elf_socket_consumed(vm,socket,before);
                                 r[AX]=count;
                             }
                         }
