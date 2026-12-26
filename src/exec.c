@@ -2566,7 +2566,7 @@ static int elf_deadline(struct vm *vm,uint64_t ptr,bool absolute,bool realtime,u
     return when<=now?-110:0;
 }
 #endif
-static bool elf_thread_schedule(struct vm *vm) {
+static bool elf_thread_schedule_mode(struct vm *vm,bool allow_credit) {
     unsigned current=vm->linux_current_thread;
     if (vm->linux_thread_count<2||current>=vm->linux_thread_count) return false;
     struct linux_thread_state *running=&vm->elf_space->threads[current];
@@ -2578,14 +2578,14 @@ static bool elf_thread_schedule(struct vm *vm) {
     running->altstack_flags=vm->linux_altstack_flags;
     /* A thread that just received real network bytes may process its
        protocol record before rotating. Blocking and exit still yield. */
-    if(running->active&&!running->waiting&&vm->net_thread_credit&&
+    if(allow_credit&&running->active&&!running->waiting&&vm->net_thread_credit&&
        vm->net_preferred_tid==vm->cpu.tid){
         --vm->net_thread_credit;
         return true;
     }
     /* A foreground Wayland reader gets a short post-read slice to
        dispatch its input and commit a response before thread rotation. */
-    if(running->active&&!running->waiting&&vm->ui_thread_credit&&
+    if(allow_credit&&running->active&&!running->waiting&&vm->ui_thread_credit&&
        vm->ui_preferred_tid==vm->cpu.tid){
         --vm->ui_thread_credit;
         return true;
@@ -2620,6 +2620,12 @@ static bool elf_thread_schedule(struct vm *vm) {
        The process scheduler can still service other guests and input. */
     return false;
 }
+static bool elf_thread_schedule(struct vm *vm){return elf_thread_schedule_mode(vm,true);}
+/* These retries represent a blocking syscall, although the cooperative
+   interpreter has not parked the thread in its futex/deadline table.
+   Do not spend an I/O response boost rescanning an unready descriptor
+   when another runnable thread could produce the awaited event. */
+static bool elf_thread_schedule_wait(struct vm *vm){return elf_thread_schedule_mode(vm,false);}
 static uint64_t elf_clone_thread(struct vm *vm,uint64_t flags,uint64_t stack,
                                  uint64_t parent_address,uint64_t child_address,uint64_t tls) {
     if (!(flags&UINT64_C(0x100))||!(flags&UINT64_C(0x800)))
@@ -12525,7 +12531,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             if(options&1){if(info)memset(info,0,128);r[AX]=0;}
                             else {
                                 vm->cpu.ip-=2;
-                                if(vm->linux_thread_count>1)(void)elf_thread_schedule(vm);
+                                if(vm->linux_thread_count>1)(void)elf_thread_schedule_wait(vm);
                                 if(vm->elf_child_process&&vm->pid>=2&&vm->pid<2+RENDER_SLOTS&&
                                    vm==&render_slots[vm->pid-2].task){renderer_yield=true;return true;}
                                 if(!vm->elf_child_process){
@@ -12585,7 +12591,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             if (r[DX]&1) r[AX]=0;
                             else {
                                 vm->cpu.ip-=2; /* retry only after peers have a chance to run */
-                                if(vm->linux_thread_count>1)(void)elf_thread_schedule(vm);
+                                if(vm->linux_thread_count>1)(void)elf_thread_schedule_wait(vm);
                                 if(vm->elf_child_process&&vm->pid>=2&&vm->pid<2+RENDER_SLOTS&&
                                    vm==&render_slots[vm->pid-2].task){renderer_yield=true;return true;}
                                 if(!vm->elf_child_process){
@@ -14070,7 +14076,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                            (vm->pid>=2&&vm->pid<2+RENDER_SLOTS&&vm==&render_slots[vm->pid-2].task))){
                             /* F_SETLKW genuinely waits for the other process. */
                             vm->cpu.ip=vm->instruction_start;
-                            if(vm->linux_thread_count>1)(void)elf_thread_schedule(vm);
+                            if(vm->linux_thread_count>1)(void)elf_thread_schedule_wait(vm);
                             if(vm->elf_child_process){renderer_yield=true;return true;}
                             if(!elf_schedule_peers(vm))return true;
                             continue;
@@ -14734,7 +14740,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                         vm->cpu.ip-=2;
                         if(++poll_retries>=4){
                             poll_retries=0;
-                            if(vm->linux_thread_count>1)(void)elf_thread_schedule(vm);
+                            if(vm->linux_thread_count>1)(void)elf_thread_schedule_wait(vm);
                             if(vm->elf_child_process&&vm->pid>=2&&vm->pid<2+RENDER_SLOTS&&
                                vm==&render_slots[vm->pid-2].task){renderer_yield=true;return true;}
                             if(!vm->elf_child_process&&!elf_schedule_peers(vm))return true;
@@ -14854,7 +14860,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             vm->cpu.ip-=2;
                             if(++poll_retries>=4){
                                 poll_retries=0;
-                                if(vm->linux_thread_count>1)(void)elf_thread_schedule(vm);
+                                if(vm->linux_thread_count>1)(void)elf_thread_schedule_wait(vm);
                                 if(vm->elf_child_process&&vm->pid>=2&&vm->pid<2+RENDER_SLOTS&&
                                    vm==&render_slots[vm->pid-2].task){renderer_yield=true;return true;}
                                 if(!vm->elf_child_process&&!elf_schedule_peers(vm))return true;
@@ -15119,7 +15125,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                 if(!io_retry)vm->cpu.inet_wait_active=false;
                 if(io_retry){
                     r[AX]=fd_trace_nr;vm->cpu.ip=vm->instruction_start;
-                    if(vm->linux_thread_count>1)(void)elf_thread_schedule(vm);
+                    if(vm->linux_thread_count>1)(void)elf_thread_schedule_wait(vm);
                     if(vm->elf_child_process){renderer_yield=true;return true;}
                     if(!elf_schedule_peers(vm))return true;
                     continue;
