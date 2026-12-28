@@ -767,12 +767,7 @@ bool ui_guest_wayland_frame(const uint8_t *pixels,unsigned w,unsigned h,unsigned
     if(crop){
         if(ui_scale_bgra_rect_cache(pixels,w,h,stride,opaque,crop->x,crop->y,crop->width,crop->height,
                                     f->pixels,800,600,guest_scale_x))changed=true;
-    }else for (unsigned y=0;y<600;y++)
-        for (unsigned x=0;x<800;x++) {
-            const uint8_t *bgra=pixels+(y*h/600)*stride+(x*w/800)*4;
-            uint32_t value=((uint32_t)(opaque?255:bgra[3])<<24)|((uint32_t)bgra[2]<<16)|((uint32_t)bgra[1]<<8)|bgra[0];
-            if(new_frame||f->pixels[y*800+x]!=value){f->pixels[y*800+x]=value;changed=true;}
-        }
+    }else if(ui_scale_bgra_nearest_cache(pixels,w,h,stride,opaque,f->pixels,800,600,guest_scale_x,new_frame))changed=true;
     if(uiw_active(&guest_windows)==slot||old_active!=uiw_active(&guest_windows)){
         guest_select_window();if(changed)dirty=true;
         if(dirty)ui_draw();

@@ -34,6 +34,42 @@ static inline uint32_t ui_bgra_pixel(const uint8_t *p,bool opaque){
     return ((uint32_t)(opaque?255:p[3])<<24)|((uint32_t)p[2]<<16)|((uint32_t)p[1]<<8)|p[0];
 }
 
+/* Preserve the ordinary toplevel's original nearest-neighbor sampling.
+   Hoist the horizontal source indices out of the row loop, and load the
+   four-byte pixel as a packed word on little-endian targets.  Unlike the
+   fractional viewport path this must not introduce filtering or alter alpha.
+   A newly allocated frame is written unconditionally, as before. */
+static inline uint32_t ui_nearest_bgra_pixel(const uint8_t *p,bool opaque){
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__==__ORDER_LITTLE_ENDIAN__
+    uint32_t value;__builtin_memcpy(&value,p,sizeof value);
+    return opaque?value|UINT32_C(0xff000000):value;
+#else
+    return ui_bgra_pixel(p,opaque);
+#endif
+}
+static inline bool ui_scale_bgra_nearest_cache(const uint8_t *src,unsigned sw,unsigned sh,unsigned stride,bool opaque,
+        uint32_t *dst,unsigned dw,unsigned dh,struct ui_scale_axis *xmap,bool force){
+    if(!src||!dst||!xmap||!sw||!sh||!dw||!dh||sw>4096||sh>4096||dw>4096||dh>4096||stride<sw*4u)return false;
+    bool changed=false;
+    if(sw!=dw)for(unsigned x=0;x<dw;x++)xmap[x].lo=x*sw/dw;
+    for(unsigned y=0;y<dh;y++){
+        const uint8_t *row=src+(size_t)(y*sh/dh)*stride;
+        uint32_t *out=dst+(size_t)y*dw;
+        if(sw==dw){
+            for(unsigned x=0;x<dw;x++){
+                uint32_t v=ui_nearest_bgra_pixel(row+x*4u,opaque);
+                if(force||out[x]!=v){out[x]=v;changed=true;}
+            }
+        }else{
+            for(unsigned x=0;x<dw;x++){
+                uint32_t v=ui_nearest_bgra_pixel(row+xmap[x].lo*4u,opaque);
+                if(force||out[x]!=v){out[x]=v;changed=true;}
+            }
+        }
+    }
+    return changed;
+}
+
 /* Filter once into compositor's physical-size layer storage, not on every
    pointer movement or screen composition. xmap is supplied by caller. */
 static inline bool ui_scale_bgra_cache(const uint8_t *src,unsigned sw,unsigned sh,unsigned stride,bool opaque,

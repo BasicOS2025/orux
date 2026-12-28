@@ -46,6 +46,28 @@ int main(void){
     uint32_t red_only[3]={0};
     assert(ui_scale_bgra_rect_cache(alpha,2,1,8,false,256,0,256,256,red_only,3,1,map));
     assert(red_only[0]==0xffff0000u&&red_only[1]==0xffff0000u&&red_only[2]==0xffff0000u);
+    /* Ordinary toplevels retain old nearest-neighbor samples, including
+       odd source strides, unaligned BGRA, alpha, force and no-op frames. */
+    uint8_t test_storage[1+5*29];uint8_t *test=test_storage+1;
+    uint32_t nearest[7*6],reference[7*6];struct ui_scale_axis nearest_map[7];
+    for(unsigned i=0;i<sizeof test_storage;i++)test_storage[i]=(uint8_t)(i*31u+7u);
+    const unsigned dims[][4]={{7,5,7,6},{6,5,7,6},{5,3,2,2},{1,1,7,6},{7,5,7,5}};
+    for(unsigned n=0;n<sizeof dims/sizeof dims[0];n++)for(unsigned op=0;op<2;op++){
+        unsigned sw=dims[n][0],sh=dims[n][1],dw=dims[n][2],dh=dims[n][3];
+        for(unsigned y=0;y<dh;y++)for(unsigned x=0;x<dw;x++)
+            reference[y*dw+x]=ui_bgra_pixel(test+(y*sh/dh)*29+(x*sw/dw)*4,op!=0);
+        memset(nearest,0x5a,sizeof nearest);
+        assert(ui_scale_bgra_nearest_cache(test,sw,sh,29,op!=0,nearest,dw,dh,nearest_map,true));
+        assert(!memcmp(nearest,reference,dw*dh*4));
+        assert(!ui_scale_bgra_nearest_cache(test,sw,sh,29,op!=0,nearest,dw,dh,nearest_map,false));
+        assert(ui_scale_bgra_nearest_cache(test,sw,sh,29,op!=0,nearest,dw,dh,nearest_map,true));
+        test[0]^=1;
+        assert(ui_scale_bgra_nearest_cache(test,sw,sh,29,op!=0,nearest,dw,dh,nearest_map,false));
+        assert(nearest[0]==ui_bgra_pixel(test,op!=0));
+        test[0]^=1;
+    }
+    assert(!ui_scale_bgra_nearest_cache(test,7,5,27,false,nearest,7,5,nearest_map,false));
+    puts("UI_NEAREST_EXACT_CACHE_OK");
     puts("UI_VIEWPORT_FRACTIONAL_CROP_OK");
     puts("UI_BILINEAR_PREMULTIPLIED_OK");
 }
