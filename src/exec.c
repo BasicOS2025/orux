@@ -4044,6 +4044,62 @@ static bool guest_string_one(struct vm *vm,unsigned op,unsigned width,bool fs_ov
     if(mov||cmp||store||scan){uint64_t next=vm->cpu.direction?di-width:di+width;r[DI]=addr32?(uint32_t)next:next;}
     return true;
 }
+/* REP MOVS/STOS execute in DF order, even when virtual pages have
+   independent backing. Keep an aligned page-local bulk path and use a
+   checked element copy only when an element itself crosses a boundary.
+   Update index/count after each successfully completed chunk. */
+/* Native bulk copy/fill is safe only for nonoverlapping actual backing,
+   or for byte fills. Preserve x86 DF order for every overlapping span. */
+static void guest_repeat_span(uint8_t *dst,const uint8_t *src,size_t bytes,
+                              unsigned width,bool backward,uint64_t value,bool copy){
+    if(copy){
+        uintptr_t d=(uintptr_t)dst,a=(uintptr_t)src;
+        if(d==a)return;
+        if((d>a?d-a:a-d)>=bytes){memcpy(dst,src,bytes);return;}
+    }else if(width==1){memset(dst,(uint8_t)value,bytes);return;}
+    size_t back=backward?bytes-width:0;
+    for(size_t i=0;i<bytes;i+=width){
+        size_t j=backward?back-i:i;
+        put_pointer(dst+j,copy?read_pointer(src+j,width):value,width);
+    }
+}
+static bool guest_repeat_fragmented(struct vm *vm,bool copy,unsigned width,bool fs_override){
+    if(!vm->elf_dynamic)return false;
+    uint64_t *r=vm->cpu.r;
+    while(r[CX]){
+        uint64_t dst=r[DI],src=r[SI];
+        if(copy&&fs_override){
+            if(src>UINT64_MAX-vm->linux_fs_base)return false;
+            src+=vm->linux_fs_base;
+        }
+        unsigned dw=(unsigned)(dst&4095u),sw=(unsigned)(src&4095u);
+        size_t n=(size_t)r[CX]*width;
+        size_t dcap=vm->cpu.direction?(dw+width<=4096u?dw+width:0):4096u-dw;
+        size_t scap=vm->cpu.direction?(sw+width<=4096u?sw+width:0):4096u-sw;
+        if(n>dcap)n=dcap;
+        if(copy&&n>scap)n=scap;
+        n-=n%width;
+        if(n){
+            size_t back=vm->cpu.direction?n-width:0;
+            uint8_t *d=memory(vm,dst-back,n);
+            const uint8_t *a=copy?read_memory(vm,src-back,n):NULL;
+            if(d&&(!copy||a)){
+                guest_repeat_span(d,a,n,width,vm->cpu.direction,r[AX],copy);
+            }else n=0;
+        }
+        if(!n){
+            uint8_t element[8];
+            if(copy){if(!elf_user_copy_from(vm,src,element,width))return false;}
+            else put_pointer(element,r[AX],width);
+            if(!elf_user_copy_to(vm,dst,element,width))return false;
+            n=width;
+        }
+        if(copy)r[SI]=vm->cpu.direction?r[SI]-n:r[SI]+n;
+        r[DI]=vm->cpu.direction?r[DI]-n:r[DI]+n;
+        r[CX]-=n/width;
+    }
+    return true;
+}
 static void write_locale(uint8_t *target,const char *name) {
     do { *target++=(uint8_t)*name; *target++=0; } while (*name++);
 }
@@ -10887,20 +10943,16 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
             size_t back=vm->cpu.direction?bytes-width:0;
             if(r[DI]<back||(copy&&r[SI]<back))break;
             uint8_t *destination=memory(vm,r[DI]-back,bytes);
-            if (!destination) break;
-            if (copy) {
-                uint64_t source_address=r[SI]-back;
-                if(fs_override&&source_address>UINT64_MAX-vm->linux_fs_base)break;
-                if(fs_override)source_address+=vm->linux_fs_base;
-                const uint8_t *source=read_memory(vm,source_address,bytes);
-                if (!source) break;
-                /* Copy in architectural DF order, preserving overlap semantics. */
-                for(size_t i=0;i<bytes;i+=width){size_t j=vm->cpu.direction?back-i:i;
-                    put_pointer(destination+j,read_pointer(source+j,width),width);}
-                r[SI]=vm->cpu.direction?r[SI]-bytes:r[SI]+bytes;
-            } else {
-                for(size_t i=0;i<bytes;i+=width){size_t j=vm->cpu.direction?back-i:i;put_pointer(destination+j,r[AX],width);}
+            uint64_t source_address=r[SI]-back;
+            if(copy&&fs_override&&source_address>UINT64_MAX-vm->linux_fs_base)break;
+            if(copy&&fs_override)source_address+=vm->linux_fs_base;
+            const uint8_t *source=copy?read_memory(vm,source_address,bytes):NULL;
+            if(!destination||(copy&&!source)){
+                if(!guest_repeat_fragmented(vm,copy,width,fs_override))break;
+                continue;
             }
+            guest_repeat_span(destination,source,bytes,width,vm->cpu.direction,r[AX],copy);
+            if(copy)r[SI]=vm->cpu.direction?r[SI]-bytes:r[SI]+bytes;
             r[DI]=vm->cpu.direction?r[DI]-bytes:r[DI]+bytes;
             r[CX]=0;
             continue;
