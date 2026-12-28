@@ -4920,19 +4920,44 @@ static void elf_net_progress(struct vm *vm,unsigned received) {
         }
     }
 }
+/* Network payloads are virtual user spans, not a requirement that
+   adjacent virtual pages share contiguous host backing. Bound scratch to
+   the existing TCP/UDP limits and validate receive permissions before
+   consuming any queued bytes. */
+static int inet_send_user(struct vm *vm,struct inet_endpoint *e,uint64_t address,
+                          size_t size,const uint8_t *destination){
+    uint8_t scratch[1472];
+    const uint8_t *data=size?read_memory(vm,address,size):NULL;
+    if(size&&!data){
+        if(size>sizeof scratch)return -90;
+        if(!elf_user_copy_from(vm,address,scratch,size))return -14;
+        data=scratch;
+    }
+    return destination?inet_sendto(e,destination,data,size):inet_send(e,data,size);
+}
+static __attribute__((noinline)) int inet_recv_user(struct vm *vm,struct inet_endpoint *e,
+                                    uint64_t address,size_t size,bool peek){
+    uint8_t *direct=memory(vm,address,size);
+    if(direct)return inet_recv(e,direct,size,peek);
+    if(size>sizeof(e->buf)||!elf_user_span_valid(vm,address,size,true))return -14;
+    uint8_t scratch[sizeof(e->buf)];
+    int received=inet_recv(e,scratch,size,peek);
+    if(received>0&&!elf_user_copy_to(vm,address,scratch,(size_t)received))return -14;
+    return received;
+}
 static int inet_call(struct vm *vm,struct inet_endpoint *e,uint64_t *r) {
     unsigned op=r[AX];
     if(op==49){
         if(r[DX]<16)return -22;
-        const uint8_t *a=read_memory(vm,r[SI],16);
-        return a?inet_bind(e,a):-14;
+        uint8_t a[16];
+        return elf_user_copy_from(vm,r[SI],a,sizeof a)?inet_bind(e,a):-14;
     }
     if (op==42) {
         if (r[DX]<16) return -22;
-        const uint8_t *a=read_memory(vm,r[SI],16);
+        uint8_t a[16];bool valid=elf_user_copy_from(vm,r[SI],a,sizeof a);
         unsigned socket=elf_fd_socket(vm,(unsigned)r[DI]);
         bool nonblock=socket&&(elf_sockets[socket-1].flags&0x800u);
-        int result=a?inet_connect_mode(e,a,nonblock):-14;
+        int result=valid?inet_connect_mode(e,a,nonblock):-14;
         if(!result&&!e->udp)elf_net_progress(vm,0);
         print("inet connect result ");number((uint32_t)(result<0?-result:result));print("\n");
         return result;
@@ -5015,31 +5040,29 @@ static int inet_call(struct vm *vm,struct inet_endpoint *e,uint64_t *r) {
     }
     bool send=op==1||op==44||op==46;
     uint64_t addr=r[SI],size=r[DX],flags=op>=44?r[10]:0;
-    uint8_t *msg=NULL;
+    uint8_t msgbuf[56],*msg=NULL;
     if (op==46||op==47) {
-        msg=memory_access(vm,r[SI],56,!send,NULL);
-        if (!msg) return -14;
-        flags=r[DX];
+        if(!elf_user_copy_from(vm,r[SI],msgbuf,sizeof msgbuf)||
+           (!send&&!elf_user_span_valid(vm,r[SI],sizeof msgbuf,true)))return -14;
+        msg=msgbuf;flags=r[DX];
         uint64_t count=disk_le64(msg+24);
         if (!count) return 0;
         if (count>1024||(e->udp&&count>1)) return -90;
-        const uint8_t *v=read_memory(vm,disk_le64(msg+16),16);
-        if (!v) return -14;
+        uint8_t v[16];
+        if(!elf_user_copy_from(vm,disk_le64(msg+16),v,sizeof v))return -14;
         addr=disk_le64(v); size=disk_le64(v+8);
     }
     if (send) {
         uint64_t to=msg?disk_le64(msg):op==44?r[8]:0;
-        const uint8_t *destination=NULL;
+        uint8_t name[16];const uint8_t *destination=NULL;
         if (to) {
             if (!e->udp||(msg?le32(msg+8):r[9])<16) return -22;
-            destination=read_memory(vm,to,16);
-            if (!destination) return -14;
+            if(!elf_user_copy_from(vm,to,name,sizeof name))return -14;
+            destination=name;
         }
         if (size>1472&&e->udp) return -90;
         if (size>TCP_TX_SEGMENT&&!e->udp) size=TCP_TX_SEGMENT; /* UDP datagrams are atomic */
-        const uint8_t *p=size?read_memory(vm,addr,size):NULL;
-        if(size&&!p)return -14;
-        int sent=destination?inet_sendto(e,destination,p,size):inet_send(e,p,size);
+        int sent=inet_send_user(vm,e,addr,(size_t)size,destination);
         if(sent>0&&!e->udp)elf_net_progress(vm,0);
         return sent;
     }
@@ -5048,20 +5071,27 @@ static int inet_call(struct vm *vm,struct inet_endpoint *e,uint64_t *r) {
        ordinary payload as an extended error. */
     if(flags&0x2000u)return -11; /* MSG_ERRQUEUE */
     if (size>sizeof(e->buf)) size=sizeof(e->buf);
-    uint8_t *p=memory(vm,addr,size);
-    if (!p) return -14;
     uint64_t from=msg?disk_le64(msg):op==45?r[8]:0;
-    uint8_t *len=NULL,*out=NULL;unsigned address_size=0;
-    if (from) {
-        len=msg?msg+8:memory(vm,r[9],4);
-        if (!len) return -14;
+    uint64_t length_address=msg?r[SI]+8:r[9];
+    uint8_t len[4];unsigned address_size=0;
+    if(from){
+        if(msg)memcpy(len,msg+8,sizeof len);
+        else if(!elf_user_copy_from(vm,length_address,len,sizeof len)||
+                !elf_user_span_valid(vm,length_address,sizeof len,true))return -14;
         address_size=le32(len)>16?16:le32(len);
-        if(address_size){out=memory(vm,from,address_size);if(!out)return -14;}
+        if(address_size&&!elf_user_span_valid(vm,from,address_size,true))return -14;
     }
-    int received=inet_recv(e,p,size,flags&2);
+    int received=inet_recv_user(vm,e,addr,(size_t)size,(flags&2)!=0);
+    if(received>=0&&from){
+        uint8_t name[16];inet_received_name(e,name);put_u32(len,16);
+        if((address_size&&!elf_user_copy_to(vm,from,name,address_size))||
+           !elf_user_copy_to(vm,length_address,len,sizeof len))return -14;
+    }
+    if(msg&&received>=0){
+        uint8_t cleared[12]={0};
+        if(!elf_user_copy_to(vm,r[SI]+40,cleared,sizeof cleared))return -14;
+    }
     if(received>0&&!e->udp&&!(flags&2))elf_net_progress(vm,(unsigned)received);
-    if(received>=0&&from){uint8_t name[16];inet_received_name(e,name);if(address_size)memcpy(out,name,address_size);put_u32(len,16);}
-    if (msg&&received>=0) { put_pointer(msg+40,0,8); put_u32(msg+48,0); }
     return received;
 }
 /* readv/writev on a TCP stream return the bytes transferred so far. */
@@ -5071,20 +5101,14 @@ static int inet_vector(struct vm *vm,struct inet_endpoint *e,const uint64_t *r) 
     int total=0;
     for (uint64_t i=0;i<r[DX];i++) {
         if (r[SI]>UINT64_MAX-16*i) return total?total:-14;
-        const uint8_t *v=read_memory(vm,r[SI]+16*i,16);
-        if (!v) return total?total:-14;
+        uint8_t v[16];
+        if(!elf_user_copy_from(vm,r[SI]+16*i,v,sizeof v))return total?total:-14;
         uint64_t address=disk_le64(v), length=disk_le64(v+8);
         if (!length) continue;
         size_t cap=r[AX]==20?TCP_TX_SEGMENT:sizeof(e->buf);
         size_t chunk=length>cap?cap:(size_t)length;
-        int moved;
-        if (r[AX]==20) {
-            const uint8_t *data=read_memory(vm,address,chunk);
-            moved=data?inet_send(e,data,chunk):-14;
-        } else {
-            uint8_t *data=memory(vm,address,chunk);
-            moved=data?inet_recv(e,data,chunk,false):-14;
-        }
+        int moved=r[AX]==20?inet_send_user(vm,e,address,chunk,NULL):
+                            inet_recv_user(vm,e,address,chunk,false);
         if (moved<=0) return total?total:moved;
         elf_net_progress(vm,r[AX]!=20?(unsigned)moved:0);
         total+=moved;
