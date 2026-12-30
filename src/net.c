@@ -1137,7 +1137,10 @@ unsigned inet_socket_error(struct inet_endpoint *e){
 unsigned inet_ready(struct inet_endpoint *e) {
     inet_poll(e);
     if(e->connecting)return 0;
-    if(e->connect_failed)return 4|8;
+    /* A completed, failed stream connection is hung up and readable/
+       writable so poll users can finish the operation. SO_ERROR consumes
+       the pending error, but not the hangup state. */
+    if(e->connect_failed)return 1|4|16|(e->connect_error?8:0);
     unsigned write=e->reset?8:(e->udp||!e->c.dest||tcp_tx_room(&e->tx)?4:0);
     return (e->used||e->datagram_ready||e->eof?1:0)|write;
 }

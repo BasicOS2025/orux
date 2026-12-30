@@ -15324,7 +15324,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                                 if(!sid)continue;
                                 struct elf_socket *sock=&elf_sockets[sid-1];
                                 if(!sock->network||!sock->endpoint||sock->endpoint->udp)continue;
-                                unsigned current=inet_ready(sock->endpoint)&(w->events|8);
+                                unsigned current=inet_ready(sock->endpoint)&(w->events|8|16);
                                 sock->read_epoch=sock->endpoint->read_epoch;
                                 sock->write_epoch=sock->endpoint->tx.write_epoch;
                                 unsigned pending=elf_watch_pending(w,current,sock->read_epoch,sock->write_epoch,true);
@@ -15356,7 +15356,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                                            update their current edge state. */
                                         if(tcp_pending[i]&&i!=tcp_pick)continue;
                                         result=tcp_current[i];
-                                    }else result=inet_ready(s->endpoint)&(events|8);
+                                    }else result=inet_ready(s->endpoint)&(events|8|16);
                                     /* A fresh TCP/UDP packet must be a new
                                        edge even if recv drained the old
                                        buffer between two epoll scans. */
