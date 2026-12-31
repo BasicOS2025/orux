@@ -906,6 +906,16 @@ static int inet_autobind(struct inet_endpoint *e){
 }
 static bool inet_tx_clock(uint64_t *ms);
 static void inet_poll(struct inet_endpoint *e);
+/* EOF and terminal error are separate: report the pending socket error once,
+   while retaining the closed state for subsequent poll and read operations. */
+static void inet_terminal_failure(struct inet_endpoint *e,unsigned error){
+    e->reset=e->eof=true;e->terminal_error=error;
+    ++e->read_epoch;++e->tx.write_epoch;
+}
+static unsigned inet_take_terminal_error(struct inet_endpoint *e){
+    unsigned error=e->terminal_error;e->terminal_error=0;
+    e->keep.error_pending=false;return error;
+}
 static unsigned inet_keep_count_active;
 bool inet_keep_active(void){return inet_keep_count_active!=0;}
 static void inet_keep_activity(struct inet_endpoint *e){
@@ -946,7 +956,7 @@ static void inet_keep_tick(struct inet_endpoint *e){
     uint64_t now;if(!inet_tx_clock(&now))return;
     enum tcp_keep_action action=tcp_keep_tick(&e->keep,now);
     if(action==TCP_KEEP_TIMEOUT){
-        e->reset=e->eof=true;++e->read_epoch;++e->tx.write_epoch;
+        inet_terminal_failure(e,110);
         print("BASICOS_TCP_KEEPALIVE_TIMEOUT\n");return;
     }
     if(action==TCP_KEEP_PROBE){
@@ -1006,7 +1016,7 @@ int inet_connect_mode(struct inet_endpoint *e,const uint8_t *addr,bool nonblock)
 }
 int inet_connect(struct inet_endpoint *e,const uint8_t *addr){return inet_connect_mode(e,addr,false);}
 bool inet_peer_connected(const struct inet_endpoint *e){
-    return e->c.dest&&!e->connecting&&!e->connect_failed;
+    return e->c.dest&&!e->connecting&&!e->connect_failed&&!e->reset;
 }
 void inet_name(struct inet_endpoint *e,uint8_t *out,bool remote) {
     memset(out,0,16);
@@ -1041,7 +1051,7 @@ static void inet_tx_retry(struct inet_endpoint *e){
     uint64_t now;
     if(!e->tx.due_ms||!inet_tx_clock(&now)||now<e->tx.due_ms)return;
     if(e->tx.retries>=TCP_TX_RETRY_MAX){
-        e->reset=e->eof=true;++e->read_epoch;
+        inet_terminal_failure(e,110);
         print("TCP transmit timeout\n");return;
     }
     struct tcp retrans=e->c;retrans.seq=e->tx.base;
@@ -1097,7 +1107,7 @@ static void inet_poll(struct inet_endpoint *e) {
     unsigned h;
     const uint8_t *t=tcp_receive_mode(c,&total,&h,false);
     if (!t) {inet_tx_retry(e);inet_keep_tick(e);return;}
-    if (t[13]&4) { e->reset=e->eof=true; ++e->read_epoch; return; }
+    if (t[13]&4) { inet_terminal_failure(e,104);return; }
     bool valid_peer_ack=(t[13]&16)&&be32(t+4)==c->ack&&
         be32(t+8)-e->tx.base<=e->tx.used;
     if(valid_peer_ack&&e->keep.enabled){
@@ -1131,8 +1141,7 @@ static void inet_poll(struct inet_endpoint *e) {
 unsigned inet_socket_error(struct inet_endpoint *e){
     inet_poll(e);
     if(e->connect_failed){unsigned error=e->connect_error;e->connect_error=0;return error;}
-    if(e->keep.timed_out){unsigned error=e->keep.error_pending?110:0;e->keep.error_pending=false;return error;}
-    return e->reset?104:0;
+    return inet_take_terminal_error(e);
 }
 unsigned inet_ready(struct inet_endpoint *e) {
     inet_poll(e);
@@ -1141,7 +1150,8 @@ unsigned inet_ready(struct inet_endpoint *e) {
        writable so poll users can finish the operation. SO_ERROR consumes
        the pending error, but not the hangup state. */
     if(e->connect_failed)return 1|4|16|(e->connect_error?8:0);
-    unsigned write=e->reset?8:(e->udp||!e->c.dest||tcp_tx_room(&e->tx)?4:0);
+    if(e->reset)return 1|4|16|(e->terminal_error?8:0);
+    unsigned write=e->udp||!e->c.dest||tcp_tx_room(&e->tx)?4:0;
     return (e->used||e->datagram_ready||e->eof?1:0)|write;
 }
 int inet_send(struct inet_endpoint *e,const uint8_t *data,size_t n) {
@@ -1150,7 +1160,7 @@ int inet_send(struct inet_endpoint *e,const uint8_t *data,size_t n) {
     if(!e->udp)inet_poll(e);
     if(e->connecting)return -11;
     if(e->connect_failed)return -(int)(e->connect_error?e->connect_error:107);
-    if (e->reset) return e->keep.timed_out?-110:-104;
+    if(e->reset){unsigned error=inet_take_terminal_error(e);return error?-(int)error:-32;}
     memcpy(peer,e->route,6);
     if (e->udp) {
         if (n>1472) return -90;
@@ -1194,7 +1204,10 @@ int inet_recv(struct inet_endpoint *e,uint8_t *data,size_t n,bool peek) {
     if (!e->used&&!e->datagram_ready) inet_poll(e);
     if(e->connecting)return -11;
     if(e->connect_failed)return -(int)(e->connect_error?e->connect_error:107);
-    if (!e->used&&!e->datagram_ready) return e->reset?(e->keep.timed_out?-110:-104):e->eof?0:-11;
+    if(!e->used&&!e->datagram_ready){
+        unsigned error=inet_take_terminal_error(e);
+        return error?-(int)error:e->eof?0:-11;
+    }
     if (n>e->used) n=e->used;
     if(n)memcpy(data,e->buf,n);
     if (!peek) {

@@ -261,7 +261,7 @@ struct inet_endpoint {
     uint16_t received_port;
     bool udp,eof,reset,datagram_ready,receive_errors,connecting,connect_failed;
     uint8_t connect_attempts;
-    unsigned connect_error;
+    unsigned connect_error,terminal_error;
     uint64_t connect_due_ms,recv_timeout_us,send_timeout_us;
 };
 int inet_bind(struct inet_endpoint *,const uint8_t *);
