@@ -381,7 +381,7 @@ void shell_run(char *cmd) {
         print(tr("Bu komut için sudo kullanın.\n","Use sudo for this command.\n"));
         return;
     }
-    if (eq(cmd,"help")) print("time [sync|UTC|UTC+03:00]  help  uname  free  ls  pwd  echo  cat\napt update | apt list | apt install <paket>\ndpkg -i <dosya.deb>  run <dosya>  rng  ramzip  drivers [ids|gpu|virtio2d|virtio2d-off|svga2d|svga2d-copy|svga2d-test|svga2d-off]  diskstats [expand|trim]  nativeprobe  nativeelfprobe\nweb <adres>  ping <host>  ip  proxy <http://host:port|off>  sudo <komut>\ndesktop  lock  reboot\n");
+    if (eq(cmd,"help")) print("time [sync|UTC|UTC+03:00]  help  uname  free  ls  pwd  echo  cat\napt update | apt list | apt install <paket>\ndpkg -i <dosya.deb>  run <dosya>  rng  ramzip  drivers [ids|gpu|virtio2d|virtio2d-off|svga2d|svga2d-copy|svga2d-test|svga2d-off|ui-damage]  diskstats [expand|trim]  nativeprobe  nativeelfprobe\nweb <adres>  ping <host>  ip  proxy <http://host:port|off>  sudo <komut>\ndesktop  lock  reboot\n");
     else if (eq(cmd,"time")) clock_command(arg);
     else if (eq(cmd,"uname")) { print("BasicOS "); print(arch_name()); print("\n"); }
     else if (eq(cmd,"diskstats")) {
@@ -410,6 +410,7 @@ void shell_run(char *cmd) {
         else if(eq(arg,"svga2d"))print(svga2d_start(ui_display_framebuffer(),false)?"SVGA2D_BACKEND_ACTIVE\n":"SVGA2D_BACKEND_UNAVAILABLE\n");
         else if(eq(arg,"svga2d-copy"))print(svga2d_start(ui_display_framebuffer(),true)?"SVGA2D_BACKEND_ACTIVE\n":"SVGA2D_BACKEND_UNAVAILABLE\n");
         else if(eq(arg,"svga2d-test"))print(svga2d_start(ui_display_framebuffer(),false)&&svga2d_arm_test()?"SVGA2D_VERIFY_ARMED\n":"SVGA2D_BACKEND_UNAVAILABLE\n");
+        else if(eq(arg,"ui-damage"))ui_damage_report();
         else if(eq(arg,"svga2d-off"))print(svga2d_stop()?"SVGA2D_BACKEND_STOPPED\n":"SVGA2D_BACKEND_RESET_FAILED\n");
         else print_drivers();
     }

@@ -73,7 +73,7 @@ struct framebuffer ui_canvas_framebuffer(void){return (struct framebuffer){canva
 static char terminal[ROWS][COLUMNS+1];
 static unsigned index_row,index_col;
 static int mouse_x=732, mouse_y=499;
-static bool mouse_down, dirty=true, pointer_visible;
+static bool mouse_down, dirty=true, pointer_visible,pointer_pending;
 void ui_request_redraw(void){dirty=true;}
 static char address[192]="basicos:start", page[32768];
 enum { HISTORY_ROWS=10 };
@@ -202,6 +202,21 @@ static const char *type_label(enum file_kind type) {
 enum { BAR_H=30, DOCK_Y=682, DOCK_H=68, DOCK_STEP=74, DOCK_W=490+DOCK_STEP, DOCK_X=(WIDTH-DOCK_W)/2, DOCK_APPS=DOCK_X+20+DOCK_STEP,
        FILE_TOP=221, FILE_STEP=38 };
 struct area { int x,y,w,h; };
+/* A bounded exact dependency list from the last complete composition.
+ * If the list overflows, a hover transition occurs, or any other state
+ * is dirty, use the original whole-frame renderer. No hash or shadow frame. */
+enum { HOVER_DAMAGE_MAX=128, CURSOR_W=10, CURSOR_H=17 };
+struct hover_damage_check { struct area rect; bool was_hovered; };
+static struct hover_damage_check hover_damage[HOVER_DAMAGE_MAX];
+static unsigned hover_damage_count;
+static bool hover_recording,hover_damage_valid,cursor_saved;
+static struct area cursor_rect;
+static uint32_t cursor_under[CURSOR_W*CURSOR_H];
+static uint32_t full_compositions,partial_pointer_frames,last_pointer_bytes;
+static bool damage_measure;
+static uint32_t last_pointer_ms,last_full_ms;
+static void count_saturated(uint32_t *p){if(*p!=UINT32_MAX)++*p;}
+
 static const struct area bar_network={WIDTH-274,2,69,25};
 static void open_network_settings(void);
 enum menu { MENU_NONE, MENU_SYSTEM, MENU_APPS, MENU_VIEW, MENU_WINDOW, MENU_HELP };
@@ -215,7 +230,12 @@ static bool contains(struct area area,int x,int y) {
     return x>=area.x&&y>=area.y&&x<area.x+area.w&&y<area.y+area.h;
 }
 static bool hovered(struct area area) {
-    return pointer_visible&&contains(area,mouse_x,mouse_y);
+    bool result=pointer_visible&&contains(area,mouse_x,mouse_y);
+    if(hover_recording&&hover_damage_valid){
+        if(hover_damage_count==HOVER_DAMAGE_MAX)hover_damage_valid=false;
+        else hover_damage[hover_damage_count++]=(struct hover_damage_check){area,result};
+    }
+    return result;
 }
 static struct area window_area(void) {
     return expanded[current] ? (struct area){22,46,980,622} : (struct area){105,62,814,596};
@@ -2721,13 +2741,98 @@ static void lxqt_boot_splash(void){
     centered((struct area){0,0,WIDTH,HEIGHT},369,tr("Masaüstü hazırlanıyor…","Preparing desktop…"),small,0xa5a7aa);
     lxqt_boot_line();
 }
+
+static bool pointer_damage_safe(void){
+    /* Production scope is the live layered LXQt desktop with explicit
+     * guest commit invalidation. Recovery browser is exercised only when
+     * the operator explicitly enables diagnostics; other native views
+     * may query state opportunistically and retain full redraws. */
+    bool scene=(lxqt_default_mode&&lxqt_boot_ready_reported&&guest_desktop_visible()&&guest_panel_visible())||
+               (damage_measure&&!lxqt_default_mode&&!guest_visible&&current==BROWSER);
+    if(!scene||!hover_damage_valid||fb.width!=WIDTH||fb.height!=HEIGHT||fb.pitch<WIDTH||
+       locked||in_installer()||open_menu||context_open||start_open||compat_asking)return false;
+    for(unsigned i=0;i<hover_damage_count;i++){
+        const struct hover_damage_check *c=&hover_damage[i];
+        if(c->was_hovered!=(pointer_visible&&contains(c->rect,mouse_x,mouse_y)))return false;
+    }
+    return true;
+}
+static void cursor_capture_draw(void){
+    cursor_saved=false;
+    if (pointer_visible) {
+        cursor_rect=(struct area){mouse_x,mouse_y,CURSOR_W,CURSOR_H};
+        if(cursor_rect.x+cursor_rect.w>WIDTH)cursor_rect.w=WIDTH-cursor_rect.x;
+        if(cursor_rect.y+cursor_rect.h>HEIGHT)cursor_rect.h=HEIGHT-cursor_rect.y;
+        for(int y=0;y<cursor_rect.h;y++)for(int x=0;x<cursor_rect.w;x++)
+            cursor_under[y*CURSOR_W+x]=canvas[(cursor_rect.y+y)*WIDTH+cursor_rect.x+x];
+        cursor_saved=true;
+        static const char cursor[CURSOR_H][CURSOR_W+1]={
+            "#","##","#o#","#oo#","#ooo#","#oooo#","#ooooo#","#oooooo#",
+            "#ooooooo#","#oooooooo#","#ooooo####","#ooo#oo#","#oo##oo#","##  #oo#",
+            "#    #oo#","     #oo#","      ##"
+        };
+        for (int row=0;row<(int)(sizeof(cursor)/sizeof(*cursor));++row)
+            for (int x=0;cursor[row][x];++x) {
+                char pixel=cursor[row][x];
+                if (pixel!=' ') box(mouse_x+x,mouse_y+row,1,1,pixel=='#'?0x132832:0xf8fafa,255);
+            }
+    }
+}
+static uint32_t pointer_copy_rect(struct area r){
+    if(!r.w||!r.h)return 0;
+    for(int y=0;y<r.h;y++)
+        native_copy_bytes(fb.base+(r.y+y)*fb.pitch+r.x,canvas+(r.y+y)*WIDTH+r.x,(unsigned)r.w*4);
+    svga2d_flush_rect((unsigned)r.x,(unsigned)r.y,(unsigned)r.w,(unsigned)r.h);
+    virtio_gpu_present((unsigned)r.x,(unsigned)r.y,(unsigned)r.w,(unsigned)r.h);
+    return (uint32_t)r.w*(uint32_t)r.h*4u;
+}
+static bool pointer_present_damage(void){
+    if(!pointer_damage_safe())return false;
+    if(cursor_saved&&cursor_rect.x==mouse_x&&cursor_rect.y==mouse_y&&pointer_visible)return true;
+    struct area old=cursor_saved?cursor_rect:(struct area){0,0,0,0};
+    if(cursor_saved)for(int y=0;y<old.h;y++)for(int x=0;x<old.w;x++)
+        canvas[(old.y+y)*WIDTH+old.x+x]=cursor_under[y*CURSOR_W+x];
+    cursor_capture_draw();
+    /* The two clipped rectangles both copy from the final canvas, so
+     * overlapping cursor bounds are exact too. Unknown FIFO failure
+     * requests the original full redraw on this same ui_draw call. */
+    bool was_svga=svga2d_active();
+    uint32_t bytes=pointer_copy_rect(old);
+    if(cursor_saved)bytes+=pointer_copy_rect(cursor_rect);
+    if(was_svga&&!svga2d_active())return false;
+    count_saturated(&partial_pointer_frames);last_pointer_bytes=bytes;
+    return true;
+}
+static bool damage_time(uint64_t *now){
+#ifdef __x86_64__
+    return damage_measure&&guest_monotonic_ms(now);
+#else
+    (void)now;return false;
+#endif
+}
+static void damage_elapsed(bool timed,uint64_t begin,uint32_t *result){
+    uint64_t end;
+    if(timed&&damage_time(&end)&&end>=begin&&end-begin<=UINT32_MAX)*result=(uint32_t)(end-begin);
+}
+void ui_damage_report(void){
+    print("UI_DAMAGE full_compositions=");number(full_compositions);
+    print(" pointer_frames=");number(partial_pointer_frames);
+    print(" last_pointer_bytes=");number(last_pointer_bytes);
+    print(" last_pointer_ms=");number(last_pointer_ms);print(" last_full_ms=");number(last_full_ms);print(" timing=guest-ms\n");
+    damage_measure=true;
+    /* Explicit diagnostic comparison: force the original composition. */
+    ui_request_redraw();
+}
+
 void ui_draw(void) {
+    uint64_t damage_begin=0;bool timed=false;
     if (!fb.base) return;
     if(lxqt_default_mode&&!lxqt_boot_finished&&!locked&&!in_installer()){
         if(guest_desktop_visible()||guest_panel_visible()||guest_visible){lxqt_boot_finished=true;dirty=true;disk_boot_metrics("first-graphical-frame");}
         else{
             dirty=false;
             if(lxqt_boot_drawn)return;
+            hover_damage_valid=false;cursor_saved=false;pointer_pending=false;
             lxqt_boot_splash();lxqt_boot_drawn=true;goto present;
         }
     }
@@ -2736,8 +2841,15 @@ void ui_draw(void) {
         if (read_clock()) dirty=true;
     }
     if (current==FILES&&!locked&&panel==VIEWER&&media_tick()) dirty=true;
+    if(dirty||pointer_pending)timed=damage_time(&damage_begin);
+    if (!dirty&&pointer_pending){
+        pointer_pending=false;
+        if(pointer_present_damage()){damage_elapsed(timed,damage_begin,&last_pointer_ms);return;}
+        dirty=true;
+    }
     if (!dirty) return;
-    dirty=false;
+    dirty=false;pointer_pending=false;
+    hover_recording=hover_damage_valid=true;hover_damage_count=0;cursor_saved=false;
     wallpaper();
     if (in_installer()) installer_view();
     else if (locked) lock_view();
@@ -2788,20 +2900,11 @@ void ui_draw(void) {
         if (open_menu) dropdown();
         if (context_open) context_draw();
     }
-    if (pointer_visible) {
-        static const char *const cursor[]={
-            "#","##","#o#","#oo#","#ooo#","#oooo#","#ooooo#","#oooooo#",
-            "#ooooooo#","#oooooooo#","#ooooo####","#ooo#oo#","#oo##oo#","##  #oo#",
-            "#    #oo#","     #oo#","      ##"
-        };
-        for (int row=0;row<(int)(sizeof(cursor)/sizeof(*cursor));++row)
-            for (int x=0;cursor[row][x];++x) {
-                char pixel=cursor[row][x];
-                if (pixel!=' ') box(mouse_x+x,mouse_y+row,1,1,pixel=='#'?0x132832:0xf8fafa,255);
-            }
-    }
+    hover_recording=false;
+    cursor_capture_draw();
 present:
-    if (svga2d_present_frame(fb,canvas)) {virtio_gpu_present(0,0,WIDTH,HEIGHT);return;}
+    count_saturated(&full_compositions);
+    if (svga2d_present_frame(fb,canvas)) {virtio_gpu_present(0,0,WIDTH,HEIGHT);damage_elapsed(timed,damage_begin,&last_full_ms);return;}
     if (fb.width==WIDTH&&fb.height==HEIGHT) {
         /* Retain byte-path stores to display apertures; calibration is for RAM. */
         for (unsigned y=0;y<HEIGHT;++y) native_copy_bytes(fb.base+y*fb.pitch,canvas+y*WIDTH,WIDTH*4);
@@ -2811,6 +2914,7 @@ present:
                 fb.base[y*fb.pitch+x]=canvas[(y*HEIGHT/fb.height)*WIDTH+x*WIDTH/fb.width];
     }
     virtio_gpu_present(0,0,WIDTH,HEIGHT);
+    damage_elapsed(timed,damage_begin,&last_full_ms);
 }
 void ui_lxqt_boot_tick(void){
 #ifdef __x86_64__
@@ -3275,6 +3379,8 @@ void ui_mouse(int dx,int dy,unsigned buttons) {
     if (!fb.base||compatibility_capture) return;
     bool guest_input=guest_visible&&wayland_guest_window_active();
     if((console_waiting()||lxqt_default_mode)&&!guest_input&&!guest_layer_used)return;
+    bool pointer_only=!buttons&&!mouse_down&&!right_down&&!open_menu&&!context_open&&!start_open&&!compat_asking&&
+        !guest_window_grab&&!layer_grab_client&&!locked&&!in_installer();
     mouse_x+=dx; mouse_y-=dy;
     if (mouse_x<0) mouse_x=0;
     if (mouse_y<0) mouse_y=0;
@@ -3282,7 +3388,7 @@ void ui_mouse(int dx,int dy,unsigned buttons) {
     if (mouse_y>=HEIGHT) mouse_y=HEIGHT-1;
     pointer_visible=true;
     if(!guest_window_grab&&guest_layer_used&&guest_layer_mouse(buttons)){
-        mouse_down=left;right_down=right;dirty=true;ui_draw();return;
+        mouse_down=left;right_down=right;if(pointer_only)pointer_pending=true;else dirty=true;ui_draw();return;
     }
     if(guest_input){
         struct area body=guest_body_area(),window=guest_frame_area();
@@ -3295,7 +3401,7 @@ void ui_mouse(int dx,int dy,unsigned buttons) {
             wayland_guest_pointer((mouse_x-body.x)*800/body.w,(mouse_y-body.y)*600/body.h,inside,buttons);
             if(!buttons)guest_window_grab=false;
         }
-        mouse_down=left;right_down=right;dirty=true;ui_draw();return;
+        mouse_down=left;right_down=right;if(pointer_only)pointer_pending=true;else dirty=true;ui_draw();return;
     }
     if(console_waiting())return;
     enum menu heading=in_installer()||locked?MENU_NONE:menu_at_pointer();
@@ -3359,7 +3465,7 @@ void ui_mouse(int dx,int dy,unsigned buttons) {
         else if (current==COMPAT&&hovered(compat_button(window))) ui_show(FILES);
         else if (current==FILES) manager_click(window);
     }
-    mouse_down=left; dirty=true;
+    mouse_down=left; if(pointer_only)pointer_pending=true;else dirty=true;
 }
 void ui_init(struct framebuffer display) {
     if (display.width&&display.height&&display.width<=4096&&display.height<=4096&&display.pitch>=display.width)

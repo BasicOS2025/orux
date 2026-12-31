@@ -94,3 +94,30 @@ python3 tests/svga2d-qemu.py BasicOS-svga2d-boot.iso --disk fixture/system.img \
 
 ### VirtualBox legacy reset-ID negotiation
 Actual VirtualBox 7.2.22 with VMSVGA, 256 MiB VRAM and the KVM guest interface reported the exact legacy 15ad:0405 adapter and firmware framebuffer but an initial ID of zero with ENABLE, CONFIG_DONE and BUSY all zero. The optional driver now tries the documented SVGA ID2 negotiation only on this exact quiescent 1024x768x32 legacy aperture profile, after existing PCI and hypervisor validation. ID2 must read back successfully, and the device must remain unowned. On fallback the unsupported reset sentinel is never written back; a successfully negotiated ID2 may remain but the driver does not retain ownership. Other initial IDs and already configured devices continue to fail safely. This is a protocol compatibility change, not a 3D implementation.
+
+### Conservative pointer damage
+
+The original pointer path marked the entire 1024×768 desktop dirty, including
+unpressed mouse moves. The new path records all evaluated hover predicates
+during the last full composition, up to 128 exact rectangles. The production
+path is restricted to a ready layered LXQt desktop; the native recovery
+browser is eligible only after explicit diagnostics are enabled. If any recorded
+predicate changes, recording overflows, button/grab/menu/modal/lock/installer
+state is involved, scale differs, or any other damage is pending, use the
+original full composition. A proven clean move restores the old cursor's
+10×17 underlay, captures the new underlay, and copies only the two clipped
+rectangles from the final canvas. Overlap is harmless; no shadow frame or
+hash-based skipping. The auxiliary state is under 4 KiB. Each pointer-only
+move writes at most 1,360 bytes to primary VRAM instead of logical full-frame
+coverage of 3,145,728 bytes, not including any display-controller or mirror
+overhead. SVGA uses existing UPDATE commands only; failure requests immediate
+full fallback. VirtIO mirror receives the exact same rectangle bounds.
+
+`drivers ui-damage` prints cumulative full/partial counters, last actual
+partial scanout bytes, and coarse guest millisecond timing (measurement is
+enabled by the first query; zero can mean below resolution). This explicit
+query forces a full redraw for pixel-equivalence checking. QEMU test modes
+`damage` and `damage-fallback` exercise five absolute pointer moves,
+clipping/overlap, a hover transition and normal window close/reopen,
+compare each optimized screenshot against forced full rendering and check
+that no pixels outside the proven cursor rectangles changed.

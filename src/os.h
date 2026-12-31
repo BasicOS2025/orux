@@ -210,6 +210,7 @@ bool ui_lxqt_boot_progress(void);
 bool guest_monotonic_ms(uint64_t *);
 void ui_draw(void);
 void ui_request_redraw(void);
+void ui_damage_report(void);
 void ui_show(enum app app);
 void ui_add(char ch);
 void ui_console_info(uint16_t info[11]);
