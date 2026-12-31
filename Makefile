@@ -197,6 +197,8 @@ verify-native: build/res/wayland-keymap-data.h build/res/wine-sort.nls.xz
 	build/check/hid-absolute-test
 	$(CC) -std=c11 -Wall -Wextra -Werror -no-pie tests/vbox-mouse-host.c -o build/check/vbox-mouse-test
 	build/check/vbox-mouse-test
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc tests/input-poll-gate.c -o build/check/input-poll-gate-test
+	build/check/input-poll-gate-test
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/ui-scale.c -o build/check/ui-scale-test
 	build/check/ui-scale-test
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/ui-window.c -o build/check/ui-window-test

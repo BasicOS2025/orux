@@ -3,6 +3,7 @@
 #include "ramzip.h"
 #include "guest_disk.h"
 #include "native_bytes.h"
+#include "input-poll-gate.h"
 #ifdef __x86_64__
 #include <cpuid.h>
 #endif
@@ -620,17 +621,15 @@ static void input_poll(void) {
 }
 bool guest_cancel_requested(void) {
 #ifdef __x86_64__
-    /* Boot has no interactive application yet. Limit expensive emulated
-     * port I/O to once per four milliseconds while preserving input and
-     * serial recovery; restore the normal poll cadence after real LXQt. */
-    static uint64_t next_boot_poll;
-    if(ui_lxqt_boot_loading()){
-        uint64_t now;
-        if(guest_monotonic_ms(&now)){
-            if(next_boot_poll&&now<next_boot_poll)return false;
-            next_boot_poll=now+4;
-        }
-    }else next_boot_poll=0;
+    /* Repeated empty port accesses are especially costly after LXQt:
+     * the browser's idle workers can cause tens of thousands of polls
+     * per second. Keep the boot interval and use one millisecond while
+     * interactive; the original hardware drain and serial recovery
+     * below remain intact. */
+    static struct input_poll_gate input_gate;
+    uint64_t now=0;
+    bool clock_valid=guest_monotonic_ms(&now);
+    if(!input_poll_due(&input_gate,ui_lxqt_boot_loading(),clock_valid,now))return false;
 #endif
     uint8_t status=inb(COM1+5);
     if (status!=0xff&&(status&1)&&inb(COM1)==3) return true;
