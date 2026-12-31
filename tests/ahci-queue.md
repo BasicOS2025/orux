@@ -107,3 +107,48 @@ the same digest b3b751ded7bb6325 and exit zero, 96/90 and 76/76 ms.
 The total controller command count fell from integrated V177's 362
 to 159 in both runs. Both freestanding kernels and verify-native
 passed. A full desktop boot speedup remains to be measured.
+
+## Device-adaptive queue depth (native probe policy)
+
+The previous bound depended on protocol capacity only. A device's
+ATA IDENTIFY word 217 now classifies the medium: 1 is non-rotating,
+0x0401–0xfffe is a nominal RPM, and other values are unknown.
+Non-removable SSDs may use up to eight hardware-supported slots;
+rotating, unknown and removable drives may use at most two.
+A drive/HBA lacking NCQ still uses one serial command. Capability
+and actual timing calibration are independent gates: even an SSD
+uses a single DMA command when measured contiguous batching loses.
+There is no Linux udev implementation or synthetic nr_requests
+sysfs setting: this is the kernel's real device-probe policy.
+IDE (including bus-master DMA) and USB mass storage remain one
+command in flight, and NVMe keeps its existing CAP.MQES-bounded ring
+(64 entries, at most 63 outstanding, or fewer on limited hardware).
+Writes/flushes remain serialized. No extra DMA arena or per-request
+allocation is introduced. A VM-reported rotational rating need not
+reflect the actual host storage type.
+
+The host test checks all 65,536 rotation-rate words against all
+capability depths 0–32, with both removable states; the existing
+exhaustive request-layout and FIS/PRDT tests remain intact.
+On the 2 MiB default build, separate fresh QEMU q35 snapshot
+fixtures ran the same two 32 MiB file read passes (sampled digest
+b3b751ded7bb6325):
+
+| QEMU ATA rotation_rate | Effective cap | Trace peak pending tags | Read-only guest pass 0/1 |
+| --- | ---: | ---: | ---: |
+| 7200 (HDD) | 2 | 2 | 84/91 ms |
+| 0 (unknown) | 2 | 2 | 88/84 ms |
+| 1 (SSD) | 8 | 8 | 99/83 ms |
+
+Each guest exited zero; NCQ trace issued/completed exactly 8/8,
+8/8, and 32/32 commands. Calibration chose SERIAL on all three
+(6/9, 5/5, 8/10 ms serial/NCQ). This demonstrates correct native
+device-specific limits, data integrity and conservative fallback;
+it is not a claim that QEMU emulates HDD/SSD latency accurately
+or that physical throughput or complete boot time improved.
+
+The same exact candidate ISO also passed existing NVMe read/unaligned
+integrity tests at CAP.MQES=2047/15/1 (64/16/2 entries; 63/15/1
+outstanding); both 4 MiB passes per case exited zero. Both native
+kernels linked, the ISO's embedded kernel bytes matched the builds,
+and the full verify-native suite passed.

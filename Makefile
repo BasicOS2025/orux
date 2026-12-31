@@ -237,6 +237,8 @@ verify-native: build/res/wayland-keymap-data.h build/res/wine-sort.nls.xz
 	build/check/apt-plan-test
 	$(CC) -O2 -std=c11 -Wall -Wextra -Werror -ffunction-sections -fdata-sections src/security.c tests/package-sha256.c -Wl,--gc-sections -o build/check/package-sha256-test
 	build/check/package-sha256-test
+	$(CC) -O2 -std=gnu11 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Isrc -Isrc/compat tests/rng-cpu.c -Wl,--gc-sections -o build/check/rng-cpu-test
+	build/check/rng-cpu-test
 	$(CC) -nostdlib -static -no-pie tests/rep-ret.S -o build/check/rep-ret-test
 	build/check/rep-ret-test
 	$(CC) -nostdlib -static -no-pie tests/stdio-fd.S -o build/check/stdio-fd-test

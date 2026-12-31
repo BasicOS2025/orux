@@ -6,7 +6,7 @@
 #include <stddef.h>
 
 enum {
-    AHCI_QUEUE_SLOTS=8, AHCI_PRD_COUNT=8,
+    AHCI_QUEUE_SLOTS=8, AHCI_ROTATIONAL_QUEUE_SLOTS=2, AHCI_PRD_COUNT=8,
     AHCI_SECTOR_BYTES=512, AHCI_NCQ_MIN_SECTORS=1024,
     AHCI_NCQ_MIN_CHUNK=256, AHCI_NCQ_PRD_BYTES=128*1024,
     AHCI_SERIAL_PRD_BYTES=512*1024
@@ -56,6 +56,23 @@ static inline unsigned ahci_queue_depth(uint32_t cap,uint16_t w75,uint16_t w76,b
     unsigned host=((cap>>8)&31u)+1u,device=(w75&31u)+1u;
     unsigned depth=host<device?host:device;
     return depth<AHCI_QUEUE_SLOTS?depth:AHCI_QUEUE_SLOTS;
+}
+/* ATA IDENTIFY word 217 is the nominal media rotation rate:
+ * 1 denotes non-rotating media, 0 or reserved values mean unknown.
+ * Classify conservatively; a VM may report either kind regardless of
+ * the physical host drive. Capability still wins over our policy. */
+enum ahci_media_kind { AHCI_MEDIA_UNKNOWN, AHCI_MEDIA_ROTATING, AHCI_MEDIA_SOLID_STATE };
+static inline enum ahci_media_kind ahci_media_kind(uint16_t rotation) {
+    if (rotation==1u) return AHCI_MEDIA_SOLID_STATE;
+    if (rotation>=0x401u&&rotation<=0xfffeu) return AHCI_MEDIA_ROTATING;
+    return AHCI_MEDIA_UNKNOWN;
+}
+static inline unsigned ahci_media_queue_depth(unsigned supported,
+                                               enum ahci_media_kind media,
+                                               bool removable) {
+    unsigned limit=media==AHCI_MEDIA_SOLID_STATE&&!removable
+        ?AHCI_QUEUE_SLOTS:AHCI_ROTATIONAL_QUEUE_SLOTS;
+    return supported<limit?supported:limit;
 }
 /* Partition an existing contiguous read into disjoint DMA slices. The
  * synchronous block ABI remains unchanged; the HBA executes a batch

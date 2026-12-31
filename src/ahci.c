@@ -301,13 +301,26 @@ bool ahci_probe(unsigned index,struct block_device *disk) {
     if (!ahci_issue(index,0xec,0,id,false,1)||!(le16(id+98)&0x300)) return false;
     if ((le16(id+212)&0xd000)==0x5000&&le32(id+234)!=256) return false;
     extended[index]=(le16(id+166)&0x4400)==0x4400;
-    #ifndef ORUX_AHCI_NO_NCQ
-    ncq_depth[index]=ahci_queue_depth(hba[0],le16(id+150),le16(id+152),extended[index]);
+    unsigned supported=ahci_queue_depth(hba[0],le16(id+150),le16(id+152),extended[index]);
+    enum ahci_media_kind media=ahci_media_kind(le16(id+434)); /* IDENTIFY word 217 */
+    bool removable=(le16(id)&0x80u)!=0;
+    ncq_depth[index]=0;
+#ifdef __x86_64__
+    read_policy[index]=(struct ahci_read_policy){0};
+#endif
+#ifndef ORUX_AHCI_NO_NCQ
+    ncq_depth[index]=ahci_media_queue_depth(supported,media,removable);
 #endif
     if (ncq_depth[index]>1) {
         print("AHCI_NCQ_CAPABLE port="); number(index);
         print(" depth="); number(ncq_depth[index]); print("\n");
     }
+    print("AHCI_MEDIA_QUEUE_POLICY port=");number(index);
+    print(media==AHCI_MEDIA_SOLID_STATE?" media=SSD":
+        media==AHCI_MEDIA_ROTATING?" media=HDD":" media=UNKNOWN");
+    print(" removable=");number(removable);
+    print(" supported=");number(supported);
+    print(" read_cap=");number(ncq_depth[index]>1?ncq_depth[index]:1);print("\n");
     uint64_t sectors=extended[index]?disk_le64(id+200):le32(id+120);
     if (!sectors) return false;
     cache[index].sectors=sectors;

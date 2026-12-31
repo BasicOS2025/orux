@@ -42,6 +42,19 @@ int main(void) {
     assert(!ahci_queue_depth(cap,31,UINT16_MAX,true));
     assert(!ahci_queue_depth(cap,UINT16_MAX,1u<<8,true));
     assert(!ahci_queue_depth(cap&~(1u<<30),31,1u<<8,true));
+    /* ATA media identification, including all reserved ranges. */
+    for(unsigned r=0;r<=UINT16_MAX;r++){
+        enum ahci_media_kind kind=ahci_media_kind((uint16_t)r);
+        assert(kind==(r==1?AHCI_MEDIA_SOLID_STATE:
+            r>=0x401&&r<=0xfffe?AHCI_MEDIA_ROTATING:AHCI_MEDIA_UNKNOWN));
+        for(unsigned supported=0;supported<=32;supported++){
+            unsigned depth=ahci_media_queue_depth(supported,kind,false);
+            assert(depth<=(kind==AHCI_MEDIA_SOLID_STATE?8u:2u));
+            assert(depth==(supported<(kind==AHCI_MEDIA_SOLID_STATE?8u:2u)?
+                supported:(kind==AHCI_MEDIA_SOLID_STATE?8u:2u)));
+            assert(ahci_media_queue_depth(supported,kind,true)==(supported<2?supported:2));
+        }
+    }
     for(unsigned count=1;count<=8192;count++){
         for(unsigned depth=0;depth<=32;depth++)verify_plan(count,depth);
     }

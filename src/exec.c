@@ -367,7 +367,10 @@ struct elf_spill_extent { uint8_t *base; size_t size,used; };
    elastic backing. The existing admission checks still charge every byte
    against physically available unassigned or retired RAM. */
 enum { ELF_SPILL_EXTENTS=64, ELF_FREE_BACKINGS=128 };
-struct elf_free_backing { uint8_t *base; size_t size; };
+/* A free range belongs either to the original private low arena or to
+   one live spill reservation. The owner tag prevents cross-extent merging
+   and lets whole-spill retirement invalidate its cached free fragments. */
+struct elf_free_backing { uint8_t *base; size_t size; uint8_t *spill_base; };
 struct elf_watch {
     uint64_t data;
     uint32_t events,last;
@@ -8226,7 +8229,11 @@ static void elf_memfd_publish(struct vm *caller,const struct elf_file *file){
     if(src.mem_data)for(unsigned i=0;i<ORUX_WL_CONNECTIONS;i++)if(wayland_connections[i].used)
         orux_wl_grow_shm(&wayland_connections[i].state,src.mem_data,(size_t)src.mem_size);
 }
-static bool arena_vm_pinned(const struct retired_arena_range *range,const struct vm *vm){
+/* The recycle-only caller has already proved that the removed private
+   mapping lies inside its own committed spill extent. Ignore only that
+   reservation's bookkeeping pin, never an actual backing or descriptor. */
+static bool arena_vm_pinned_detail(const struct retired_arena_range *range,const struct vm *vm,
+                                   const struct elf_address_space *owner,const uint8_t *own_spill){
     if(!vm)return false;
     if(vm->elf_space){
         const struct elf_address_space *space=vm->elf_space;
@@ -8234,8 +8241,10 @@ static bool arena_vm_pinned(const struct retired_arena_range *range,const struct
            arena_overlap(range,space->shared_prefix,space->borrowed_tail?space->shared_first:space->shared_size)||
            (space->borrowed_tail&&arena_overlap(range,space->borrowed_tail,space->shared_size-space->shared_first))||
            arena_overlap(range,space->stack,ELF_STACK_BYTES))return true;
-        for(unsigned i=0;i<space->spill_count;i++)
+        for(unsigned i=0;i<space->spill_count;i++){
+            if(space==owner&&own_spill&&space->spill[i].base==own_spill)continue;
             if(arena_overlap(range,space->spill[i].base,space->spill[i].size))return true;
+        }
         for(unsigned i=0;i<space->backing_count;i++){
             const struct elf_backing *b=&space->backing[i];
             if(arena_overlap(range,b->bytes,(size_t)(b->end-b->start)))return true;
@@ -8247,11 +8256,13 @@ static bool arena_vm_pinned(const struct retired_arena_range *range,const struct
     }
     return false;
 }
-static bool arena_range_pinned_except(const struct retired_arena_range *range,const struct vm *extra,
-                                     const struct render_slot *replacing){
-    if(arena_vm_pinned(range,elf_process_root)||arena_vm_pinned(range,extra))return true;
+static bool arena_range_pinned_detail(const struct retired_arena_range *range,const struct vm *extra,
+                                     const struct render_slot *replacing,const struct elf_address_space *owner,
+                                     const uint8_t *own_spill){
+    if(arena_vm_pinned_detail(range,elf_process_root,owner,own_spill)||arena_vm_pinned_detail(range,extra,owner,own_spill))return true;
     for(unsigned i=0;i<RENDER_SLOTS;i++)
-        if(&render_slots[i]!=replacing&&render_slots[i].active&&arena_vm_pinned(range,&render_slots[i].task))return true;
+        if(&render_slots[i]!=replacing&&render_slots[i].active&&
+           arena_vm_pinned_detail(range,&render_slots[i].task,owner,own_spill))return true;
     for(unsigned i=0;i<ELF_TMP_FILES;i++){
         const struct elf_tmp_file *f=&elf_tmp_files[i];
         if((f->used||f->mapped)&&arena_overlap(range,f->data,f->capacity))return true;
@@ -8269,13 +8280,17 @@ static bool arena_range_pinned_except(const struct retired_arena_range *range,co
     }
     return false;
 }
+static bool arena_range_pinned_except(const struct retired_arena_range *range,const struct vm *extra,
+                                     const struct render_slot *replacing){
+    return arena_range_pinned_detail(range,extra,replacing,NULL,NULL);
+}
 static bool arena_range_pinned(const struct retired_arena_range *range,const struct vm *extra){
     return arena_range_pinned_except(range,extra,NULL);
 }
-/* A freed high anonymous mapping may point to the process's own
-   downward-growing private low arena. It must be detached from the
-   backing list first. Never recycle shared, spill, stack, image or
-   externally pinned memory, and coalesce only actually freed extents. */
+/* Recycle only a detached private physical mapping within the original
+   private arena or one of this process's committed spill extents. All
+   actual live mappings, descriptors, shared data and other ownership pins
+   remain checked. Never merge fragments from distinct reservations. */
 static bool elf_recycle_low_backing(struct vm *vm,uint8_t *base,size_t bytes){
     struct elf_address_space *space=vm->elf_space;
     if(!space||!base||!bytes||((uintptr_t)base|bytes)&4095u||
@@ -8284,22 +8299,42 @@ static bool elf_recycle_low_backing(struct vm *vm,uint8_t *base,size_t bytes){
        vm!=&render_slots[vm->pid-2].task||!render_slots[vm->pid-2].active))return false;
     uintptr_t lo=(uintptr_t)elf_low_physical(space,(size_t)(vm->elf_map_limit-vm->base));
     uintptr_t ptr=(uintptr_t)base,hi=(uintptr_t)space->stack;
-    if(ptr<lo||ptr>=hi||bytes>hi-ptr)return false;
+    uint8_t *spill_base=NULL;
+    if(ptr<lo||ptr>=hi||bytes>hi-ptr){
+        for(unsigned i=0;i<space->spill_count;i++){
+            const struct elf_spill_extent *e=&space->spill[i];
+            uintptr_t first=(uintptr_t)e->base;
+            if(ptr>=first&&ptr-first<e->used&&bytes<=e->used-(ptr-first)){
+                spill_base=e->base;break;
+            }
+        }
+        if(!spill_base)return false;
+    }
     struct retired_arena_range range={base,bytes};
-    if(arena_range_pinned(&range,vm))return false;
+    if(spill_base?arena_range_pinned_detail(&range,vm,NULL,space,spill_base):arena_range_pinned(&range,vm))return false;
+    for(unsigned i=0;i<space->free_backing_count;i++)
+        if(arena_overlap(&range,space->free_backing[i].base,space->free_backing[i].size))return false;
     for(unsigned i=0;i<space->free_backing_count;){
         struct elf_free_backing *f=&space->free_backing[i];
         uintptr_t a=(uintptr_t)range.base,b=(uintptr_t)f->base;
-        if(arena_overlap(&range,f->base,f->size))return false;
-        if(a+range.size==b||b+f->size==a){
+        if(f->spill_base==spill_base&&(a+range.size==b||b+f->size==a)){
             if(b<a)range.base=f->base;
             range.size+=f->size;
             *f=space->free_backing[--space->free_backing_count];i=0;
         }else ++i;
     }
     if(space->free_backing_count==ELF_FREE_BACKINGS)return false;
-    space->free_backing[space->free_backing_count++]=(struct elf_free_backing){range.base,range.size};
+    space->free_backing[space->free_backing_count++]=(struct elf_free_backing){range.base,range.size,spill_base};
     return true;
+}
+/* Retired whole reservations must not leave a dangling per-process free
+   fragment pointing into subsequently reusable physical storage. */
+static void elf_forget_spill_free(struct elf_address_space *space,const uint8_t *base){
+    for(unsigned i=0;i<space->free_backing_count;){
+        if(space->free_backing[i].spill_base==base)
+            space->free_backing[i]=space->free_backing[--space->free_backing_count];
+        else ++i;
+    }
 }
 static void arena_retire(uint8_t *base,size_t bytes){
     if(!base||!bytes)return;
@@ -8314,6 +8349,7 @@ static void elf_spill_retire(struct elf_address_space *space){
     for(unsigned i=0;i<space->spill_count;i++){
         struct elf_spill_extent *e=&space->spill[i];
         print("ELF spill retired MiB ");number(e->size>>20);print("\n");
+        elf_forget_spill_free(space,e->base);
         arena_retire(e->base,e->size);
     }
     space->spill_count=0;
@@ -8869,6 +8905,7 @@ static void elf_spill_trim(struct vm *vm){
             if((f->used||f->mapped)&&arena_overlap(&range,f->data,f->capacity))used=true;
         }
         if(used){++i;continue;}
+        elf_forget_spill_free(space,e->base);
         arena_retire(e->base,e->size);
         *e=space->spill[--space->spill_count];
     }

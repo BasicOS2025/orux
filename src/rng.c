@@ -1,26 +1,14 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "rng_compat.h"
-#include <cpuid.h>
+#include "rng_cpu.h"
 
-static bool cpu_rdrand;
+static unsigned cpu_rng_features;
 
 /* CPU-provided cryptographic random data for platforms without virtio-rng
    (e.g. VirtualBox), or if a real virtio request temporarily times out.
    Never substitute a timer, PRNG seed or fabricated entropy. */
 static bool cpu_rng_read(uint8_t *data,unsigned size){
-    if(!cpu_rdrand)return false;
-    unsigned offset=0;
-    while(offset<size){
-        uint32_t word=0;unsigned char valid=0;
-        for(unsigned retry=0;retry<64&&!valid;retry++){
-            __asm__ volatile("rdrand %0; setc %1":"=r"(word),"=qm"(valid)::"cc");
-            if(!valid)relax();
-        }
-        if(!valid){memset(data,0,size);return false;}
-        unsigned n=size-offset<sizeof(word)?size-offset:sizeof(word);
-        memcpy(data+offset,&word,n);offset+=n;
-    }
-    return true;
+    return rng_cpu_fill(cpu_rng_features,data,size,rng_cpu_rdrand,rng_cpu_rdseed);
 }
 
 static uint16_t port, queue_size, seen;
@@ -98,9 +86,9 @@ int wait_for_completion_killable(struct completion *c) {
     return -ENODEV;
 }
 void rng_init(void) {
-    unsigned eax,ebx,ecx,edx;
-    cpu_rdrand=__get_cpuid(1,&eax,&ebx,&ecx,&edx)&&(ecx&(1u<<30));
-    if(cpu_rdrand)print("RNG CPU RDRAND available\n");
+    cpu_rng_features=rng_cpu_features();
+    if(cpu_rng_features&RNG_CPU_RDRAND)print("RNG CPU RDRAND available\n");
+    if(cpu_rng_features&RNG_CPU_RDSEED)print("RNG CPU RDSEED available\n");
     uint32_t pci=pci_find(0x1af4,0x1005);
     if (pci==UINT32_MAX) return;
     uint32_t bar=pci_read(pci,0x10);
@@ -116,6 +104,9 @@ void rng_init(void) {
 }
 bool rng_read(uint8_t *data,unsigned size) {
     if(!size)return true;
+    /* Retain the host device's existing priority and blocking semantics.
+       If it cannot fulfill the whole request, replace the entire buffer
+       using a hardware CPU source; cpu_rng_fill scrubs it on failure. */
     if(registered_rng&&registered_rng->read(registered_rng,data,size,true)==(int)size)return true;
     return cpu_rng_read(data,size);
 }
