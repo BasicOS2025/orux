@@ -363,7 +363,10 @@ struct elf_backing {
    exceeds its initial contiguous arena. The virtual high mappings still
    retain their normal per-address-space protections and bounds. */
 struct elf_spill_extent { uint8_t *base; size_t size,used; };
-enum { ELF_SPILL_EXTENTS=32, ELF_FREE_BACKINGS=128 };
+/* Large media renderers can legitimately require more than 256 MiB of
+   elastic backing. The existing admission checks still charge every byte
+   against physically available unassigned or retired RAM. */
+enum { ELF_SPILL_EXTENTS=64, ELF_FREE_BACKINGS=128 };
 struct elf_free_backing { uint8_t *base; size_t size; };
 struct elf_watch {
     uint64_t data;
