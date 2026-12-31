@@ -231,6 +231,8 @@ verify-native: build/res/wayland-keymap-data.h build/res/wine-sort.nls.xz
 	build/check/pcnet-ring-host-test
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/cow-budget.c -o build/check/cow-budget-test
 	build/check/cow-budget-test
+	$(CC) -std=c11 -Wall -Wextra -Werror tests/tmp-pool-budget.c -o build/check/tmp-pool-budget-test
+	build/check/tmp-pool-budget-test
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/apt-plan.c -o build/check/apt-plan-test
 	build/check/apt-plan-test
 	$(CC) -O2 -std=c11 -Wall -Wextra -Werror -ffunction-sections -fdata-sections src/security.c tests/package-sha256.c -Wl,--gc-sections -o build/check/package-sha256-test

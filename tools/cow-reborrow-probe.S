@@ -283,6 +283,33 @@ child1:
     movb $0x41,(%rbp)
     movb $0x42,16777215(%rbp)
 #endif
+#ifdef EXTRA_POOL_PRESSURE_BYTES
+    /* A named temporary file, retained across the fork. */
+    mov $2,%eax
+    lea pressure_name(%rip),%rdi
+    mov $0x242,%esi
+    mov $0600,%edx
+    syscall
+    test %rax,%rax
+    js fail
+    mov %eax,pressure_fd(%rip)
+    mov $1,%eax
+    mov $1,%edi
+    lea pressure_open(%rip),%rsi
+    mov $pressure_open_end-pressure_open,%edx
+    syscall
+    mov pressure_fd(%rip),%edi
+    mov $EXTRA_POOL_PRESSURE_BYTES,%esi
+    mov $77,%eax
+    syscall
+    test %rax,%rax
+    jne fail
+    mov $1,%eax
+    mov $1,%edi
+    lea pressure_ok(%rip),%rsi
+    mov $pressure_ok_end-pressure_ok,%edx
+    syscall
+#endif
     mov $0x11,%edi
     call fork
     test %rax,%rax
@@ -515,3 +542,13 @@ status:.skip 4
 received:.skip 1
 .section .note.GNU-stack,"",@progbits
 
+
+#ifdef EXTRA_POOL_PRESSURE_BYTES
+.section .data
+pressure_fd: .long 0
+pressure_name: .asciz "/tmp/metadata-pressure"
+pressure_open: .ascii "POOL_PRESSURE_OPEN_OK\n"
+pressure_open_end:
+pressure_ok: .ascii "POOL_PRESSURE_FILE_OK\n"
+pressure_ok_end:
+#endif

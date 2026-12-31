@@ -2,6 +2,7 @@
 #include "os.h"
 #include "chrome-shell-args.h"
 #include "exec_reuse.h"
+#include "tmp-pool-budget.h"
 #include "boot-aux-gate.h"
 #include "ui-launch-policy.h"
 #include "ramzip.h"
@@ -61,13 +62,10 @@ void executable_memory_high(void *base,size_t capacity){
     high_arena=base;high_capacity=capacity;high_remaining=capacity;
 }
 void executable_memory_finalize(void){
-    if(!extra_arena||extra_capacity<(12u<<20)||tmp_low_begin)return;
-    size_t reserve=extra_capacity>=(512u<<20)?(16u<<20):
-                   extra_capacity>=(256u<<20)?(8u<<20):
-                   (6u<<20); /* Below 4 GiB, leave room for lazy NLS data
-                                   and comparison workspace without touching pages. */
+    if(!extra_arena||tmp_low_begin)return;
     size_t aligned=extra_capacity&~(size_t)4095;
-    if(reserve>aligned)return;
+    size_t reserve=orux_tmp_pool_reserve(aligned);
+    if(!reserve||reserve>aligned)return;
     tmp_low_begin=extra_arena+aligned-reserve;
     tmp_low_cursor=tmp_low_begin;tmp_low_end=extra_arena+aligned;
     extra_capacity=aligned-reserve;
