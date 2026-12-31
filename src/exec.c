@@ -357,7 +357,7 @@ struct elf_backing {
     uint64_t start,end;
     uint8_t *bytes;
     unsigned protection;
-    bool readonly, shared;
+    bool readonly, shared, anonymous;
 };
 /* Independently owned physical backing for a scheduled process that
    exceeds its initial contiguous arena. The virtual high mappings still
@@ -1842,7 +1842,7 @@ static int elf_split_backing(struct vm *vm,uint64_t address) {
         if (address<=span->start||address>=span->end) continue;
         if (vm->elf_space->backing_count==sizeof(vm->elf_space->backing)/sizeof(*vm->elf_space->backing)) return -12;
         vm->elf_space->backing[vm->elf_space->backing_count++]=(struct elf_backing){
-            address,span->end,span->bytes?span->bytes+(size_t)(address-span->start):NULL,span->protection,span->readonly,span->shared
+            address,span->end,span->bytes?span->bytes+(size_t)(address-span->start):NULL,span->protection,span->readonly,span->shared,span->anonymous
         };
         span->end=address;
         break;
@@ -1904,6 +1904,18 @@ static int elf_discard_low(struct vm *vm,uint64_t start,uint64_t length){
     memset(space->storage+offset,0,bytes);
     return 0;
 }
+/* Release a complete proven private anonymous backing while keeping the
+ * virtual mapping and protections. The existing high-access path lazily
+ * zero-fills a fresh backing on demand. If any ownership/pin/free-list check
+ * fails, leave the original range resident and let the caller clear it. */
+static bool elf_discard_private_backing(struct vm *vm,struct elf_backing *b){
+    if(!b->anonymous||b->shared||b->readonly||!b->bytes)return false;
+    uint8_t *old=b->bytes;size_t bytes=(size_t)(b->end-b->start);
+    b->bytes=NULL;
+    if(elf_recycle_low_backing(vm,old,bytes))return true;
+    b->bytes=old;
+    return false;
+}
 /* MADV_DONTNEED on private anonymous pages discards old contents. A later
  * access must see zero-fill, including after mprotect(PROT_NONE)/recommit.
  * Shared file/memfd backing cannot be cleared by one mapper's advice. */
@@ -1923,13 +1935,28 @@ static int elf_discard_high(struct vm *vm,uint64_t start,uint64_t length) {
         if(next==cursor)return -12;
         cursor=next;
     }
+    /* Split only proven resident private anonymous ranges. Shared and
+       file-backed VMA geometry must remain untouched by this optimization.
+       At metadata exhaustion retain precise zeroing for partial ranges. */
+    for(unsigned edge=0;edge<2;edge++){
+        uint64_t address=edge?end:start;
+        for(unsigned i=0;i<space->backing_count;i++){
+            const struct elf_backing *b=&space->backing[i];
+            if(address<=b->start||address>=b->end)continue;
+            if(b->anonymous&&!b->shared&&!b->readonly&&b->bytes)(void)elf_split_backing(vm,address);
+            break;
+        }
+    }
+    bool reclaimed=false;
     for(unsigned i=0;i<space->backing_count;i++) {
         struct elf_backing *b=&space->backing[i];
         if(b->shared||!b->bytes||b->end<=start||b->start>=end)continue;
         uint64_t from=b->start>start?b->start:start;
         uint64_t to=b->end<end?b->end:end;
+        if(from==b->start&&to==b->end&&elf_discard_private_backing(vm,b)){reclaimed=true;continue;}
         memset(b->bytes+(size_t)(from-b->start),0,(size_t)(to-from));
     }
+    if(reclaimed)elf_spill_trim(vm);
     return 0;
 }
 
@@ -2038,7 +2065,7 @@ static int elf_protect_high(struct vm *vm,uint64_t start,uint64_t length,uint64_
                         memset(storage,0,(size_t)bytes);
                     }
                     vm->elf_space->backing[vm->elf_space->backing_count++]=(struct elf_backing){
-                        cursor,next,storage,(unsigned)protection,false,false
+                        cursor,next,storage,(unsigned)protection,false,false,true
                     };
                 }
             }
@@ -2229,7 +2256,7 @@ static uint64_t elf_map_readonly_file(struct vm *vm,const struct elf_file *file,
     if((int64_t)start<0)return start;
     uint8_t *storage=elf_private_backing_allocate(vm,(size_t)size);
     if(!storage){(void)elf_unreserve(vm,start,size);return (uint64_t)(int64_t)-12;}
-    space->backing[space->backing_count++]=(struct elf_backing){start,start+size,storage,1,true,false};
+    space->backing[space->backing_count++]=(struct elf_backing){start,start+size,storage,1,true,false,false};
     memset(storage,0,(size_t)size);
     uint64_t available=offset<file->node.length?file->node.length-offset:0;
     if(available>size)available=size;
@@ -2255,7 +2282,7 @@ static uint64_t elf_map_private_tmp(struct vm *vm,const struct elf_tmp_file *fil
     if(available>size)available=size;
     if(available)memcpy(storage,file->data+(size_t)offset,(size_t)available);
     memset(storage+(size_t)available,0,(size_t)(size-available));
-    space->backing[space->backing_count++]=(struct elf_backing){start,start+size,storage,protection,false,false};
+    space->backing[space->backing_count++]=(struct elf_backing){start,start+size,storage,protection,false,false,false};
     return start;
 }
 static unsigned elf_fd_socket(const struct vm *vm,uint64_t fd){
@@ -15523,7 +15550,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                             if ((int64_t)r[AX]>0)
                                 vm->elf_space->backing[vm->elf_space->backing_count++]=(struct elf_backing){
                                     r[AX],r[AX]+size,(shared?shared->data:vm->linux_files[fd-3].mem_data)+(size_t)offset,(unsigned)r[DX],
-                                    vm->linux_files[fd-3].readonly,true
+                                    vm->linux_files[fd-3].readonly,true,false
                                 };
                         }
                     } else if (vm->long_mode&&vm->elf_dynamic&&!anonymous&&!fixed&&flags==1&&r[DX]==1&&
@@ -15539,11 +15566,17 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     } else if (anonymous&&fixed&&requested>=UINT64_C(1)<<32&&size&&vm->elf_dynamic) {
                         int result=elf_protect_high(vm,requested,size,r[DX]);
                         if (!result) {
+                            bool reclaimed=false;
                             for (unsigned i=0;i<vm->elf_space->backing_count;i++) {
                                 struct elf_backing *b=&vm->elf_space->backing[i];
-                                if (b->start>=requested&&b->end<=requested+size&&!b->shared&&b->bytes)
+                                if (b->start>=requested&&b->end<=requested+size&&!b->shared&&b->bytes){
+                                    /* MAP_FIXED anonymous PROT_NONE replaces
+                                       contents, unlike plain mprotect(NONE). */
+                                    if(!r[DX]&&elf_discard_private_backing(vm,b)){reclaimed=true;continue;}
                                     memset(b->bytes,0,b->end-b->start);
+                                }
                             }
+                            if(reclaimed)elf_spill_trim(vm);
                         }
                         r[AX]=result?(uint64_t)(int64_t)result:requested;
                     } else if (anonymous&&!fixed&&r[DX]==0&&vm->elf_dynamic&&
