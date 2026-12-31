@@ -146,7 +146,7 @@ const char *arch_name(void) {
 uint32_t available_mib(void) { return ram_mib; }
 uint32_t resident_kib(void) { return ram_kib; }
 
-static bool installing,efi_boot,boot_native_desktop,lxqt_autostart_active;
+static bool installing,efi_boot,boot_native_desktop,lxqt_autostart_active,boot_svga2d;
 const char *boot_firmware(void) { return efi_boot?"UEFI":"BIOS"; }
 bool in_installer(void) { return installing; }
 const struct file *boot_file_at(unsigned i) { return i<boot_count?&boot_files[i]:NULL; }
@@ -225,6 +225,7 @@ static struct framebuffer boot_info(uintptr_t addr) {
                 if (end-arg==7&&starts(arg,"lang=")) option_from_code(false,arg+5);
                 if (end-arg==7&&starts(arg,"keys=")) option_from_code(true,arg+5);
                 if (end-arg==14&&!memcmp(arg,"desktop=native",14)) boot_native_desktop=true;
+                if (end-arg==10&&!memcmp(arg,"gpu=svga2d",10)) boot_svga2d=true;
                 arg=*end?end+1:end;
             }
         }
@@ -380,7 +381,7 @@ void shell_run(char *cmd) {
         print(tr("Bu komut için sudo kullanın.\n","Use sudo for this command.\n"));
         return;
     }
-    if (eq(cmd,"help")) print("time [sync|UTC|UTC+03:00]  help  uname  free  ls  pwd  echo  cat\napt update | apt list | apt install <paket>\ndpkg -i <dosya.deb>  run <dosya>  rng  ramzip  drivers [ids|gpu|virtio2d|virtio2d-off]  diskstats [expand|trim]  nativeprobe  nativeelfprobe\nweb <adres>  ping <host>  ip  proxy <http://host:port|off>  sudo <komut>\ndesktop  lock  reboot\n");
+    if (eq(cmd,"help")) print("time [sync|UTC|UTC+03:00]  help  uname  free  ls  pwd  echo  cat\napt update | apt list | apt install <paket>\ndpkg -i <dosya.deb>  run <dosya>  rng  ramzip  drivers [ids|gpu|virtio2d|virtio2d-off|svga2d|svga2d-copy|svga2d-test|svga2d-off]  diskstats [expand|trim]  nativeprobe  nativeelfprobe\nweb <adres>  ping <host>  ip  proxy <http://host:port|off>  sudo <komut>\ndesktop  lock  reboot\n");
     else if (eq(cmd,"time")) clock_command(arg);
     else if (eq(cmd,"uname")) { print("BasicOS "); print(arch_name()); print("\n"); }
     else if (eq(cmd,"diskstats")) {
@@ -406,6 +407,10 @@ void shell_run(char *cmd) {
         if(eq(arg,"ids"))hardware_driver_ids();else if(eq(arg,"gpu"))hardware_gpu_inventory();
         else if(eq(arg,"virtio2d"))print(virtio_gpu_start(ui_canvas_framebuffer())?"VIRTIO_GPU_MIRROR_ACTIVE (2D only)\n":"VIRTIO_GPU_MIRROR_UNAVAILABLE\n");
         else if(eq(arg,"virtio2d-off"))print(virtio_gpu_stop()?"VIRTIO_GPU_MIRROR_STOPPED\n":"VIRTIO_GPU_MIRROR_RESET_FAILED\n");
+        else if(eq(arg,"svga2d"))print(svga2d_start(ui_display_framebuffer(),false)?"SVGA2D_BACKEND_ACTIVE\n":"SVGA2D_BACKEND_UNAVAILABLE\n");
+        else if(eq(arg,"svga2d-copy"))print(svga2d_start(ui_display_framebuffer(),true)?"SVGA2D_BACKEND_ACTIVE\n":"SVGA2D_BACKEND_UNAVAILABLE\n");
+        else if(eq(arg,"svga2d-test"))print(svga2d_start(ui_display_framebuffer(),false)&&svga2d_arm_test()?"SVGA2D_VERIFY_ARMED\n":"SVGA2D_BACKEND_UNAVAILABLE\n");
+        else if(eq(arg,"svga2d-off"))print(svga2d_stop()?"SVGA2D_BACKEND_STOPPED\n":"SVGA2D_BACKEND_RESET_FAILED\n");
         else print_drivers();
     }
     else if (eq(cmd,"ramzip")) {
@@ -700,6 +705,7 @@ void kernel_main(uintptr_t mb, uint32_t magic) {
     display=gpu_init(display);
     ps2_init();
     ui_init(display);
+    if(boot_svga2d&&!installing)print(svga2d_start(display,false)?"SVGA2D_BOOT_ACTIVE\n":"SVGA2D_BOOT_FALLBACK\n");
     if(ps2_mouse&&display.base)vbox_mouse_init();
     disk_boot_metrics("devices-ready");
     if (!installing&&security_required(false)) ui_lock();

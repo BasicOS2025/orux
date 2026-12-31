@@ -20,7 +20,7 @@ endif
 CFLAGS := -std=gnu11 -ffreestanding -fno-pie -fno-pic -fno-stack-protector -fno-asynchronous-unwind-tables -mno-sse -mno-mmx -msoft-float -O2 -Wall -Wextra -Werror -Isrc -Isrc/compat -Ibuild/res
 ARCH32 := -m32 -march=i386
 ARCH64 := -m64 -mno-red-zone
-SRC := kernel native_user native_fixture ramzip wayland media/view png/puff png/frame disk drives exfat ntfs ahci nvme open locale ui hardware virtio-gpu usb vbox-mouse e1000 pcnet security package exec compat/wine_string compat/win_security compat/win_token compat/win_service compat/win_sync compat/win_version compat/win_nls compat/win_codepage compat/win_calendar compat/win_pipe compat/win_file compat/win_map compat/win_iocp compat/win_job compat/win_attr rng virtio-rng-linux net xz/xz_crc32 xz/xz_crc64 xz/xz_dec_lzma2 xz/xz_dec_stream
+SRC := kernel native_user native_fixture ramzip wayland media/view png/puff png/frame disk drives exfat ntfs ahci nvme open locale ui hardware virtio-gpu svga2d usb vbox-mouse e1000 pcnet security package exec compat/wine_string compat/win_security compat/win_token compat/win_service compat/win_sync compat/win_version compat/win_nls compat/win_codepage compat/win_calendar compat/win_pipe compat/win_file compat/win_map compat/win_iocp compat/win_job compat/win_attr rng virtio-rng-linux net xz/xz_crc32 xz/xz_crc64 xz/xz_dec_lzma2 xz/xz_dec_stream
 OBJ32 := $(addprefix build/32/,$(addsuffix .o,$(SRC))) build/32/boot.o
 OBJ64 := $(addprefix build/64/,$(addsuffix .o,$(SRC))) build/64/lxqt_panel.o build/64/native_user_asm.o build/64/boot.o
 RESOURCES := small.glyph bold.glyph mono.glyph title.glyph glyphs.map coast.rgb wordmark.alpha wine-sort.nls.xz
@@ -221,6 +221,8 @@ verify-native: build/res/wayland-keymap-data.h build/res/wine-sort.nls.xz
 	build/check/gpu-pci-test
 	$(CC) -O2 -std=c11 -Wall -Wextra -Werror tests/virtio-gpu-policy.c -o build/check/virtio-gpu-policy-test
 	build/check/virtio-gpu-policy-test
+	$(CC) -O2 -std=c11 -Wall -Wextra -Werror tests/svga2d-policy.c -o build/check/svga2d-policy-test
+	build/check/svga2d-policy-test
 	$(CC) -O2 -std=c11 -Wall -Wextra -Werror tests/gpu-intel-identify.c -o build/check/gpu-intel-identify-test
 	build/check/gpu-intel-identify-test
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/nvme-queue.c -o build/check/nvme-queue-test

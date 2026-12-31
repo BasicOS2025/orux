@@ -81,7 +81,7 @@ void hardware_scan(void) {
     }
 }
 const char *gpu_name(void) {
-    return bga?"Bochs/QEMU BGA":boot_display?tr("GRUB görüntü belleği","GRUB framebuffer"):tr("Görüntü aygıtı yok","No display device");
+    return svga2d_active()?"VMware/VMSVGA 2D FIFO":bga?"Bochs/QEMU BGA":boot_display?tr("GRUB görüntü belleği","GRUB framebuffer"):tr("Görüntü aygıtı yok","No display device");
 }
 const char *wifi_name(void) {
     return wifi_controller?tr("PCI ağ denetleyicisi algılandı","PCI network controller detected"):
@@ -175,7 +175,7 @@ void hardware_gpu_inventory(void){
         print(" vendor=");print(name);
         if(v==GPU_PCI_INTEL){unsigned c=intel_gpu_upstream_candidates((uint16_t)id,(uint16_t)(id>>16),cls);
             print(" upstream_reference=");print(c==3?"i915+xe":c==1?"i915":c==2?"xe":"unlisted");}
-        print(" native_acceleration=unverified\n");
+        print(svga2d_active()&&id==UINT32_C(0x040515ad)?" native_acceleration=virtual_2d_fifo\n":" native_acceleration=unverified\n");
         if((pci_read(dev,0x0c)>>16&0x7f)!=0)continue;
         uint32_t sub=pci_read(dev,0x2c);print("GPU_SUBSYSTEM ");driver_hex(sub&65535,4);print(":");driver_hex(sub>>16,4);print("\n");
         for(unsigned i=0;i<6;){
@@ -189,5 +189,5 @@ void hardware_gpu_inventory(void){
             i+=b.slots;
         }
     }
-    print("GPU_INVENTORY_COUNT ");number(count);print(virtio_gpu_active()?"; inventory only (secondary mirror already active)\n":"; detection only, no native GPU initialization\n");
+    print("GPU_INVENTORY_COUNT ");number(count);print((virtio_gpu_active()||svga2d_active())?"; inventory only (active backend above)\n":"; detection only, no native GPU initialization\n");
 }

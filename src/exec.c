@@ -10722,9 +10722,11 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                 uint64_t address;
                 if (!indirect||!operand_address(vm,modrm,rex,&address)) break;
                 if (fs_override) address+=vm->linux_fs_base;
-                const uint8_t *p=read_memory(vm,address,16);
-                if (!p) break;
-                memcpy(vm->cpu.xmm[dest],p,16);
+                /* LDDQU permits unaligned virtual buffers, including adjacent
+                   high pages with distinct backing. Stage before changing XMM. */
+                uint64_t staged[2];
+                if (!elf_user_copy_from(vm,address,staged,sizeof(staged))) break;
+                memcpy(vm->cpu.xmm[dest],staged,sizeof(staged));
                 continue;
             }
             size_t width=opcode==0x2a&&!(rex&8)?4:8;
@@ -10739,9 +10741,7 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     uint64_t address;
                     if (!operand_address(vm,modrm,rex,&address)) break;
                     if (fs_override) address+=vm->linux_fs_base;
-                    uint8_t *target=memory(vm,address,8);
-                    if (!target) break;
-                    put_pointer(target,value,8);
+                    if (!elf_user_copy_to(vm,address,&value,sizeof(value))) break;
                 }
                 continue;
             }
@@ -10780,9 +10780,9 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                 if (!operand_address(vm,modrm,rex,&address)) break;
                 if (opcode==0xc2&&(modrm&0xc7)==5) ++address;
                 if (fs_override) address+=vm->linux_fs_base;
-                const uint8_t *source=read_memory(vm,address,width);
-                if (!source) break;
-                value=read_pointer(source,width);
+                uint8_t staged[8];
+                if (!elf_user_copy_from(vm,address,staged,width)) break;
+                value=read_pointer(staged,width);
             } else value=opcode==0x2a?r[src]:vm->cpu.xmm[src][0];
             if (opcode==0x12) { /* MOVDDUP */
                 vm->cpu.xmm[dest][0]=vm->cpu.xmm[dest][1]=value;
@@ -11328,13 +11328,17 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                 bool indirect=(modrm>>6)!=3;
                 unsigned reg=(modrm&7)+((integer_rex&1)?8:0);
                 uint8_t *target=NULL;
+                uint64_t address=0;
                 if (indirect) {
-                    uint64_t address;
                     if (!operand_address(vm,modrm,integer_rex,&address)) break;
                     if (move&&(modrm>>6)==0&&(modrm&7)==5) address+=2;
                     if (fs_override) address+=vm->linux_fs_base;
-                    target=memory(vm,address,2);
-                    if (!target) break;
+                    /* Preserve the existing INC/DEC path; immediate MOV may
+                       cross discontiguous guest pages without reading them. */
+                    if (!move) {
+                        target=memory(vm,address,2);
+                        if (!target) break;
+                    }
                 }
                 uint16_t value;
                 if (move) {
@@ -11348,7 +11352,10 @@ static bool interpret_loop(struct vm *vm,uint64_t entry_stack) {
                     vm->cpu.sign=(value&0x8000)!=0;
                     vm->cpu.overflow=previous==(group?0x8000:0x7fff);
                 }
-                if (target) put_pointer(target,value,2);
+                if (indirect&&move) {
+                    /* Preflight every destination fragment before writing. */
+                    if (!elf_user_copy_to(vm,address,&value,sizeof(value))) break;
+                } else if (target) put_pointer(target,value,2);
                 else r[reg]=(r[reg]&~UINT64_C(65535))|value;
                 continue;
             }

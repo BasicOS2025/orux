@@ -66,6 +66,7 @@ static const struct font bold={_binary_bold_glyph_start,16,17};
 static const struct font small={_binary_small_glyph_start,16,17}, mono={_binary_mono_glyph_start,9,19},
                          title={_binary_title_glyph_start,34,38};
 static struct framebuffer fb;
+struct framebuffer ui_display_framebuffer(void){return fb;}
 static enum app current;
 static uint32_t canvas[WIDTH*HEIGHT];
 struct framebuffer ui_canvas_framebuffer(void){return (struct framebuffer){canvas,WIDTH,WIDTH,HEIGHT};}
@@ -73,6 +74,7 @@ static char terminal[ROWS][COLUMNS+1];
 static unsigned index_row,index_col;
 static int mouse_x=732, mouse_y=499;
 static bool mouse_down, dirty=true, pointer_visible;
+void ui_request_redraw(void){dirty=true;}
 static char address[192]="basicos:start", page[32768];
 enum { HISTORY_ROWS=10 };
 static char web_history[HISTORY_ROWS][sizeof(address)], web_notice[144];
@@ -2799,6 +2801,7 @@ void ui_draw(void) {
             }
     }
 present:
+    if (svga2d_present_frame(fb,canvas)) {virtio_gpu_present(0,0,WIDTH,HEIGHT);return;}
     if (fb.width==WIDTH&&fb.height==HEIGHT) {
         /* Retain byte-path stores to display apertures; calibration is for RAM. */
         for (unsigned y=0;y<HEIGHT;++y) native_copy_bytes(fb.base+y*fb.pitch,canvas+y*WIDTH,WIDTH*4);
@@ -2827,6 +2830,7 @@ void ui_lxqt_boot_tick(void){
         for(unsigned y=y0;y<y1;y++)native_copy_bytes(fb.base+y*fb.pitch+x0,canvas+y*WIDTH+x0,(x1-x0)*4);
     }else for(unsigned y=y0;y<y1;y++)for(unsigned x=x0;x<x1;x++)
         fb.base[y*fb.pitch+x]=canvas[(y*HEIGHT/fb.height)*WIDTH+x*WIDTH/fb.width];
+    svga2d_flush_rect(x0,y0,x1-x0,y1-y0);
     virtio_gpu_present(BOOT_LINE_X,BOOT_LINE_Y,BOOT_LINE_W,BOOT_LINE_H);
 #endif
 }
