@@ -380,7 +380,7 @@ void shell_run(char *cmd) {
         print(tr("Bu komut için sudo kullanın.\n","Use sudo for this command.\n"));
         return;
     }
-    if (eq(cmd,"help")) print("time [sync|UTC|UTC+03:00]  help  uname  free  ls  pwd  echo  cat\napt update | apt list | apt install <paket>\ndpkg -i <dosya.deb>  run <dosya>  rng  ramzip  drivers [ids|gpu]  diskstats [expand|trim]  nativeprobe  nativeelfprobe\nweb <adres>  ping <host>  ip  proxy <http://host:port|off>  sudo <komut>\ndesktop  lock  reboot\n");
+    if (eq(cmd,"help")) print("time [sync|UTC|UTC+03:00]  help  uname  free  ls  pwd  echo  cat\napt update | apt list | apt install <paket>\ndpkg -i <dosya.deb>  run <dosya>  rng  ramzip  drivers [ids|gpu|virtio2d|virtio2d-off]  diskstats [expand|trim]  nativeprobe  nativeelfprobe\nweb <adres>  ping <host>  ip  proxy <http://host:port|off>  sudo <komut>\ndesktop  lock  reboot\n");
     else if (eq(cmd,"time")) clock_command(arg);
     else if (eq(cmd,"uname")) { print("BasicOS "); print(arch_name()); print("\n"); }
     else if (eq(cmd,"diskstats")) {
@@ -402,7 +402,12 @@ void shell_run(char *cmd) {
         else if(eq(arg,"parallel"))print(native_elf_parallel_probe()?"NATIVE_ELF_PARALLEL_PROBE_OK\n":"NATIVE_ELF_PARALLEL_PROBE_FAIL\n");
         else print(native_elf_probe()?"NATIVE_ELF_PROBE_OK\n":"NATIVE_ELF_PROBE_FAIL\n");
     }
-    else if (eq(cmd,"drivers")) { if (eq(arg,"ids")) hardware_driver_ids(); else if(eq(arg,"gpu")) hardware_gpu_inventory(); else print_drivers(); }
+    else if (eq(cmd,"drivers")) {
+        if(eq(arg,"ids"))hardware_driver_ids();else if(eq(arg,"gpu"))hardware_gpu_inventory();
+        else if(eq(arg,"virtio2d"))print(virtio_gpu_start(ui_canvas_framebuffer())?"VIRTIO_GPU_MIRROR_ACTIVE (2D only)\n":"VIRTIO_GPU_MIRROR_UNAVAILABLE\n");
+        else if(eq(arg,"virtio2d-off"))print(virtio_gpu_stop()?"VIRTIO_GPU_MIRROR_STOPPED\n":"VIRTIO_GPU_MIRROR_RESET_FAILED\n");
+        else print_drivers();
+    }
     else if (eq(cmd,"ramzip")) {
         unsigned pages,bytes;
         ramzip_info(&pages,&bytes);

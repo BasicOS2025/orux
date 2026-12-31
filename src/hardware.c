@@ -160,6 +160,7 @@ void hardware_driver_ids(void) {
  * loading. Clearly separate a detected vendor from the active scanout. */
 void hardware_gpu_inventory(void){
     print("GPU_ACTIVE_BACKEND ");print(gpu_name());print("\n");
+    if(virtio_gpu_active())print("GPU_SECONDARY_BACKEND VirtIO-GPU 2D CPU canvas mirror (no 3D acceleration)\n");
     unsigned count=0;
     for(uint32_t slot=0;slot<65536;++slot){
         uint32_t dev=slot<<8,id=pci_read(dev,0);
@@ -188,5 +189,5 @@ void hardware_gpu_inventory(void){
             i+=b.slots;
         }
     }
-    print("GPU_INVENTORY_COUNT ");number(count);print("; detection only, no native GPU initialization\n");
+    print("GPU_INVENTORY_COUNT ");number(count);print(virtio_gpu_active()?"; inventory only (secondary mirror already active)\n":"; detection only, no native GPU initialization\n");
 }

@@ -68,6 +68,7 @@ static const struct font small={_binary_small_glyph_start,16,17}, mono={_binary_
 static struct framebuffer fb;
 static enum app current;
 static uint32_t canvas[WIDTH*HEIGHT];
+struct framebuffer ui_canvas_framebuffer(void){return (struct framebuffer){canvas,WIDTH,WIDTH,HEIGHT};}
 static char terminal[ROWS][COLUMNS+1];
 static unsigned index_row,index_col;
 static int mouse_x=732, mouse_y=499;
@@ -2806,6 +2807,7 @@ present:
             for (unsigned x=0;x<fb.width;++x)
                 fb.base[y*fb.pitch+x]=canvas[(y*HEIGHT/fb.height)*WIDTH+x*WIDTH/fb.width];
     }
+    virtio_gpu_present(0,0,WIDTH,HEIGHT);
 }
 void ui_lxqt_boot_tick(void){
 #ifdef __x86_64__
@@ -2825,6 +2827,7 @@ void ui_lxqt_boot_tick(void){
         for(unsigned y=y0;y<y1;y++)native_copy_bytes(fb.base+y*fb.pitch+x0,canvas+y*WIDTH+x0,(x1-x0)*4);
     }else for(unsigned y=y0;y<y1;y++)for(unsigned x=x0;x<x1;x++)
         fb.base[y*fb.pitch+x]=canvas[(y*HEIGHT/fb.height)*WIDTH+x*WIDTH/fb.width];
+    virtio_gpu_present(BOOT_LINE_X,BOOT_LINE_Y,BOOT_LINE_W,BOOT_LINE_H);
 #endif
 }
 void ui_console_info(uint16_t info[11]) {
