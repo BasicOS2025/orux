@@ -217,6 +217,10 @@ verify-native: build/res/wayland-keymap-data.h build/res/wine-sort.nls.xz
 	build/check/ide-bm-prd-test
 	$(CC) -O2 -std=c11 -Wall -Wextra -Werror tests/ahci-queue.c -o build/check/ahci-queue-test
 	build/check/ahci-queue-test
+	$(CC) -O2 -std=c11 -Wall -Wextra -Werror tests/gpu-pci.c -o build/check/gpu-pci-test
+	build/check/gpu-pci-test
+	$(CC) -O2 -std=c11 -Wall -Wextra -Werror tests/gpu-intel-identify.c -o build/check/gpu-intel-identify-test
+	build/check/gpu-intel-identify-test
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/nvme-queue.c -o build/check/nvme-queue-test
 	build/check/nvme-queue-test
 	$(PYTHON) tests/ntfs-cache-fixture.py build/check/ntfs-cache-fixture.raw

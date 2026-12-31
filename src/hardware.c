@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "storage.h"
 #include <cpuid.h>
+#include "gpu-pci.h"
+#include "gpu-intel-identify.h"
 
 static bool bga, boot_display, wifi_controller, bluetooth_controller;
 uint32_t pci_find_class(uint32_t class_code,uint32_t mask) {
@@ -152,4 +154,39 @@ void hardware_driver_ids(void) {
         print(" class "); driver_hex(cls,6); print("\n");
     }
     print("Use hardware-specific native driver ports. Foreign .sys/.ko loading is unsupported.\n");
+}
+
+/* Inventory only: no GPU binding, BAR sizing writes, MMIO, DMA or firmware
+ * loading. Clearly separate a detected vendor from the active scanout. */
+void hardware_gpu_inventory(void){
+    print("GPU_ACTIVE_BACKEND ");print(gpu_name());print("\n");
+    unsigned count=0;
+    for(uint32_t slot=0;slot<65536;++slot){
+        uint32_t dev=slot<<8,id=pci_read(dev,0);
+        if((id&65535)==65535)continue;
+        uint32_t cls=pci_read(dev,8)>>8;
+        if(!gpu_pci_display(cls))continue;
+        ++count;
+        enum gpu_pci_vendor v=gpu_pci_vendor_for((uint16_t)id);
+        const char *name=v==GPU_PCI_NVIDIA?"NVIDIA":v==GPU_PCI_AMD?"AMD":v==GPU_PCI_INTEL?"Intel":v==GPU_PCI_VIRTUAL?"Virtual":"Other";
+        print("GPU_DEVICE ");driver_hex(slot>>8,2);print(":");driver_hex((slot>>3)&31,2);print(".");driver_hex(slot&7,1);
+        print(" id=");driver_hex(id&65535,4);print(":");driver_hex(id>>16,4);print(" class=");driver_hex(cls,6);
+        print(" vendor=");print(name);
+        if(v==GPU_PCI_INTEL){unsigned c=intel_gpu_upstream_candidates((uint16_t)id,(uint16_t)(id>>16),cls);
+            print(" upstream_reference=");print(c==3?"i915+xe":c==1?"i915":c==2?"xe":"unlisted");}
+        print(" native_acceleration=unverified\n");
+        if((pci_read(dev,0x0c)>>16&0x7f)!=0)continue;
+        uint32_t sub=pci_read(dev,0x2c);print("GPU_SUBSYSTEM ");driver_hex(sub&65535,4);print(":");driver_hex(sub>>16,4);print("\n");
+        for(unsigned i=0;i<6;){
+            uint32_t low=pci_read(dev,0x10+i*4),high=i+1<6?pci_read(dev,0x14+i*4):0;
+            struct gpu_pci_bar b=gpu_pci_decode_bar(low,high,6-i);
+            if(b.kind!=GPU_BAR_UNASSIGNED){
+                print("GPU_BAR index=");number(i);print(" kind=");print(b.kind==GPU_BAR_IO?"io":b.kind==GPU_BAR_MEMORY32?"mem32":b.kind==GPU_BAR_MEMORY64?"mem64":"unsupported");
+                print(" base=");driver_hex((uint32_t)(b.base>>32),8);driver_hex((uint32_t)b.base,8);
+                print(" prefetch=");number(b.prefetch);print(" size=unknown ownership=not-probed\n");
+            }
+            i+=b.slots;
+        }
+    }
+    print("GPU_INVENTORY_COUNT ");number(count);print("; detection only, no native GPU initialization\n");
 }

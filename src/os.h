@@ -91,6 +91,7 @@ size_t pcnet_receive(uint8_t *data,size_t capacity);
 uint32_t pci_find_class(uint32_t class_code,uint32_t mask);
 void hardware_scan(void);
 void hardware_driver_ids(void);
+void hardware_gpu_inventory(void);
 void hardware_delay(unsigned milliseconds);
 const char *wifi_name(void);
 const char *bluetooth_name(void);
